@@ -1,0 +1,43 @@
+{ lib, rustPlatform, pkg-config, wrapGAppsHook4, gtk4, libadwaita }:
+
+rustPlatform.buildRustPackage {
+  pname = "gamecore-ui";
+  version = (lib.importTOML ../ui/Cargo.toml).package.version;
+
+  src = lib.fileset.toSource {
+    root = ../.;
+    fileset = lib.fileset.unions [
+      ../ui/Cargo.toml
+      ../ui/Cargo.lock
+      ../ui/src
+      ../ui/tests
+      # a test reads the example to stay in step with the daemon's format
+      ../config.example.toml
+      # the built-in templates, to tell which regex profiles come from them
+      ../src/templates
+      # a test checks that every section the window links to is there
+      ../docs/troubleshooting.md
+      ../data/io.github.dmopp.GameCore.desktop
+      ../data/icons
+    ];
+  };
+  sourceRoot = "source/ui";
+  cargoLock.lockFile = ../ui/Cargo.lock;
+
+  nativeBuildInputs = [ pkg-config wrapGAppsHook4 ];
+  buildInputs = [ gtk4 libadwaita ];
+
+  postInstall = ''
+    install -Dm644 ../data/io.github.dmopp.GameCore.desktop -t $out/share/applications
+    mkdir -p $out/share/icons
+    cp -r ../data/icons/hicolor $out/share/icons/
+  '';
+
+  meta = {
+    description = "GTK4/libadwaita window for the GameCore daemon";
+    homepage = "https://github.com/dMopp/gamecore";
+    license = lib.licenses.mit;
+    mainProgram = "gamecore-ui";
+    platforms = lib.platforms.linux;
+  };
+}

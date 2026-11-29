@@ -1,0 +1,49 @@
+Source: gamecore
+Section: utils
+Priority: optional
+Maintainer: Daniel Quolke <5166587+dMopp@users.noreply.github.com>
+Rules-Requires-Root: no
+# gtk4-rs 0.11 needs Rust 1.92: on Debian 13 from trixie-backports, on Ubuntu from 26.04 on
+Build-Depends:
+ debhelper-compat (= 13),
+ cargo (>= 1.92),
+ rustc (>= 1.92),
+ pkgconf,
+ libgtk-4-dev (>= 4.12),
+ libadwaita-1-dev (>= 1.5),
+ desktop-file-utils,
+Standards-Version: 4.7.2
+Homepage: https://github.com/dMopp/gamecore
+
+Package: gamecore
+Architecture: linux-any
+# systemd: the service itself, busctl for the power profile, systemd-run for start/stop
+# commands; the program looks for both when it needs them and reports a missing one
+Depends:
+ systemd,
+ ${misc:Depends},
+ ${shlibs:Depends},
+Recommends:
+ power-profiles-daemon | tuned-ppd,
+Suggests:
+ gamecore-ui,
+Description: per-game system tuning: X3D cache mode, split lock, power profile
+ GameCore is a small system service that recognises running games (everything
+ Steam starts, and what the configuration names or matches) and tunes the
+ system for as long as they run: the AMD X3D cache or frequency mode, the
+ kernel's split-lock mitigation, the power profile, and start and stop
+ commands run as the playing user. Everything is put back when the last game
+ ends.
+ .
+ This package holds the daemon and the command line program.
+
+Package: gamecore-ui
+Architecture: linux-any
+Depends:
+ gamecore (= ${binary:Version}),
+ ${misc:Depends},
+ ${shlibs:Depends},
+Description: window for GameCore: what the daemon does, and its profiles
+ A GTK4/libadwaita window for the GameCore daemon: its status, the profile of
+ each running game and why it applies, and an editor for profiles including
+ regex profiles with a live preview of the processes they match.

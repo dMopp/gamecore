@@ -1,0 +1,47 @@
+{
+  description = "GameCore – per-game system tuning for Linux: AMD X3D cache mode, split-lock mitigation, power profile";
+
+  inputs.nixpkgs.url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.zst";
+
+  outputs = { self, nixpkgs }:
+    let
+      systems = [ "x86_64-linux" "aarch64-linux" ];
+      forAll = f: nixpkgs.lib.genAttrs systems (s: f nixpkgs.legacyPackages.${s});
+    in
+    {
+      packages = forAll (pkgs: rec {
+        gamecore = pkgs.callPackage ./nix/package.nix { };
+        # The window (GTK4/libadwaita); a program of its own in ui/
+        gamecore-ui = pkgs.callPackage ./nix/ui-package.nix { };
+        default = gamecore;
+      });
+
+      # services.gamecore.{enable,settings}; builds the package with the importing system's nixpkgs
+      nixosModules.default = ./nix/module.nix;
+
+      # The templates of `gamecore template` as Nix values, for services.gamecore.settings:
+      #   settings.regex = inputs.gamecore.lib.templates.wine ++ [ { name = "mine"; … } ];
+      lib.templates.wine = (builtins.fromTOML (builtins.readFile ./src/templates/wine.toml)).regex;
+
+      # System tests (NixOS VM); see nix/tests. x86_64 only: the VM needs KVM to be quick.
+      checks.x86_64-linux = import ./nix/tests {
+        inherit self;
+        pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      };
+
+      devShells = forAll (pkgs: {
+        default = pkgs.mkShell {
+          packages = with pkgs; [ cargo rustc clippy rustfmt ];
+        };
+        # For the UI in ui/: `nix develop .#ui`, then `cargo run` inside ui/.
+        ui = pkgs.mkShell {
+          nativeBuildInputs = with pkgs; [ cargo rustc clippy rustfmt pkg-config ];
+          buildInputs = with pkgs; [ gtk4 libadwaita ];
+          packages = with pkgs; [
+            weston # headless compositor for the smoke test (ui/tests)
+            grim # screenshots of the headless compositor
+          ];
+        };
+      });
+    };
+}

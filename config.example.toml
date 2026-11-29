@@ -1,0 +1,81 @@
+# GameCore configuration - /etc/gamecore/config.toml
+# Every key is optional; what is shown here are the defaults unless noted.
+#
+# This file is declarative: the daemon only reads it. Profiles made in the UI or with
+# `gamecore call` go to the daemon's own file, /var/lib/gamecore/profiles.toml, in the same
+# format. An entry there replaces the entry of the same name here as a whole; the top-level
+# keys below exist in this file only.
+
+version = 1           # format of this file; a newer one than gamecore knows is an error
+
+poll_interval = 3     # seconds between two looks at the running processes
+grace = 5             # seconds a game may be gone before it counts as ended
+min_uid = 1000        # only processes of regular users are looked at
+detect_steam = true   # every game Steam starts counts, listed below or not
+
+# Settings GameCore writes although its hardware detection says they have no effect on this
+# machine - for a machine the detection gets wrong. Names as in the profiles: "x3d_mode",
+# "disable_split_lock", "power_profile". A setting the machine does not have cannot be forced.
+# `gamecore hardware` shows what the detection found and what is forced.
+force_settings = []
+
+# The group whose members may change profiles through the socket, besides root. A profile
+# carries commands that run as whoever plays, so this is an administrators' group: "wheel" on
+# most distributions, "sudo" on Debian and its relatives (their package sets it). A group the
+# machine does not have leaves root alone. This key exists in this file only.
+write_group = "wheel"
+
+# Three kinds of profile: general ([default]), regex ([[regex]]), game ([games.<key>]).
+# game > regex > general, field by field: a profile only overrides what it sets itself.
+
+# General profile: what a recognised game gets when nothing else says otherwise.
+[default]
+x3d_mode = "cache"          # "cache" | "frequency" | "keep" (leave the mode alone)
+disable_split_lock = true   # kernel.split_lock_mitigate = 0 while the game runs
+# The profile of power-profiles-daemon while the game runs: "performance" | "balanced" |
+# "power-saver" | "keep" (leave the profile alone). `gamecore hardware` lists the profiles
+# this machine offers; one it does not offer is passed over with a remark. Without
+# power-profiles-daemon the CPU governor stands in, for "performance" only. With several
+# games at once the strongest wins: performance > balanced > power-saver.
+# (Older files say `performance = true` / `false`, which still means "performance" / "keep";
+# both keys in one profile are an error.)
+power_profile = "performance"
+start = ""                  # shell command when the game starts, run as the playing user
+stop = ""                   # shell command when the game ends
+
+# Regex profiles: one table per profile, for every program its pattern matches. Such a
+# program is a game, keyed by its program name. If several profiles match, the highest
+# priority wins, on a tie the one that comes first in this file; only that one applies.
+# `gamecore template wine` prints a ready-made set for Wine games outside Steam.
+
+[[regex]]
+name = "blizzard"            # required: shown in the log and in `gamecore status`
+pattern = '^(wow|heroesofthestorm_x64)\.exe$'   # required: Rust regex syntax, linear time
+target = "name"              # "name": the program name | "cmdline": the whole command line
+priority = 0                 # higher wins
+ignore = false               # true: matching programs are not games
+x3d_mode = "frequency"       # the settings, as in [default]; what is missing is inherited
+
+[[regex]]
+name = "launchers"
+pattern = '^(battle\.net|agent)\.exe$'
+priority = 100
+ignore = true
+
+# Game profiles: one table per game. The key is the Steam AppId, or for anything Steam does not start the
+# program name (case does not matter); `gamecore scan` lists what is running right now.
+# A game inherits from the regex profile that matches it and from [default], and overrides
+# what it sets itself. A game profile also has the last word on `ignore`.
+
+[games.427520]
+name = "Factorio"
+x3d_mode = "frequency"
+
+[games."wow.exe"]
+name = "World of Warcraft"
+start = 'notify-send "GameCore" "$GAMECORE_NAME started"'
+
+# Not a game: never apply a profile for it.
+[games.431960]
+name = "Wallpaper Engine"
+ignore = true

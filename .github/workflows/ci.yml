@@ -1,0 +1,28 @@
+# Every push: formatting, clippy without warnings and the tests of both programs.
+#
+# The job runs in a Debian 13 container and only calls scripts from packaging/ci, so the same
+# check runs on any machine with podman or docker: packaging/ci/local.sh test
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: fmt, clippy, tests
+    runs-on: ubuntu-24.04
+    container: debian:13
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Compiler, GTK4, libadwaita, Rust (trixie-backports)
+        run: sh packaging/ci/setup-debian.sh test
+      - name: fmt, clippy, tests of the daemon and the window, versions
+        run: sh packaging/ci/test-unprivileged.sh

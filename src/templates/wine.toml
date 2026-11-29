@@ -1,0 +1,144 @@
+# GameCore template "wine": Wine and Proton games that Steam does not start
+# (Battle.net, Lutris, Heroic, Bottles, Faugus/umu ...).
+#
+# Add these tables to /etc/gamecore/config.toml. Under Wine a Windows program runs under the
+# name of its .exe, so the last table makes every running .exe a game. The tables before it
+# take out what is not a game. Of all regex profiles that match a program only one applies:
+# the one with the highest priority. That is why the exceptions have priority 100 and the
+# catch-all has the default, 0.
+#
+# `gamecore scan` shows for everything that runs right now which of these tables decided.
+#
+# One game differently:           [games."wow.exe"]      with the settings that differ
+# A launcher that is missing:     [games."foo.exe"]      with ignore = true
+# Something below is a game:      [games."agent.exe"]    (an empty table is enough)
+# A group of games differently:   another [[regex]] table with a priority between 1 and 99
+#
+# The names come from what is installed on a real machine (Proton, GE-Proton, Steam's helpers,
+# a Battle.net installation) and from the lists other projects keep of programs that are no
+# games. Only program names were taken from them, no text:
+# MangoHud src/blacklist.cpp (MIT), falcond-profiles system.conf (MIT), Faugus Launcher
+# faugus/launcher.py (MIT), Lutris lutris/util/process_watcher.py, Heroic itchio/games.ts and
+# CachyOS ananicy-rules 00-default/Games (all three GPL-3.0). No such list is ever complete;
+# the README says how to report a missing launcher.
+#
+# Not covered: a program that Steam starts from outside a Steam library (a non-Steam shortcut
+# that runs through Proton, e.g. Battle.net added to Steam). It counts twice, as the Steam
+# game of the shortcut and as its .exe. Take one of the two out, usually the Steam side:
+#                                 [games.<AppId from gamecore scan>]   with ignore = true
+
+# Windows programs of a Steam game. Steam games are recognised through Steam itself, by
+# AppId; without this table their .exe would count a second time, as a game of its own.
+[[regex]]
+name = "wine-steam"
+target = "cmdline"
+pattern = '^[a-z]:\\.*\\steamapps\\common\\'
+priority = 100
+ignore = true
+
+# Programs that Wine and Proton run themselves, and helpers that come with games.
+# One section per comment line, the names in a section in alphabetical order, lower case,
+# a space as `\ ` and a dot as `\.`. `cargo test` reports names that are listed twice, out of
+# order, or already covered by a family at the end.
+[[regex]]
+name = "wine-system"
+pattern = '''(?x) ^(
+  # What Wine and Proton install (Proton 11 and GE-Proton: files/lib/wine, files/share/xalia).
+  # Left out: cabarc, fc and ngen are also names of games, winemine is one.
+    arp | aspnet_regiis | attrib | belauncher | cacls | certutil | clock | cmd | conhost
+  | control | cscript | dism | dllhost | dplaysvr | dpnsvr | dxdiag | eject | expand | explorer
+  | extrac32 | find | findstr | fsutil | getminidump | hh | hostname | icacls | icinfo | iexplore
+  | ipconfig | klist | lodctr | lsass | makecab | mofcomp | mshta | msidb | msiexec
+  | msinfo32 | net | netsh | netstat | notepad | ntoskrnl | oleview | ping | plugplay | pnputil
+  | powershell | presentationfontcache | progman | reg | regasm | regedit | regini | regsvcs
+  | regsvr32 | robocopy | rpcss | runas | rundll32 | sc | schtasks | sdbinst | secedit
+  | servicemodelreg | services | setx | shutdown | sort | spoolsv | start | subst | svchost
+  | systeminfo | tabtip | taskkill | tasklist | taskmgr | termsv | timeout | umu | unlodctr
+  | view | wevtutil | where | whoami | wineboot | winebrowser | winecfg | wineconsole | winedbg
+  | winedevice | winefile | winemenubuilder | winemsibuilder | winepath | winevdm | winhlp32
+  | winmgmt | winver | wmic | wmplayer | wordpad | write | wscript | wuauserv | wusa | xalia
+  | xcopy
+  # What Steam runs inside a prefix.
+  | d3ddriverquery64 | iscriptevaluator
+  # Helpers that games bring along: anti-cheat services, embedded browsers, runtimes.
+  | ace-helper | ace-service64 | beservice | beservice_x64 | createdump | eosbootstrapper
+  | mscorsvw | notification_helper | oalinst | qtwebengineprocess | start_protected_game
+  | unrealcefsubprocess
+  # Families: crash reporters, installers, uninstallers and redistributables of any name.
+  | .*crash_?(handler|report|reporter|pad).*
+  | .*errorreporter(64)?
+  | .*installer
+  | .*redist.*
+  | .*setup(_x64|_x86|64|32)?
+  | .*uninstall.*
+  | dotnetfx.*
+  | unins\d*
+)\.exe$'''
+priority = 100
+ignore = true
+
+# Launchers and stores: they start games, they are none. The rules are those of wine-system.
+[[regex]]
+name = "wine-launchers"
+pattern = '''(?x) ^(
+  # Amazon Games
+    amazon\ games | amazon\ games\ ui
+  # Arc
+  | arc | arcchat | arcdepends | arclite | arclitereport | arcoverlay | arcrepair | arcupdate
+  | arcwebviewrender
+  # Battle.net
+  | agent | agenthelper | battle\.net | battle\.net\ helper | battle\.net\ launcher
+  | battlenet\.overlay\.runtime | blizzardbrowser | blizzarderror | gamesessionmonitor
+  # Blizzard games: the starters and helpers in the folders of the games
+  | heroes\ of\ the\ storm | heroesswitcher_x64 | heroesweb | world\ of\ warcraft\ launcher
+  | wowvoiceproxy
+  # Bethesda
+  | bethesdanetlauncher
+  # EA app and Origin
+  | eaanticheat\.gameservicelauncher | eabackgroundservice | eacefsubprocess
+  | eaconnect_microsoft | eacoreserver | eadesktop | eagep | ealauncher | ealaunchhelper
+  | eastreamproxy | getgametoken32 | getgametoken64 | igoproxy | igoproxy32 | igoproxy64
+  | link2ea | origin | originlegacycompatibility | originthinsetupinternal
+  | originwebhelperservice
+  # Epic Games
+  | eosoverlayrenderer.* | epicgameslauncher | epicwebhelper
+  # GOG Galaxy
+  | galaxyclient | galaxyclient\ helper | galaxyclientservice | galaxycommunication
+  # Paradox
+  | paradox\ launcher
+  # Riot
+  | leagueclient | leagueclientuxrender | riotclientservices | riotclientux
+  # Rockstar Games (its Launcher.exe is told by its folder, see wine-launcher-dirs)
+  | launcherpatcher | rockstar-games-launcher | rockstarservice | socialclubhelper
+  # Steam for Windows and Proton's stand-in for it
+  | steam | steamservice | steamwebhelper
+  # Ubisoft Connect
+  | ubisoftconnect | ubisoftgamelauncher | ubisoftgamelauncher64 | upc | uplaywebcore
+  # VK Play
+  | gamecenter
+  # Wargaming Game Center
+  | wargaming_game_center_install.* | wgc
+  # Launchers and mod managers of single games
+  | cypresslauncher | ffxivlauncher | ffxivlauncher64 | frostymodmanager | gardengate_launcher
+  | insurgencyeac | kanvaslauncher | lanslayer_launcher | marnelauncher | marvelrivals_launcher
+  | plutonium | plutonium-launcher-win32 | redlauncher | redprelauncher | rsi\ launcher | samp
+  | starcitizen_launcher
+)\.exe$'''
+priority = 100
+ignore = true
+
+# Launchers whose program name says too little. `Launcher.exe` is the Rockstar Games Launcher,
+# but some games call their own program the same; these launchers are told by their folder.
+[[regex]]
+name = "wine-launcher-dirs"
+target = "cmdline"
+pattern = '''(?x) [\\/] (
+    rockstar\ games [\\/] launcher [\\/] launcher
+) \.exe (["\ ]|$)'''
+priority = 100
+ignore = true
+
+# Every other Windows program is a game and gets [default].
+[[regex]]
+name = "wine-games"
+pattern = '\.exe$'

@@ -1,0 +1,21 @@
+{
+  "revision": 3,
+  "version": 1,
+  "sources": {
+    "config": {"path": "/etc/gamecore/config.toml", "present": true},
+    "state": {"path": "/var/lib/gamecore/profiles.toml", "present": true, "error": null}
+  },
+  "builtin": {"x3d_mode":"cache","disable_split_lock":true,"performance":true,"start":"","stop":""},
+  "profiles": [
+    {"kind":"general","source":"config","shadowed":false,"x3d_mode":"cache","performance":true},
+    {"kind":"regex","name":"wine-games","source":"config","shadowed":true,"order":null,
+     "pattern":"\\.exe$","target":"name","priority":0,"ignore":false},
+    {"kind":"regex","name":"launchers","source":"config","shadowed":false,"order":1,
+     "pattern":"^(battle\\.net|agent)\\.exe$","target":"name","priority":100,"ignore":true},
+    {"kind":"regex","name":"wine-games","source":"state","shadowed":false,"order":2,
+     "pattern":"\\.exe$","target":"name","priority":0,"ignore":false,"x3d_mode":"frequency"},
+    {"kind":"game","key":"427520","source":"config","shadowed":false,"name":"Factorio","ignore":false,"x3d_mode":"frequency"},
+    {"kind":"game","key":"wow.exe","source":"state","shadowed":false,"name":"World of Warcraft","ignore":false,"start":"notify-send hi"}
+  ],
+  "regex_order": ["launchers", "wine-games"]
+}

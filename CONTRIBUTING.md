@@ -1,0 +1,78 @@
+# Contributing
+
+Thanks for helping! Bug reports, hardware reports and pull requests are welcome. GameCore is an
+early alpha that has run on one kind of machine so far (see the status section of the
+[README](README.md)), so a report from another CPU or distribution is a real contribution.
+
+## Reports that help most
+
+- **GameCore gets your CPU wrong**, or you own one of the processors it was never tried on
+  (Intel with P- and E-cores, an X3D with one CCD, an X3D on a kernel without the
+  `amd_x3d_vcache` driver): run `tests/fixtures/hardware/capture.sh my-cpu` and attach the
+  directory it writes, together with the output of `gamecore hardware`. The script needs no
+  root and copies nothing personal – its header says what it reads.
+- **A launcher or helper is taken for a game**, or a game is not recognised: the output of
+  `gamecore scan` while it runs.
+- **Anything else:** `gamecore --version`, your distribution, `systemctl --version`, and
+  `journalctl -u gamecore -b` (add `--verbose` to the daemon to see why it did something).
+
+Security problems do not belong in a public issue: see [SECURITY.md](SECURITY.md).
+
+## Development setup
+
+With Nix:
+
+```bash
+git clone https://github.com/dMopp/gamecore
+cd gamecore
+nix develop          # the daemon: cargo, rustc, clippy, rustfmt
+cargo test
+nix develop .#ui     # the window: adds GTK 4, libadwaita, a headless compositor for its tests
+cd ui && cargo test
+```
+
+Without Nix you need a Rust toolchain, and for the window (`ui/`, a program of its own with its
+own `Cargo.toml`) the development files of GTK 4 (4.12 or newer) and libadwaita (1.5 or newer).
+
+Try the daemon without touching the system – a dry run needs no root and writes no setting:
+
+```bash
+STATE_DIRECTORY=/tmp/gc cargo run -- run --dry-run --socket /tmp/gc/gamecore.sock
+cd ui && cargo run -- --socket /tmp/gc/gamecore.sock
+```
+
+The system tests boot NixOS virtual machines and play through start, end, restart, crash and
+stop of the service with stand-in games. They need Nix and KVM:
+
+```bash
+nix build .#checks.x86_64-linux.vm -L        # also: systemd, gamemode, socket, power-profile
+```
+
+## Pull requests
+
+- Target the `main` branch.
+- One commit per fix, with a test that fails before and passes after.
+- `cargo fmt`, `cargo clippy --all-targets` without warnings and `cargo test` green – in `ui/`
+  as well when you touch it.
+- Every statement about behaviour, in the README included, is backed by a test or a command
+  someone can repeat. What was not tried is said to be untried, or left out.
+- Commit messages are in English: a subject line, a blank line and the reason for the change.
+- Add a line to the **Unreleased** section of [CHANGELOG.md](CHANGELOG.md)
+  (`Added`, `Changed`, `Fixed`, `Removed` or `Security`).
+- The [README](README.md) and [`docs/protocol.md`](docs/protocol.md) say what GameCore does.
+  A change of behaviour changes them in the same pull request; if it goes against what they
+  say on purpose – who may do what, when commands run, what is restored – open an issue first.
+- Nothing may tie the program to one distribution: no Nix store paths or NixOS-only paths in
+  the program, and every system tool it relies on (`systemd-run`, `busctl`,
+  power-profiles-daemon) is looked for at run time and reported when missing, not assumed.
+- The unit exists twice, as [`data/gamecore.service`](data/gamecore.service) and in the NixOS
+  module [`nix/module.nix`](nix/module.nix); a test compares them, so change both.
+- A new setting is one `Knob` in [`src/knobs.rs`](src/knobs.rs) plus its detection in
+  [`src/hardware.rs`](src/hardware.rs) with the kernel source it relies on in
+  [`docs/hardware.md`](docs/hardware.md).
+
+## Releases (maintainers)
+
+Versions follow [Semantic Versioning](https://semver.org/). The version stands in `Cargo.toml`
+and `ui/Cargo.toml` (and both `Cargo.lock`); the tag is `v` plus that version. Before tagging,
+`scripts/check-tarball-input.sh` checks that the tag's tarball will work as a flake input.

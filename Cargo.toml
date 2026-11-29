@@ -1,0 +1,25 @@
+[package]
+name = "gamecore"
+version = "0.1.0-alpha.1"
+edition = "2021"
+description = "Per-game system tuning daemon for Linux: AMD X3D cache mode, split-lock mitigation, power profile, start/stop commands"
+license = "MIT"
+repository = "https://github.com/dMopp/gamecore"
+homepage = "https://github.com/dMopp/gamecore"
+readme = "README.md"
+
+[dependencies]
+libc = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.3"
+toml = "0.8"
+
+[dev-dependencies]
+# property tests; without the default features it needs no fork/timeout machinery
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[profile.release]
+lto = true
+strip = true

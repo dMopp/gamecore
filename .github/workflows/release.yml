@@ -1,0 +1,154 @@
+# A tag v*: build the packages for Arch-based systems, RPM and DEB from the tarball GitHub
+# serves for the tag, install and check them in fresh containers, and attach them with their
+# checksums to the release of the tag.
+#
+# Every step is a script from packaging/ci taken out of that tarball, so the same builds and
+# checks run on any machine with podman or docker: packaging/ci/local.sh (see its head).
+# No secrets besides the token of the run. If the tag has no release yet, a draft is made:
+# its text is written and published by hand.
+name: Release packages
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    name: source tarball
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.fetch.outputs.version }}
+    steps:
+      - name: The tarball GitHub serves for this tag
+        id: fetch
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          mkdir dist
+          curl -fL --retry 3 -o "dist/gamecore-$version.tar.gz" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/archive/refs/tags/$GITHUB_REF_NAME.tar.gz"
+          # the packaging files expect this directory inside
+          test "$(tar -tzf "dist/gamecore-$version.tar.gz" | head -n 1)" = "gamecore-$version/"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source
+          path: dist/
+          if-no-files-found: error
+
+  build:
+    name: build ${{ matrix.format }}
+    needs: source
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - format: arch
+            image: archlinux:latest
+          - format: rpm
+            image: registry.fedoraproject.org/fedora:45
+          - format: deb
+            image: debian:13
+    env:
+      VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: source
+          path: dist
+      - name: Build
+        shell: bash
+        run: |
+          tar -xf "dist/gamecore-$VERSION.tar.gz" -C /tmp
+          bash "/tmp/gamecore-$VERSION/packaging/ci/build-${{ matrix.format }}.sh" \
+            "dist/gamecore-$VERSION.tar.gz" "dist/${{ matrix.format }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-${{ matrix.format }}
+          path: dist/${{ matrix.format }}/
+          if-no-files-found: error
+
+  verify:
+    name: install on ${{ matrix.image }}
+    needs: [source, build]
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - format: arch
+            image: archlinux:latest
+          - format: arch
+            image: cachyos/cachyos:latest
+          - format: rpm
+            image: registry.fedoraproject.org/fedora:45
+          - format: rpm
+            image: registry.fedoraproject.org/fedora:44
+          - format: deb
+            image: debian:13
+          - format: deb
+            image: ubuntu:26.04
+          - format: deb
+            image: ubuntu:24.04
+    env:
+      VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: source
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages-${{ matrix.format }}
+          path: dist/${{ matrix.format }}
+      - name: Install, check, remove
+        shell: bash
+        run: |
+          tar -xf "dist/gamecore-$VERSION.tar.gz" -C /tmp
+          bash "/tmp/gamecore-$VERSION/packaging/ci/verify-${{ matrix.format }}.sh" \
+            "dist/${{ matrix.format }}" "$VERSION"
+
+  release:
+    name: attach to the release
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          path: dist
+          merge-multiple: true
+      - name: Names as GitHub stores them, then checksums
+        working-directory: dist
+        shell: bash
+        run: |
+          # GitHub replaces the "~" of the RPM and DEB pre-release versions in an asset's
+          # name with a dot. Do it here, so that SHA256SUMS names the files as downloaded.
+          for file in *~*; do
+            if [ -e "$file" ]; then mv -- "$file" "${file//\~/.}"; fi
+          done
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Attach
+        working-directory: dist
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            # a version with a hyphen (0.1.0-alpha.1) is a pre-release
+            case $GITHUB_REF_NAME in
+              *-*) kind=--prerelease ;;
+              *) kind= ;;
+            esac
+            gh release create "$GITHUB_REF_NAME" --draft $kind --verify-tag \
+              --title "GameCore ${GITHUB_REF_NAME#v}" --notes ""
+          fi
+          gh release upload "$GITHUB_REF_NAME" --clobber -- *

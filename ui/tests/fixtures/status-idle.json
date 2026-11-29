@@ -1,0 +1,42 @@
+{
+  "gamemode": null,
+  "games": [],
+  "settings": {
+    "power_profile": {
+      "current": "balanced",
+      "restore": null,
+      "set": null,
+      "support": {
+        "forced": false,
+        "hint": null,
+        "profile_key": "performance",
+        "reason": "power-profiles-daemon is running; its profile is switched",
+        "state": "applicable"
+      }
+    },
+    "split_lock_mitigate": {
+      "current": "1",
+      "restore": null,
+      "set": null,
+      "support": {
+        "forced": false,
+        "hint": null,
+        "profile_key": "disable_split_lock",
+        "reason": "this processor reports bus-lock detection only, for which the kernel warns but never slows a program down",
+        "state": "no_effect"
+      }
+    },
+    "x3d_mode": {
+      "current": "frequency",
+      "restore": null,
+      "set": null,
+      "support": {
+        "forced": false,
+        "hint": null,
+        "profile_key": "x3d_mode",
+        "reason": "the kernel driver amd_x3d_vcache offers the switch between cache and frequency mode",
+        "state": "applicable"
+      }
+    }
+  }
+}

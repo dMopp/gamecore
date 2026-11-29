@@ -1,0 +1,69 @@
+# GameCore as a system service, for systems without the NixOS module.
+#
+# Copy to /etc/systemd/system/gamecore.service, set the path in ExecStart, then:
+#   systemctl daemon-reload && systemctl enable --now gamecore
+# After editing /etc/gamecore/config.toml: systemctl reload gamecore
+#
+# This file says the same as nix/module.nix; a test compares the two. The reason for every
+# line, and for every hardening option that is deliberately not set, is in README.md, section
+# "The service and systemd". An older systemd warns about a line it does not know and ignores
+# it; the most recent option used here is ProtectClock= (systemd 245).
+
+[Unit]
+Description=GameCore: per-game system tuning
+# No After=power-profiles-daemon.service: that unit is ordered after multi-user.target, which
+# this service is part of. The two orders together would be a cycle.
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=2min
+ExecStart=/usr/local/bin/gamecore run
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+# SIGTERM to the daemon alone: the busctl it starts to put the power profile back must not
+# be stopped along with it
+KillMode=mixed
+RuntimeDirectory=gamecore
+RuntimeDirectoryPreserve=yes
+# /var/lib/gamecore: the profiles made in the UI, written by the daemon
+StateDirectory=gamecore
+ExecStopPost=/bin/rm -f %t/gamecore/status.json %t/gamecore/gamecore.sock
+
+# Least privilege: root, with two capabilities left
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_SYS_PTRACE
+NoNewPrivileges=true
+
+# File system: read-only except /run/gamecore, /var/lib/gamecore, /sys and /proc
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+
+# No network; Unix sockets remain, the daemon's own in /run/gamecore among them
+PrivateNetwork=true
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+
+# System calls
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @debug
+SystemCallFilter=~process_vm_readv process_vm_writev
+SystemCallErrorNumber=EPERM
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+KeyringMode=private
+
+[Install]
+WantedBy=multi-user.target
