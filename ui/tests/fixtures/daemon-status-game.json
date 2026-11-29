@@ -1,0 +1,52 @@
+{
+  "games": [
+    {
+      "key": "3493540",
+      "name": "Transport Fever 3 (Steam 3493540)",
+      "pids": [
+        433391
+      ],
+      "since": 1795951026,
+      "profile": "x3d_mode=cache, split-lock mitigation off, performance profile",
+      "why": {
+        "layers": [
+          {
+            "kind": "general"
+          }
+        ],
+        "fields": {
+          "x3d_mode": {
+            "kind": "general"
+          },
+          "disable_split_lock": {
+            "kind": "builtin"
+          },
+          "performance": {
+            "kind": "general"
+          },
+          "start": {
+            "kind": "builtin"
+          },
+          "stop": {
+            "kind": "builtin"
+          }
+        }
+      }
+    }
+  ],
+  "settings": {
+    "power_profile": {
+      "set": "performance",
+      "restore": "balanced"
+    },
+    "split_lock_mitigate": {
+      "set": null,
+      "restore": null
+    },
+    "x3d_mode": {
+      "set": "cache",
+      "restore": "frequency"
+    }
+  },
+  "gamemode": null
+}

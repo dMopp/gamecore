@@ -1,0 +1,43 @@
+#!/usr/bin/make -f
+# Debian, Ubuntu, PikaOS. debian/ lives in packaging/deb/ upstream; to build, copy it to the
+# top of the source tree (packaging/ci/build-deb.sh does):
+#   cp -r packaging/deb/debian . && dpkg-buildpackage -b -us -uc
+#
+# The crates come from crates.io while building, pinned by the two Cargo.lock files. That is
+# fine for a package built upstream; it is not how a package in the Debian archive is built.
+
+export CARGO_HOME = $(CURDIR)/debian/cargo-home
+
+%:
+	dh $@
+
+# Two cargo projects, each with its own lock file
+override_dh_auto_build:
+	cargo build --release --locked
+	cd ui && cargo build --release --locked
+
+override_dh_auto_test:
+	cargo test --release --locked
+	cd ui && cargo test --release --locked
+
+override_dh_auto_install:
+	# Debian's administrators are in the group sudo; there is no wheel
+	$(MAKE) -f packaging/Makefile install-daemon DESTDIR=debian/gamecore \
+	    CONFIG_SET="'write_group = \"sudo\"'"
+	$(MAKE) -f packaging/Makefile install-ui DESTDIR=debian/gamecore-ui
+	# the licence texts of the crates linked into each program, next to debian/copyright
+	install -d debian/gamecore/usr/share/doc/gamecore debian/gamecore-ui/usr/share/doc/gamecore-ui
+	sh packaging/third-party-licenses.sh Cargo.toml $(CARGO_HOME)/registry/src/* \
+	    > debian/gamecore/usr/share/doc/gamecore/THIRD-PARTY-LICENSES
+	sh packaging/third-party-licenses.sh ui/Cargo.toml $(CARGO_HOME)/registry/src/* \
+	    > debian/gamecore-ui/usr/share/doc/gamecore-ui/THIRD-PARTY-LICENSES
+	# the configuration the package installs must be one the program accepts
+	target/release/gamecore check --no-hardware debian/gamecore/etc/gamecore/config.toml
+	desktop-file-validate debian/gamecore-ui/usr/share/applications/io.github.dmopp.GameCore.desktop
+
+override_dh_auto_clean:
+	rm -rf target ui/target debian/cargo-home
+
+# Cargo strips the programs itself (profile.release), so there is nothing for -dbgsym packages
+override_dh_strip:
+	dh_strip --no-automatic-dbgsym

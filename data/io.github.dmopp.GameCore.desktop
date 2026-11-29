@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=GameCore
+GenericName=Per-game system tuning
+Comment=See what GameCore does for the games that are running, and its profiles
+Exec=gamecore-ui
+Icon=io.github.dmopp.GameCore
+Terminal=false
+Categories=Game;Utility;GTK;
+Keywords=game;x3d;profile;performance;steam;
+StartupNotify=true

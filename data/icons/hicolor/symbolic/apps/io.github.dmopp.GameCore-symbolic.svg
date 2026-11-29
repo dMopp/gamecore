@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- GameCore symbolic icon: a game controller with a processor die in its middle,
+     two stacked layers below. Original artwork. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- controller; holes: d-pad, two buttons, die outline with contact pins -->
+  <path fill="currentColor" fill-rule="evenodd"
+        d="M4.5,2 H11.5 C13.5,2 15,3.5 15,5.5 V11.5 C15,12.9 14.2,13.5 13.3,13.5 C12.4,13.5 11.9,13 11.4,12 L10.6,10.4 C10.4,10.1 10.3,10 10,10 H6 C5.7,10 5.6,10.1 5.4,10.4 L4.6,12 C4.1,13 3.6,13.5 2.7,13.5 C1.8,13.5 1,12.9 1,11.5 V5.5 C1,3.5 2.5,2 4.5,2 Z
+           M2,5 H3 V4 H4 V5 H5 V6 H4 V7 H3 V6 H2 Z
+           M11.25,6.5 a0.75,0.75 0 1 0 1.5,0 a0.75,0.75 0 1 0 -1.5,0 Z M12.75,4.5 a0.75,0.75 0 1 0 1.5,0 a0.75,0.75 0 1 0 -1.5,0 Z
+           M6,4 H10 V8 H6 Z
+           M6.6,3.4 H7.4 V4 H6.6 Z M6.6,8 H7.4 V8.6 H6.6 Z M5.4,4.6 H6 V5.4 H5.4 Z M10,4.6 H10.6 V5.4 H10 Z M8.6,3.4 H9.4 V4 H8.6 Z M8.6,8 H9.4 V8.6 H8.6 Z M5.4,6.6 H6 V7.4 H5.4 Z M10,6.6 H10.6 V7.4 H10 Z"/>
+  <!-- core of the die -->
+  <path fill="currentColor" d="M7,5 H9 V7 H7 Z"/>
+  <!-- stacked layers -->
+  <path fill="currentColor" d="M6,11 H10 V12 H6 Z M6,13 H10 V14 H6 Z"/>
+</svg>

@@ -1,0 +1,451 @@
+//! The configuration file, read for showing it: the profiles as they are written, and how they
+//! lie over each other.
+//!
+//! The daemon decides what is valid (`gamecore check`). This reader is deliberately lenient: it
+//! takes what it understands and leaves the verdict to the daemon.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::Origin;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum X3dMode {
+    Cache,
+    Frequency,
+    Keep,
+}
+
+impl fmt::Display for X3dMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            X3dMode::Cache => "cache",
+            X3dMode::Frequency => "frequency",
+            X3dMode::Keep => "keep",
+        })
+    }
+}
+
+/// The power profile a game gets, by the name power-profiles-daemon gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PowerProfile {
+    Performance,
+    Balanced,
+    PowerSaver,
+    /// Leave the profile as it is.
+    Keep,
+}
+
+impl PowerProfile {
+    /// The profiles power-profiles-daemon knows. `Keep` is not one of them.
+    pub const NAMED: [PowerProfile; 3] = [
+        PowerProfile::Performance,
+        PowerProfile::Balanced,
+        PowerProfile::PowerSaver,
+    ];
+
+    /// What `performance = true|false` means: the key from before the profile could be chosen,
+    /// which could only switch to the performance profile or leave the profile alone.
+    pub fn from_switch(performance: bool) -> PowerProfile {
+        if performance {
+            PowerProfile::Performance
+        } else {
+            PowerProfile::Keep
+        }
+    }
+
+    /// The same choice as `performance = true|false`, if that key can say it.
+    pub fn as_switch(self) -> Option<bool> {
+        match self {
+            PowerProfile::Performance => Some(true),
+            PowerProfile::Keep => Some(false),
+            PowerProfile::Balanced | PowerProfile::PowerSaver => None,
+        }
+    }
+}
+
+impl fmt::Display for PowerProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            PowerProfile::Performance => "performance",
+            PowerProfile::Balanced => "balanced",
+            PowerProfile::PowerSaver => "power-saver",
+            PowerProfile::Keep => "keep",
+        })
+    }
+}
+
+/// The settings one profile table sets. `None`: the table says nothing, the value is inherited.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(from = "WrittenLayer")]
+pub struct Layer {
+    pub x3d_mode: Option<X3dMode>,
+    pub disable_split_lock: Option<bool>,
+    pub power_profile: Option<PowerProfile>,
+    pub start: Option<String>,
+    pub stop: Option<String>,
+}
+
+/// A profile table as it may be written: with `power_profile`, or with `performance` as
+/// before that key existed. Where a table has both, `power_profile` is the one shown.
+#[derive(Deserialize)]
+struct WrittenLayer {
+    x3d_mode: Option<X3dMode>,
+    disable_split_lock: Option<bool>,
+    power_profile: Option<PowerProfile>,
+    performance: Option<bool>,
+    start: Option<String>,
+    stop: Option<String>,
+}
+
+impl From<WrittenLayer> for Layer {
+    fn from(written: WrittenLayer) -> Layer {
+        Layer {
+            x3d_mode: written.x3d_mode,
+            disable_split_lock: written.disable_split_lock,
+            power_profile: written
+                .power_profile
+                .or(written.performance.map(PowerProfile::from_switch)),
+            start: written.start,
+            stop: written.stop,
+        }
+    }
+}
+
+impl Layer {
+    pub fn is_empty(&self) -> bool {
+        *self == Layer::default()
+    }
+}
+
+/// What a regex profile's pattern is matched against.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Target {
+    #[default]
+    Name,
+    Cmdline,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct RegexProfile {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub pattern: String,
+    #[serde(default)]
+    pub target: Target,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub ignore: bool,
+    #[serde(flatten)]
+    pub layer: Layer,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct GameProfile {
+    /// The display name, if the profile gives one.
+    pub name: Option<String>,
+    #[serde(default)]
+    pub ignore: bool,
+    #[serde(flatten)]
+    pub layer: Layer,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Config {
+    #[serde(default = "one")]
+    pub version: i64,
+    #[serde(default = "default_poll_interval")]
+    pub poll_interval: f64,
+    #[serde(default = "default_grace")]
+    pub grace: f64,
+    #[serde(default = "default_min_uid")]
+    pub min_uid: u32,
+    #[serde(default = "yes")]
+    pub detect_steam: bool,
+    #[serde(default)]
+    pub force_settings: Vec<String>,
+    /// The general profile, `[default]`.
+    #[serde(default, rename = "default")]
+    pub general: Layer,
+    /// The regex profiles, `[[regex]]`, in the order of the file.
+    #[serde(default)]
+    pub regex: Vec<RegexProfile>,
+    /// The game profiles, `[games.<key>]`, by key as written.
+    #[serde(default)]
+    pub games: BTreeMap<String, GameProfile>,
+}
+
+fn one() -> i64 {
+    1
+}
+fn default_poll_interval() -> f64 {
+    3.0
+}
+fn default_grace() -> f64 {
+    5.0
+}
+fn default_min_uid() -> u32 {
+    1000
+}
+fn yes() -> bool {
+    true
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Result<Config, String> {
+        toml::from_str(text).map_err(|error| error.to_string())
+    }
+
+    /// The regex profiles in the order they are tried: highest priority first, among equal
+    /// priorities the one defined first. The first that matches wins.
+    pub fn regex_in_order(&self) -> Vec<&RegexProfile> {
+        let mut order: Vec<&RegexProfile> = self.regex.iter().collect();
+        // stable: equal priorities stay in the order of the file
+        order.sort_by_key(|profile| std::cmp::Reverse(profile.priority));
+        order
+    }
+
+    /// The layer an origin names, if this configuration has it.
+    pub fn layer(&self, origin: &Origin) -> Option<&Layer> {
+        match origin {
+            Origin::Builtin => None,
+            Origin::General => Some(&self.general),
+            Origin::Regex { name } => self
+                .regex
+                .iter()
+                .find(|profile| &profile.name == name)
+                .map(|profile| &profile.layer),
+            Origin::Game { key } => self.game(key).map(|game| &game.layer),
+        }
+    }
+
+    /// The game profile for a key; keys do not differ by case.
+    pub fn game(&self, key: &str) -> Option<&GameProfile> {
+        self.games
+            .iter()
+            .find(|(written, _)| written.to_lowercase() == key.to_lowercase())
+            .map(|(_, game)| game)
+    }
+}
+
+/// Is the key a Steam AppId (digits only)?
+pub fn is_appid(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// A value together with the layer that decided it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decided<T> {
+    pub value: T,
+    pub origin: Origin,
+}
+
+/// A profile after laying its layers over each other.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Effective {
+    pub x3d_mode: Decided<X3dMode>,
+    pub disable_split_lock: Decided<bool>,
+    pub power_profile: Decided<PowerProfile>,
+    pub start: Decided<String>,
+    pub stop: Decided<String>,
+}
+
+fn pick<T: Clone>(
+    builtin: T,
+    layers: &[(Origin, &Layer)],
+    field: impl Fn(&Layer) -> Option<&T>,
+) -> Decided<T> {
+    layers
+        .iter()
+        .rev()
+        .find_map(|(origin, layer)| {
+            field(layer).map(|value| Decided {
+                value: value.clone(),
+                origin: origin.clone(),
+            })
+        })
+        .unwrap_or(Decided {
+            value: builtin,
+            origin: Origin::Builtin,
+        })
+}
+
+/// Lay `layers`, weakest first, over GameCore's built-in values, field by field: the strongest
+/// layer that sets a field decides it. Without any layer a game gets everything GameCore can do.
+pub fn resolve(layers: &[(Origin, &Layer)]) -> Effective {
+    Effective {
+        x3d_mode: pick(X3dMode::Cache, layers, |l| l.x3d_mode.as_ref()),
+        disable_split_lock: pick(true, layers, |l| l.disable_split_lock.as_ref()),
+        power_profile: pick(PowerProfile::Performance, layers, |l| {
+            l.power_profile.as_ref()
+        }),
+        start: pick(String::new(), layers, |l| l.start.as_ref()),
+        stop: pick(String::new(), layers, |l| l.stop.as_ref()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = include_str!("../../config.example.toml");
+
+    fn regex(name: &str) -> Origin {
+        Origin::Regex {
+            name: name.to_string(),
+        }
+    }
+
+    fn game(key: &str) -> Origin {
+        Origin::Game {
+            key: key.to_string(),
+        }
+    }
+
+    #[test]
+    fn the_example_configuration_is_read() {
+        let config = Config::parse(EXAMPLE).unwrap();
+        assert_eq!(config.version, 1);
+        assert_eq!(config.general.x3d_mode, Some(X3dMode::Cache));
+        assert_eq!(config.regex.len(), 2);
+        assert_eq!(config.regex[1].name, "launchers");
+        assert!(config.regex[1].ignore);
+        assert!(config.regex[1].layer.is_empty());
+        assert_eq!(config.games["427520"].name.as_deref(), Some("Factorio"));
+        assert!(config.games["431960"].ignore);
+    }
+
+    #[test]
+    fn an_empty_file_is_the_default_configuration() {
+        let config = Config::parse("").unwrap();
+        assert!(config.general.is_empty());
+        assert!(config.detect_steam);
+        assert_eq!(config.poll_interval, 3.0);
+    }
+
+    #[test]
+    fn regex_profiles_are_tried_by_priority_then_by_position() {
+        let config = Config::parse(
+            r#"
+            [[regex]]
+            name = "first"
+            pattern = "a"
+            [[regex]]
+            name = "high"
+            pattern = "b"
+            priority = 100
+            [[regex]]
+            name = "second"
+            pattern = "c"
+            "#,
+        )
+        .unwrap();
+        let names: Vec<&str> = config
+            .regex_in_order()
+            .iter()
+            .map(|profile| profile.name.as_str())
+            .collect();
+        assert_eq!(names, ["high", "first", "second"]);
+    }
+
+    #[test]
+    fn layers_are_laid_over_each_other_field_by_field() {
+        let config = Config::parse(
+            r#"
+            [default]
+            x3d_mode = "cache"
+            performance = false
+            [[regex]]
+            name = "wine"
+            pattern = '\.exe$'
+            x3d_mode = "frequency"
+            stop = "echo bye"
+            [games."WoW.exe"]
+            x3d_mode = "keep"
+            "#,
+        )
+        .unwrap();
+        let layers = [Origin::General, regex("wine"), game("wow.exe")];
+        let layers: Vec<(Origin, &Layer)> = layers
+            .iter()
+            .map(|origin| (origin.clone(), config.layer(origin).unwrap()))
+            .collect();
+        let effective = resolve(&layers);
+        assert_eq!(effective.x3d_mode.value, X3dMode::Keep);
+        assert_eq!(effective.x3d_mode.origin, game("wow.exe"));
+        // `performance = false` is the old way of saying "leave the power profile alone"
+        assert_eq!(effective.power_profile.value, PowerProfile::Keep);
+        assert_eq!(effective.power_profile.origin, Origin::General);
+        assert!(effective.disable_split_lock.value);
+        assert_eq!(effective.disable_split_lock.origin, Origin::Builtin);
+        assert_eq!(effective.stop.value, "echo bye");
+        assert_eq!(effective.stop.origin, regex("wine"));
+        assert_eq!(effective.start.origin, Origin::Builtin);
+    }
+
+    #[test]
+    fn without_any_layer_a_game_gets_everything() {
+        let effective = resolve(&[]);
+        assert_eq!(effective.x3d_mode.value, X3dMode::Cache);
+        assert!(effective.disable_split_lock.value);
+        assert_eq!(effective.power_profile.value, PowerProfile::Performance);
+    }
+
+    #[test]
+    fn the_power_profile_is_read_by_name_and_in_the_old_form() {
+        let config = Config::parse(
+            r#"
+            [default]
+            power_profile = "balanced"
+            [[regex]]
+            name = "old"
+            pattern = "a"
+            performance = true
+            [games.1]
+            power_profile = "power-saver"
+            [games.2]
+            power_profile = "keep"
+            [games.3]
+            performance = false
+            [games.4]
+            power_profile = "performance"
+            performance = false
+            [games.5]
+            "#,
+        )
+        .unwrap();
+        let of = |key: &str| config.games[key].layer.power_profile;
+        assert_eq!(config.general.power_profile, Some(PowerProfile::Balanced));
+        assert_eq!(
+            config.regex[0].layer.power_profile,
+            Some(PowerProfile::Performance)
+        );
+        assert_eq!(of("1"), Some(PowerProfile::PowerSaver));
+        assert_eq!(of("2"), Some(PowerProfile::Keep));
+        assert_eq!(of("3"), Some(PowerProfile::Keep));
+        assert_eq!(of("4"), Some(PowerProfile::Performance));
+        assert_eq!(of("5"), None);
+        assert_eq!(PowerProfile::PowerSaver.to_string(), "power-saver");
+        assert_eq!(PowerProfile::Balanced.as_switch(), None);
+    }
+
+    #[test]
+    fn a_broken_file_is_an_error_with_its_line() {
+        let error = Config::parse("[default\nx3d_mode = 1").unwrap_err();
+        assert!(error.contains("line 1"), "{error}");
+    }
+
+    #[test]
+    fn appids_are_digits_only() {
+        assert!(is_appid("427520"));
+        assert!(!is_appid("wow.exe"));
+        assert!(!is_appid(""));
+    }
+}

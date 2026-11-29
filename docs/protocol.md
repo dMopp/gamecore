@@ -1,0 +1,647 @@
+# GameCore – socket protocol (version 2)
+
+How a client (the GTK UI, the `gamecore` command line, a script) talks to the running daemon.
+It is the interface behind what the [README](../README.md) describes from the user's side:
+the [two layers of configuration](../README.md#profiles-made-while-the-daemon-runs),
+[who may do what](../README.md#who-may-do-what) and [the window](../README.md#the-window).
+
+## Transport
+
+- **Socket:** Unix stream socket `/run/gamecore/gamecore.sock`, mode `0666`, in the directory
+  `/run/gamecore` (`0755`, owned by root). The daemon creates it before it reports ready, so a
+  client started after `gamecore.service` finds it.
+- **Daemon not running:** connecting fails with `ENOENT` (no file) or `ECONNREFUSED` (a file
+  left behind by a daemon that died). Both mean "not running"; nothing else has to be checked.
+  A client must use its own timeouts (connect and read) and must never block its UI on a call.
+- **Who may do what:** the daemon reads the credentials of the connecting process from the
+  kernel (`SO_PEERCRED`, `SO_PEERGROUPS`), as they were when it connected.
+  - Reading: everyone.
+  - Writing (every method marked *write*): uid 0, the user the daemon itself runs as (root
+    for the service; whoever started a daemon of their own), and processes that have the
+    write group as their primary or among their supplementary groups. The write group is
+    `wheel` unless the declarative configuration names another one (`write_group`; the
+    Debian package sets `sudo`). Everyone else gets the error `permission_denied`. `hello`
+    says whether this connection may write, and the name of the group (`write_group`).
+  - A user who was just added to the group has to log in again, as for `sudo`.
+
+## Framing
+
+- UTF-8, **one JSON message per line**, terminated by `\n`. A message never contains a raw
+  line break (JSON escapes them). Empty lines are ignored.
+- The messages are [JSON-RPC 2.0](https://www.jsonrpc.org/specification): request, response,
+  notification. Batches (a JSON array) are not supported.
+- A client may send several requests without waiting; the answers come in the order of the
+  requests. Notifications (events) may arrive between two answers.
+
+Request – `id` is a number or a string and is echoed; `params` is an object and may be left
+out when a method needs none. Unknown keys in `params` are an error (`invalid_params`).
+A request without `id` is a JSON-RPC notification: it is carried out and never answered.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"hello"}
+```
+
+Answer – exactly one of `result` and `error`:
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"protocol":1}}
+{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":"only root and members of the group wheel may change profiles","data":{"name":"permission_denied"}}}
+```
+
+Event (a notification: no `id`, never answered), only after `subscribe`:
+
+```json
+{"jsonrpc":"2.0","method":"event","params":{"event":"game_started","data":{}}}
+```
+
+## Errors
+
+`error.code` is stable; `error.data.name` is the same as a word. `error.message` is English
+text for people and may change. Further keys in `error.data` are named with the method.
+
+| code | name | meaning |
+|---|---|---|
+| -32700 | `parse_error` | the line is not JSON; `id` is null; the connection stays open |
+| -32600 | `invalid_request` | not a request object (no `method`, a batch, `id` of a wrong type) |
+| -32601 | `method_not_found` | unknown method |
+| -32602 | `invalid_params` | missing, unknown or wrongly typed parameter |
+| -32603 | `internal_error` | the daemon's fault; please report |
+| 1 | `permission_denied` | a *write* method from a connection that may only read |
+| 2 | `invalid_profile` | the profile or the imported text is not valid; `message` says why, as `gamecore check` does |
+| 3 | `invalid_pattern` | a regex pattern is not valid, too long or too large once compiled |
+| 4 | `not_found` | the profile, game or process named does not exist |
+| 5 | `read_only` | the entry is declarative; it can be overridden, not changed or deleted |
+| 6 | `conflict` | `if_revision` does not match: someone else changed the configuration |
+| 7 | `storage_failed` | the daemon cannot write its file; nothing was changed |
+| 8 | `state_invalid` | the daemon's file on disk is broken; only `profiles.import` with `mode: "replace"` writes |
+| 9 | `too_large` | the request line is longer than the limit; the connection is closed |
+| 10 | `too_many_connections` | sent once with `id` null right after connecting; the connection is closed |
+| 11 | `timeout` | a request line was begun and not finished in time; the connection is closed |
+
+## Limits
+
+The daemon's scan loop never waits for a client. What a client can rely on:
+
+| what | limit | then |
+|---|---|---|
+| request line | 262144 bytes (256 KiB) including `\n` | `too_large`, closed |
+| time from the first byte of a line to its `\n` | 5 s | `timeout`, closed |
+| connections in total / per user (root exempt) | 64 / 16 | `too_many_connections`, closed |
+| connection without a subscription and without a request | 300 s | closed without a message |
+| unsent answers and events of one connection | 4 MiB | closed without a message |
+| time spent on requests | about 0.2 s per second, all clients together | answers are delayed, never refused |
+| `regex.test`: pattern / compiled / matching | 4096 bytes / 1 MiB / 100 ms | `invalid_pattern` / `invalid_pattern` / `truncated: true` |
+
+After a connection was closed a client connects again and reads the state anew.
+
+## Versions
+
+`hello` returns `protocol`, a whole number, now `2`. Within one version only things are
+added: methods, keys in results, events, error codes. A client must ignore keys and events it
+does not know. Anything that would break a client that follows this document raises the number.
+
+### What version 2 changed
+
+The setting `performance` (on or off) became `power_profile` (one of the profiles of
+power-profiles-daemon). Nothing else changed; no method, error code or event was renamed.
+
+| where | version 1 | version 2 |
+|---|---|---|
+| a profile in results (`profiles.list`, `profiles.effective`, `profiles.check`/`set`/`import` answers, `builtin`) | `"performance": true` / `false` | `"power_profile": "performance"` / `"balanced"` / `"power-saver"` / `"keep"`; the key `performance` is never sent |
+| a profile in requests (`profiles.check`, `profiles.set`) and TOML text (`profiles.import`) | `performance` (bool) | `power_profile` (string); `performance` is still read: `true` means `"performance"`, `false` means `"keep"`; both keys in one profile are `invalid_profile` |
+| `why.fields` (`status`, `profiles.effective`, the game events) | key `performance` | key `power_profile` |
+| `hardware.settings.power_profile.profile_key` (and `support` in `status`) | `"performance"` | `"power_profile"` |
+| `hardware.settings.power_profile` | – | new key `values`: the profiles this machine offers |
+| `status.settings.<name>`, event `setting_changed` | – | new key `skipped`, only present while a wanted value is not offered here; the event is also sent when `skipped` comes or goes |
+| `status.settings.power_profile.set` | `"performance"` or null | any of the three profiles or null |
+| `status.forced`, `force_settings` | `"performance"` | `"power_profile"` (`"performance"` is still read in the configuration) |
+| `profiles.export` | `performance = true` | `power_profile = "performance"` |
+
+## Methods for everyone (read)
+
+### `hello`
+
+No parameters. Who the daemon is and what this connection may do.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"hello"}
+{"jsonrpc":"2.0","id":1,"result":{
+  "protocol": 2,
+  "version": "0.1.0-alpha.1",
+  "pid": 1234,
+  "started": 1764412800,
+  "dry_run": false,
+  "write": true,
+  "write_group": "wheel",
+  "revision": 3
+}}
+```
+
+- `version`: version of the daemon. `started`: unix time it started. `dry_run`: it was started
+  with `--dry-run` and changes no setting.
+- `write`: may this connection call *write* methods.
+- `revision`: counts the configurations the daemon has adopted since it started (1 at start,
+  one more with every reload and every change through the socket). See `if_revision`.
+
+### `status`
+
+No parameters. The same object as `gamecore status --json`.
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"status"}
+{"jsonrpc":"2.0","id":2,"result":{
+  "games": [
+    {
+      "key": "wow.exe",
+      "name": "World of Warcraft (wow.exe)",
+      "pids": [4242, 4250],
+      "since": 1764413000,
+      "profile": "x3d_mode=cache, performance profile",
+      "why": {
+        "layers": [{"kind":"general"}, {"kind":"regex","name":"wine-games"}, {"kind":"game","key":"wow.exe"}],
+        "fields": {
+          "x3d_mode": {"kind":"regex","name":"wine-games"},
+          "disable_split_lock": {"kind":"general"},
+          "power_profile": {"kind":"builtin"},
+          "start": {"kind":"game","key":"wow.exe"},
+          "stop": {"kind":"builtin"}
+        }
+      }
+    }
+  ],
+  "settings": {
+    "x3d_mode": {
+      "current": "cache", "set": "cache", "restore": "frequency",
+      "support": {"state":"applicable","reason":"the kernel driver amd_x3d_vcache offers the switch between cache and frequency mode","hint":null,"profile_key":"x3d_mode","forced":false}
+    },
+    "split_lock_mitigate": {
+      "current": "1", "set": null, "restore": null,
+      "support": {"state":"no_effect","reason":"this processor reports bus-lock detection only, for which the kernel warns but never slows a program down","hint":null,"profile_key":"disable_split_lock","forced":false}
+    },
+    "power_profile": {
+      "current": "performance", "set": "performance", "restore": "balanced",
+      "support": {"state":"applicable","reason":"power-profiles-daemon is running; its profile is switched","hint":null,"profile_key":"power_profile","forced":false,"values":["performance","balanced","power-saver"]}
+    }
+  },
+  "forced": [],
+  "gamemode": null
+}}
+```
+
+- `games[]`: `key` is the Steam AppId or the lower-case program name; `name` is how the game
+  is called in messages; `since` unix time; `profile` the effective settings in words; `why`
+  which profiles apply (weakest first) and which of them decided each setting. An entry of
+  `why` is a **profile reference** (see [Profiles](#profiles)); `{"kind":"builtin"}` means no
+  profile sets the field.
+- `settings.<name>`: `current` the value right now (null: this machine does not have the
+  setting; the daemon reads the values at most once per second), `set` what GameCore wrote
+  (null: no game wants it), `restore` what it returns to, `support` the same object as in
+  `hardware`.
+- `settings.<name>.skipped`: absent, or `{"value":"power-saver","reason":"…"}` while the
+  running games want a value this machine does not offer. Nothing is written then (`set` is
+  null); it is a remark, not an error. Today only `power_profile` can have it.
+- `settings.power_profile.set`: with several games at once the strongest wish wins:
+  `"performance"` over `"balanced"` over `"power-saver"`; a game with `"keep"` asks for
+  nothing.
+- `forced`: the settings named in `force_settings`, by the name profiles use.
+- `gamemode`: null, or while Feral GameMode is in use
+  `{"users":["alice"],"pids":[900],"clients":1,"since":1764413100,"message":"…","advice":["…"]}`
+  (`clients` null: the daemon could not ask). GameCore changes no setting then.
+
+### `hardware`
+
+No parameters. The same object as `gamecore hardware --json`, as the daemon sees the machine
+(looked at when it starts and on every reload).
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"hardware"}
+{"jsonrpc":"2.0","id":3,"result":{
+  "cpu": {
+    "vendor": "AuthenticAMD", "model_name": "AMD Ryzen 9 9950X3D 16-Core Processor",
+    "family": 26, "model": 68, "logical_cpus": 32, "kernel": "7.3.6",
+    "l3_caches": [{"cpus":"0-7,16-23","size_kb":98304}, {"cpus":"8-15,24-31","size_kb":32768}],
+    "x3d": "some_cores", "hybrid": null, "split_lock_detect": false, "bus_lock_detect": true
+  },
+  "settings": {
+    "x3d_mode": {"state":"applicable","reason":"…","hint":null,"profile_key":"x3d_mode","forced":false},
+    "split_lock_mitigate": {"state":"no_effect","reason":"…","hint":null,"profile_key":"disable_split_lock","forced":false},
+    "power_profile": {"state":"applicable","reason":"…","hint":null,"profile_key":"power_profile","forced":false,"values":["performance","balanced","power-saver"]}
+  }
+}}
+```
+
+- `cpu.x3d`: `"none"`, `"all_cores"`, `"some_cores"`, `"unknown"`. `cpu.hybrid`: null or
+  `{"performance_cpus":"0-15","efficiency_cpus":"16-23","low_power_cpus":null}`.
+- `settings.<name>.state`: `"applicable"` (written), `"no_effect"` (there, but changes nothing
+  here: not written unless `forced`), `"not_applicable"` (not there). `reason` one sentence,
+  `hint` what the user can do or null, `profile_key` the key in a profile that drives the
+  setting, `forced` it is listed in `force_settings`.
+- `settings.power_profile.values`: the values of `power_profile` this machine can set,
+  strongest first. With power-profiles-daemon these are the profiles it offers (its property
+  `Profiles`), for instance `["balanced","power-saver"]` on a machine without a performance
+  profile. Without power-profiles-daemon the CPU governor is switched instead, which can only
+  do `["performance"]`. `[]` when the setting is not applicable. `"keep"` is always possible
+  and never listed. A profile may still name a value that is missing here: it is accepted
+  (one configuration is shared between machines) and skipped on this machine, see
+  `status.settings.<name>.skipped`. The other settings have no `values`.
+
+## Profiles
+
+### The two layers
+
+| `source` | file | written by |
+|---|---|---|
+| `"config"` | `/etc/gamecore/config.toml` | the administrator or the NixOS module; read-only for the daemon |
+| `"state"` | `/var/lib/gamecore/profiles.toml` | the daemon only, through the *write* methods |
+
+- A `state` entry **replaces** the `config` entry of the same identity as a whole (it is not
+  laid over it field by field). Delete the `state` entry and the `config` entry applies again.
+- A `config` entry cannot be changed or deleted here, only overridden – for a game or a regex
+  profile for instance by an entry with `ignore: true`.
+- Regex profiles of both layers are tried in one order: highest `priority` first; on a tie
+  `state` before `config`; within a layer the order of the file. A `config` regex profile
+  that is overridden is not tried.
+- `force_settings`, `poll_interval`, `grace`, `min_uid` and `detect_steam` exist in `config`
+  only.
+
+### A profile as JSON
+
+The keys are those of the TOML tables (`config.example.toml`). Three kinds; the first one or
+two keys are the **profile reference** that names a profile everywhere in this protocol:
+
+| kind | reference | further keys |
+|---|---|---|
+| general | `{"kind":"general"}` | settings |
+| regex | `{"kind":"regex","name":"wine-games"}` | `pattern` (required), `target` (`"name"` or `"cmdline"`, default `"name"`), `priority` (whole number, default 0), `ignore` (default false), settings |
+| game | `{"kind":"game","key":"wow.exe"}` | `name` (display name, optional), `ignore` (default false), settings |
+
+- Settings, each optional: `x3d_mode` (`"cache"`, `"frequency"`, `"keep"`),
+  `disable_split_lock` (bool), `power_profile` (`"performance"`, `"balanced"`,
+  `"power-saver"`, `"keep"`), `start` (string), `stop` (string). A setting that is absent or
+  null is inherited from the weaker layers (game > regex > general > built-in).
+- `power_profile` names the profile of power-profiles-daemon a game runs with; `"keep"` leaves
+  the profile alone. It goes back to what it was before the game, unless someone else changed
+  it meanwhile.
+- The older key `performance` (bool) is still read in requests and in TOML text: `true` is
+  `"performance"`, `false` is `"keep"`. A profile with both keys is `invalid_profile`.
+  Results never carry it.
+- Mind the two meanings of `name`: for a regex profile it is the identity, for a game profile
+  the display name; the identity of a game profile is `key` (Steam AppId, or the program name;
+  the daemon lower-cases it).
+- In results a profile also carries `source`, and `shadowed` (true: a `state` entry of the
+  same identity replaces this `config` entry; it is not in effect). A regex profile carries
+  `order`: its place in the order of evaluation, counted from 1, null when shadowed. In
+  results `target`, `priority` and `ignore` are always present; settings that are not set
+  are absent.
+- A regex profile taken unchanged from a template of `gamecore template` carries `template`,
+  the name of that template (`"wine"`): its name, `pattern`, `target` and `ignore` are those
+  of a profile of the template. Priority and settings may differ. Absent for any other regex
+  profile. Daemons from before this key send neither it nor `templates` (see
+  `profiles.list`); a client cannot tell then.
+
+### `profiles.list`
+
+No parameters. Every profile of both layers.
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"profiles.list"}
+{"jsonrpc":"2.0","id":4,"result":{
+  "revision": 3,
+  "version": 1,
+  "sources": {
+    "config": {"path": "/etc/gamecore/config.toml", "present": true},
+    "state": {"path": "/var/lib/gamecore/profiles.toml", "present": true, "error": null}
+  },
+  "builtin": {"x3d_mode":"cache","disable_split_lock":true,"power_profile":"performance","start":"","stop":""},
+  "profiles": [
+    {"kind":"general","source":"config","shadowed":false,"x3d_mode":"cache","power_profile":"performance"},
+    {"kind":"regex","name":"wine-games","source":"config","shadowed":true,"order":null,
+     "pattern":"\\.exe$","target":"name","priority":0,"ignore":false,"template":"wine"},
+    {"kind":"regex","name":"launchers","source":"config","shadowed":false,"order":1,
+     "pattern":"^(battle\\.net|agent)\\.exe$","target":"name","priority":100,"ignore":true},
+    {"kind":"regex","name":"wine-games","source":"state","shadowed":false,"order":2,
+     "pattern":"\\.exe$","target":"name","priority":0,"ignore":false,"template":"wine",
+     "x3d_mode":"frequency"},
+    {"kind":"game","key":"427520","source":"config","shadowed":false,"name":"Factorio","ignore":false,"x3d_mode":"frequency"},
+    {"kind":"game","key":"wow.exe","source":"state","shadowed":false,"name":"World of Warcraft","ignore":false,"start":"notify-send hi"}
+  ],
+  "regex_order": ["launchers", "wine-games"],
+  "templates": {"wine": ["wine-steam", "wine-system", "wine-launchers", "wine-launcher-dirs", "wine-games"]}
+}}
+```
+
+- `version`: the format version of the configuration the daemon writes.
+- `sources.state.present`: the file exists. `sources.state.error`: null, or why the layer is
+  not in use (the file on disk is broken, or the daemon has no directory to write to). With
+  an error the daemon runs on `config` alone.
+- `builtin`: what a game gets where no profile sets a field.
+- `profiles`: general first, then regex, then game; within a kind `config` before `state`,
+  regex profiles in the order of their file, games by key.
+- `regex_order`: the names of the regex profiles in effect, in the order they are tried. The
+  first one that matches a process applies; the others do not.
+- `templates`: the templates this daemon has built in (`gamecore template`), each with the
+  names of its regex profiles: `{"wine": ["wine-steam", "wine-system", "wine-launchers",
+  "wine-launcher-dirs", "wine-games"]}`. Which of them are in use is said by `template` on
+  each regex profile.
+
+### `profiles.effective`
+
+What a game gets after merging. Parameters – exactly one of `key` and `pid`:
+
+| key | type | meaning |
+|---|---|---|
+| `key` | string | a game key. A running game is answered as the daemon applies it. Otherwise the regex profile is chosen as for a program of that name (for an AppId: as for Steam's `reaper` process of that game). |
+| `pid` | number | a running process; answered as if it were scanned now |
+| `argv` | array of strings | with `key` only: the command line to choose the regex profile by, instead of the name |
+
+```json
+{"jsonrpc":"2.0","id":5,"method":"profiles.effective","params":{"key":"wow.exe"}}
+{"jsonrpc":"2.0","id":5,"result":{
+  "key": "wow.exe",
+  "name": "World of Warcraft",
+  "recognised": true,
+  "ignore": false,
+  "running": true,
+  "regex": "wine-games",
+  "profile": {"x3d_mode":"frequency","disable_split_lock":true,"power_profile":"performance","start":"notify-send hi","stop":""},
+  "describe": "x3d_mode=frequency, split-lock mitigation off, performance profile",
+  "why": {
+    "layers": [{"kind":"general"}, {"kind":"regex","name":"wine-games"}, {"kind":"game","key":"wow.exe"}],
+    "fields": {"x3d_mode":{"kind":"regex","name":"wine-games"},"disable_split_lock":{"kind":"builtin"},
+               "power_profile":{"kind":"general"},"start":{"kind":"game","key":"wow.exe"},"stop":{"kind":"builtin"}}
+  }
+}}
+```
+
+- `recognised`: the configuration makes this a game candidate (Steam started it, it has a
+  game profile, or a regex profile matches). False: the profile is what it would get.
+- `ignore`: the configuration says it is no game. `running`: the daemon looks after it now.
+- `regex`: the name of the regex profile that applies, or null.
+- Errors: `not_found` (no process `pid`, or it belongs to a user this connection may not
+  see, see `processes.list`).
+
+## Processes
+
+### Whose processes a connection sees
+
+A connection that may write sees the processes of every regular user (uid ≥ `min_uid`, the
+ones the daemon scans). Every other connection sees only the processes of its own user: a
+command line can hold what is nobody else's business, and where `/proc` is mounted with
+`hidepid` the daemon must not undo that.
+
+### A process as JSON
+
+```json
+{"pid": 4242, "uid": 1000, "user": "alice", "name": "wow.exe",
+ "cmdline": "C:\\Program Files (x86)\\World of Warcraft\\_retail_\\Wow.exe -launcherlogin",
+ "cmdline_truncated": false,
+ "game": {"key": "wow.exe", "by": "regex", "regex": "wine-games", "ignored": false, "running": true,
+          "layers": [{"kind":"general"}, {"kind":"regex","name":"wine-games"}, {"kind":"game","key":"wow.exe"}]}}
+```
+
+- `name`: the program name as profiles see it (lower case; under Wine the `.exe`).
+- `cmdline`: the arguments joined by single spaces, as a `"cmdline"` pattern sees them, cut
+  after 1024 characters (`cmdline_truncated`). Patterns are always matched against the whole.
+- `user`: the user name, or `"uid 1000"` where there is none.
+- `game`: null when the process is no game candidate. Otherwise: `key` the game it belongs
+  to; `by` what makes it a candidate – `"steam"` (Steam started it), `"profile"` (its name has
+  a game profile) or `"regex"` (a regex profile matches); `regex` the name of the regex
+  profile that wins for this process, or null; `ignored` the configuration says it is no
+  game; `running` the daemon looks after this game now; `layers` the profiles that apply,
+  weakest first (profile references, as `why.layers`).
+
+### `processes.list`
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `games_only` | bool | false | only processes whose `game` is not null |
+| `limit` | number | 500 | at most this many processes (1 to 2000) |
+
+```json
+{"jsonrpc":"2.0","id":6,"method":"processes.list","params":{"games_only":true}}
+{"jsonrpc":"2.0","id":6,"result":{"processes":[ … ],"total":2,"truncated":false,"age_ms":120}}
+```
+
+- `processes`: by pid. `total`: how many there are; `truncated`: not all are in the answer
+  (`limit`, or the answer would exceed 1 MiB).
+- `age_ms`: how old the list is. The daemon reads `/proc` for requests at most once per second.
+
+### `regex.test`
+
+Try a pattern against the running processes without saving anything: the live preview.
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `pattern` | string | required | as in a regex profile: case is ignored, not anchored |
+| `target` | `"name"` or `"cmdline"` | `"name"` | what the pattern is matched against |
+| `limit` | number | 50 | at most this many matches (1 to 500) |
+
+```json
+{"jsonrpc":"2.0","id":7,"method":"regex.test","params":{"pattern":"^wow","target":"name"}}
+{"jsonrpc":"2.0","id":7,"result":{"matches":[ … ],"total":1,"scanned":212,"truncated":false,"age_ms":300}}
+```
+
+- `matches`: processes (the object above) the pattern matches. `game` in them says what the
+  configuration in effect makes of the process now – not what a profile with this pattern
+  would.
+- `scanned`: how many processes were tried. `truncated`: there are more matches than `limit`,
+  or matching was stopped after 100 ms.
+- Errors: `invalid_pattern` – `message` is what `gamecore check` says for the same mistake
+  without the name of a profile (it shows the pattern with a mark at the mistake, over
+  several lines). An empty pattern is one too: it would match every program.
+
+## Events
+
+### `subscribe`
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `events` | array of strings | all | the events wanted; an unknown name is `invalid_params` |
+
+```json
+{"jsonrpc":"2.0","id":8,"method":"subscribe","params":{"events":["game_started","game_ended"]}}
+{"jsonrpc":"2.0","id":8,"result":{"subscribed":["game_started","game_ended"]}}
+```
+
+Calling it again replaces the choice. `unsubscribe` (no parameters, result
+`{"subscribed":[]}`) ends it. Events are not kept for a client that is not connected: after
+connecting, read the state (`status`, `profiles.list`) and then follow the events.
+
+### The events
+
+```json
+{"jsonrpc":"2.0","method":"event","params":{"event":"game_started","data":{"key":"wow.exe","name":"World of Warcraft (wow.exe)","pids":[4242],"since":1764413000,"profile":"x3d_mode=cache","why":{"layers":[],"fields":{}}}}}
+```
+
+| `event` | when | `data` |
+|---|---|---|
+| `game_started` | the daemon begins to look after a game | the game as in `status.games[]` |
+| `game_changed` | a running game got another profile through a configuration change | the game as in `status.games[]` |
+| `game_ended` | the daemon stops looking after a game | `{"key","name","reason"}`; `reason` is `"ended"` (its processes are gone; the stop command ran) or `"configuration"` (the new configuration no longer counts it as a game; no stop command) |
+| `setting_changed` | the daemon wrote or restored a setting, or no longer holds it; or a wanted value is passed over because the machine does not offer it, or no longer is | `{"name","set","restore"}` as in `status.settings` (`set` null: GameCore holds it no longer); `skipped` as in `status.settings` is added while there is one |
+| `gamemode_changed` | Feral GameMode came into use or went out of use, or what `status.gamemode` says changed (another number of registered games) | `{"gamemode": …}` as `status.gamemode` (null: out of use) |
+| `config_changed` | the daemon adopted a configuration | `{"revision": 4, "cause": "reload"}`; `cause` is `"reload"` (SIGHUP, `systemctl reload`) or `"socket"` (a *write* method) |
+
+After `config_changed` read `profiles.list` again, and `hardware` too: a reload looks at the
+machine again. The settings follow a configuration change with the scan right after it; their
+`setting_changed` events come after `config_changed`. Events are sent after each scan, in
+this order: `config_changed`, the game events, `setting_changed`, `gamemode_changed`.
+
+When the daemon stops or is restarted every connection is closed, without an event. A client
+that follows events treats the end of the connection as "state unknown": it connects again
+(the new daemon counts its `revision` from 1) and reads `status` and `profiles.list` anew.
+
+## Methods that change something (*write*)
+
+All of them change the `state` layer only, write `/var/lib/gamecore/profiles.toml` atomically
+and take effect at once, as a reload does: a running game stays active and gets
+its new profile, only settings that differ are written, no start or stop command runs for the
+change. A running program that becomes a game through the change counts as newly started; one
+that is no game any more is dropped without its stop command.
+
+Every *write* method takes the optional parameter `if_revision` (number): the call fails with
+`conflict` unless the daemon's `revision` is that number. Every result carries the new
+`revision`. A call that fails changes nothing.
+
+### `profiles.check` (read – for everyone)
+
+What `profiles.set` would do, without saving. Same parameters as `profiles.set`
+(`if_revision` is accepted and not looked at), same result without `revision` and with
+`affected`; same errors except `permission_denied`, `conflict`, `storage_failed` and
+`state_invalid`.
+
+```json
+{"jsonrpc":"2.0","id":9,"method":"profiles.check","params":{"profile":{"kind":"game","key":"Wow.exe","x3d_mode":"keep"}}}
+{"jsonrpc":"2.0","id":9,"result":{
+  "profile": {"kind":"game","key":"wow.exe","source":"state","shadowed":false,"ignore":false,"x3d_mode":"keep"},
+  "created": true,
+  "overrides": false,
+  "regex_order": ["launchers", "wine-games"],
+  "affected": [{"key":"wow.exe","name":"World of Warcraft (wow.exe)","before":"x3d_mode=cache, performance profile","after":"performance profile"}]
+}}
+```
+
+- `profile`: the entry as it would be stored (key lower-cased, defaults filled in).
+- `created`: there is no `state` entry of that identity yet. `overrides`: a `config` entry of
+  the same identity exists and is replaced by this one.
+- `regex_order`: the order of evaluation after the change.
+- `affected`: the running games whose effective profile would change, with the profile in
+  words before and after (`after` is `"no game any more"` for one that would be dropped).
+
+### `profiles.set`
+
+Create or replace one `state` entry.
+
+| key | type | meaning |
+|---|---|---|
+| `profile` | object, required | a profile as JSON (kind, identity, further keys). `source`, `shadowed` and `order` are ignored, so an entry from `profiles.list` can be sent back. Any other unknown key is `invalid_profile`. |
+| `replaces` | profile reference | a `state` entry of the same kind that this one takes the place of: rename a regex profile, change the key of a game. It keeps the place in the file. |
+| `if_revision` | number | see above |
+
+```json
+{"jsonrpc":"2.0","id":10,"method":"profiles.set","params":{"profile":{"kind":"regex","name":"wine-games","pattern":"\\.exe$","priority":0,"x3d_mode":"frequency"},"if_revision":3}}
+{"jsonrpc":"2.0","id":10,"result":{
+  "profile": {"kind":"regex","name":"wine-games","source":"state","shadowed":false,"order":2,"pattern":"\\.exe$","target":"name","priority":0,"ignore":false,"x3d_mode":"frequency"},
+  "created": true,
+  "overrides": true,
+  "regex_order": ["launchers", "wine-games"],
+  "revision": 4
+}}
+```
+
+- A new regex profile goes to the end of the file; one that exists keeps its place.
+- A general profile sent with no setting is a profile that sets nothing: it still replaces
+  the `config` one, so the built-in values apply.
+- `replaces` of another kind than `profile` is `invalid_params`. Renaming onto a name or key
+  that another `state` entry already has is `invalid_profile`: nothing is merged or lost.
+- Errors: `invalid_profile`, `invalid_pattern`, `not_found` (`replaces` names no `state`
+  entry), `conflict`, `permission_denied`, `storage_failed`, `state_invalid`. Who is asking
+  is checked first: a connection that may only read gets `permission_denied` whatever else
+  is wrong with the request.
+
+### `profiles.delete`
+
+Remove one `state` entry. Parameters: `profile` (a profile reference, required), `if_revision`.
+
+```json
+{"jsonrpc":"2.0","id":11,"method":"profiles.delete","params":{"profile":{"kind":"regex","name":"wine-games"}}}
+{"jsonrpc":"2.0","id":11,"result":{"uncovered": true, "regex_order": ["launchers", "wine-games"], "revision": 5}}
+```
+
+- `uncovered`: a `config` entry of the same identity applies again.
+- Errors: `read_only` (the profile exists in `config` only), `not_found` (it exists in
+  neither layer), `conflict`, `permission_denied`, `storage_failed`, `state_invalid`.
+
+### `profiles.export` (read – for everyone)
+
+Profiles as TOML text in the format of the configuration file.
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `source` | `"state"`, `"config"`, `"effective"` | `"state"` | one layer, or what is in effect after `state` replaced `config` |
+| `profiles` | array of profile references | all | only these; one that does not exist is `not_found` |
+
+```json
+{"jsonrpc":"2.0","id":12,"method":"profiles.export","params":{"source":"effective"}}
+{"jsonrpc":"2.0","id":12,"result":{"format":"toml","version":1,"count":3,"text":"version = 1\n\n[[regex]]\nname = \"wine-games\"\n…"}}
+```
+
+The text holds `version`, `[default]`, `[[regex]]` and `[games.*]` only – no `force_settings`
+or other top-level keys. Regex profiles are in the order they are tried.
+
+### `profiles.import`
+
+Take profiles from TOML text into the `state` layer, all or nothing.
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `text` | string, required | | TOML in the format of the configuration file, any version the daemon can migrate |
+| `mode` | `"merge"` or `"replace"` | `"merge"` | `merge`: each imported entry is set, other `state` entries stay. `replace`: the `state` layer becomes exactly the imported profiles. |
+| `dry_run` | bool | false | check and report only; then everyone may call it |
+| `if_revision` | number | | see above |
+
+```json
+{"jsonrpc":"2.0","id":13,"method":"profiles.import","params":{"text":"[games.427520]\nname = \"Factorio\"\n","mode":"merge","dry_run":true}}
+{"jsonrpc":"2.0","id":13,"result":{
+  "added": [{"kind":"game","key":"427520"}],
+  "replaced": [],
+  "removed": [],
+  "ignored": [],
+  "regex_order": ["launchers", "wine-games"],
+  "revision": 5
+}}
+```
+
+- `added` / `replaced`: imported entries that were new in `state` / took the place of a
+  `state` entry. `removed`: `state` entries dropped by `mode: "replace"`.
+- `ignored`: top-level keys of the text that are not profiles (`poll_interval`,
+  `force_settings` …); they stay declarative and are not imported.
+- With `dry_run` nothing is saved and `revision` is the current one.
+- `mode: "replace"` also works while the file on disk is broken (`state_invalid`): it is the
+  way out of that without root.
+- Errors: `invalid_profile` (the text is not valid, an invalid pattern included; `message`
+  names line and key), `conflict`, `permission_denied`, `storage_failed`.
+- A request without `dry_run` from a connection that may only read is `permission_denied`.
+
+## Trying it by hand
+
+```
+gamecore call hello
+gamecore call profiles.effective '{"key":"wow.exe"}'
+gamecore call profiles.set '{"profile":{"kind":"game","key":"wow.exe","x3d_mode":"keep"}}'
+gamecore call --follow subscribe
+```
+
+`gamecore call METHOD [PARAMS]` sends one request and prints `result` as JSON; an error goes
+to stderr with exit status 1 (2 when the daemon is not running). `--follow` keeps the
+connection open and prints every event as one line. `--socket PATH` names another socket.
+
+A daemon for development that needs no root and touches nothing:
+
+```
+STATE_DIRECTORY=/tmp/gc gamecore run --dry-run --socket /tmp/gc/gamecore.sock
+gamecore call --socket /tmp/gc/gamecore.sock profiles.list
+```
+
+Without a line-based tool at hand, any program that speaks Unix sockets does:
+`printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"status"}' | socat - UNIX-CONNECT:/run/gamecore/gamecore.sock`

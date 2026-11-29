@@ -1,0 +1,30 @@
+# Arch does not enable, start or stop services from a package; these are the hints instead.
+
+post_install() {
+  echo 'GameCore is installed but not running. To start it now and at every boot:'
+  echo '    systemctl enable --now gamecore.service'
+  echo 'Configuration: /etc/gamecore/config.toml. As installed, Steam games and Wine or Proton'
+  echo 'games outside Steam are recognised (the Wine template is active in that file).'
+  echo 'Besides root, members of the group "wheel" may change profiles through the socket.'
+}
+
+post_upgrade() {
+  if systemctl is-active --quiet gamecore.service 2>/dev/null; then
+    echo 'The running GameCore is still the old version. To switch (a running game is kept):'
+    echo '    systemctl restart gamecore.service'
+  fi
+}
+
+pre_remove() {
+  if systemctl is-enabled --quiet gamecore.service 2>/dev/null ||
+     systemctl is-active --quiet gamecore.service 2>/dev/null; then
+    echo 'GameCore is still enabled or running. Before or after removing the package:'
+    echo '    systemctl disable --now gamecore.service'
+  fi
+}
+
+post_remove() {
+  if [ -d /var/lib/gamecore ]; then
+    echo 'Profiles made in the window are kept in /var/lib/gamecore; delete it if unwanted.'
+  fi
+}

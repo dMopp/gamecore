@@ -1,0 +1,47 @@
+{
+  "cpu": {
+    "vendor": "AuthenticAMD",
+    "model_name": "AMD Ryzen 9 9950X3D 16-Core Processor",
+    "family": 26,
+    "model": 68,
+    "logical_cpus": 32,
+    "kernel": "7.3.6",
+    "l3_caches": [
+      {
+        "cpus": "0-7,16-23",
+        "size_kb": 98304
+      },
+      {
+        "cpus": "8-15,24-31",
+        "size_kb": 32768
+      }
+    ],
+    "x3d": "some_cores",
+    "hybrid": null,
+    "split_lock_detect": false,
+    "bus_lock_detect": true
+  },
+  "settings": {
+    "power_profile": {
+      "state": "applicable",
+      "reason": "power-profiles-daemon is running; its profile is switched",
+      "hint": null,
+      "profile_key": "performance",
+      "forced": false
+    },
+    "split_lock_mitigate": {
+      "state": "no_effect",
+      "reason": "this processor reports bus-lock detection only, for which the kernel warns but never slows a program down",
+      "hint": null,
+      "profile_key": "disable_split_lock",
+      "forced": false
+    },
+    "x3d_mode": {
+      "state": "applicable",
+      "reason": "the kernel driver amd_x3d_vcache offers the switch between cache and frequency mode",
+      "hint": null,
+      "profile_key": "x3d_mode",
+      "forced": false
+    }
+  }
+}
