@@ -52,8 +52,8 @@ sudo systemctl start gamecore
 **What you see:** the window says "GameCore is not installed": the program `gamecore` is not
 on the `PATH` of the window, and there is no socket.
 
-**What to do:** install GameCore and enable its service, as the
-[README](../README.md#installation) says for your distribution. The window is a package of
+**What to do:** install GameCore and enable its service, as
+[Installation](installation.md) says for your distribution. The window is a package of
 its own (`gamecore-ui`) and needs the daemon.
 
 - **NixOS:** `services.gamecore.enable = true;` – `services.gamecore.ui.enable = true;` alone
@@ -214,8 +214,8 @@ gamecore call profiles.list
 gamecore template wine             # the template as GameCore has it built in
 ```
 
-The [README](../README.md#wine-and-proton-games-outside-steam) explains the template and its
-lists.
+[How games are recognised](games.md#wine-and-proton-games-outside-steam) explains the template
+and its lists.
 
 ## A program is taken for a game
 
@@ -238,8 +238,8 @@ ignore = true
 
 A launcher that the wine template should have known is missing from its lists: please
 [report it](#reporting-a-problem) with the names `gamecore scan` shows and the folder they run
-from. The README says
-[where the lists come from](../README.md#where-the-lists-come-from-and-what-to-do-when-a-launcher-is-missing).
+from. [How games are recognised](games.md#where-the-lists-come-from-and-what-to-do-when-a-launcher-is-missing)
+says where the lists come from.
 
 ## No game is recognised at all
 
@@ -346,12 +346,16 @@ In the window: "Save as game profile" on a running game, or "New" under Game pro
 does something:
 
 - **No effect here:** the setting exists but changes nothing on this machine – for instance
-  split-lock mitigation on a processor that only reports bus locks. It is not written.
+  split-lock mitigation on a processor that only reports bus locks, the I/O priority where
+  every disk runs the I/O scheduler `none` (usual for NVMe), or `nice` where the kernel shares
+  the CPU by session first (autogroups). It is not written; `gamecore hardware` names the
+  remedy (the `bfq` scheduler, autogroups off), and GameCore looks again on a reload.
 - **Not available here:** the machine does not have it – no X3D switch, or a power profile that
   power-profiles-daemon does not offer here.
 - **Forced:** it has no effect here and is written anyway, because `force_settings` names it.
 - **Wanted value skipped:** a running game wants a value this machine does not offer; nothing
-  was written.
+  was written. `pin_cores = "cache"` on a processor whose L3 caches all have the same size is
+  such a case, and so is a CPU list with a CPU that is not online.
 
 **What to do:**
 
@@ -382,7 +386,7 @@ GameCore cannot ask GameMode, a running `gamemoded` counts as in use:
 systemctl --user stop gamemoded.service
 ```
 
-The README lists every launcher's switch under [GameMode](../README.md#gamemode).
+[GameMode](gamemode.md#what-you-can-do) lists every launcher's switch.
 
 ## The Hardware page shows an error
 

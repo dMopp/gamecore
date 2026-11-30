@@ -1,6 +1,6 @@
 # System test: the setting scx_scheduler, sched_ext through scx_loader (set-up: sched-ext.nix).
 #
-# Expected: README ("scx_scheduler") and docs/protocol.md. The test aborts at the first failure:
+# Expected: docs/sched-ext.md and docs/protocol.md. The test aborts at the first failure:
 # the steps build on each other.
 #
 # alice is a member of wheel and may change profiles, the games belong to bob.
@@ -14,8 +14,8 @@ from typing import Any, Callable
 SERVICE = "gamecore.service"
 LOADER = "org.scx.Loader /org/scx/Loader"
 MODES = {"auto": 0, "gaming": 1, "powersave": 2, "lowlatency": 3, "server": 4}
-# the schedulers whose program the VM has (sched-ext.nix)
-INSTALLED = ["scx_bpfland", "scx_lavd"]
+# the schedulers whose program the VM has (sched-ext.nix); offered in scx_loader's order
+INSTALLED = {"scx_bpfland", "scx_lavd", "scx_pandemonium"}
 
 
 def journal() -> str:
@@ -119,18 +119,22 @@ with subtest("Offered: hardware names the schedulers scx_loader lists"):
     assert hardware["state"] == "applicable" and hardware["profile_key"] == "scx_scheduler", hardware
     # of scx_loader's list only what is installed in the PATH of its unit
     assert len(supported) > len(INSTALLED), supported
+    offered = [name for name in supported if name in INSTALLED]
     missing = [name for name in supported if name not in INSTALLED]
-    assert hardware["values"] == INSTALLED, hardware
+    assert set(offered) == INSTALLED, supported
+    assert hardware["values"] == offered, hardware
     assert hardware["not_installed"] == missing, hardware
     assert "gaming" in hardware["modes"]["scx_bpfland"], hardware
+    # a scheduler without modes of its own in scx_loader: auto only
+    assert hardware["modes"]["scx_pandemonium"] == ["auto"], hardware
     assert "scx_rusty" not in hardware["modes"], hardware
     command = json.loads(machine.succeed("gamecore hardware --json"))["settings"]["sched_ext"]
-    assert command["values"] == INSTALLED, command
+    assert command["values"] == offered, command
     text = machine.succeed("gamecore hardware")
-    assert "-> offers: " + ", ".join(INSTALLED) + "\n" in text, text
+    assert "-> offers: " + ", ".join(offered) + "\n" in text, text
     assert "-> not installed, not offered: " + ", ".join(missing) in text, text
     assert "-> modes with arguments of their own: " in text, text
-    assert result("bob", "status")["settings"]["sched_ext"]["support"]["values"] == INSTALLED
+    assert result("bob", "status")["settings"]["sched_ext"]["support"]["values"] == offered
     # nothing runs, and GameCore started nothing by asking
     assert running() == "none" and kernel() == "disabled"
     listing = result("bob", "profiles.list")
@@ -246,6 +250,96 @@ with subtest("By hand: a scheduler switched while a game runs stays"):
     assert len(lines(r"^sched_ext: left at 'scx_bpfland/lowlatency' \(changed by someone else while a game was running\)$")) == 1
     stop()
 
+with subtest("No modes: a mode the scheduler has not in scx_loader runs as auto"):
+    # why: scx_loader starts it as in auto, yet reports the mode it was asked for
+    switch("scx_pandemonium", "gaming")
+    wait_for("the kernel runs it", lambda: kernel() == "enabled", 30)
+    stop()
+
+    checked = machine.succeed("gamecore check /etc/gamecore/config.toml")
+    machine.log(checked)
+    assert (
+        'note: scx_mode = "gaming" with scx_scheduler = "scx_pandemonium" (set by game "pan.exe") '
+        "is not a mode of scx_pandemonium in scx_loader on this machine: scx_pandemonium runs in "
+        "auto here"
+    ) in checked.splitlines(), checked
+    start_game("pan")
+    wait_for("pan: scx_pandemonium in auto", lambda: running() == "scx_pandemonium/auto", 5)
+    wait_for("the kernel runs it", lambda: kernel() == "enabled", 30)
+    state = setting()
+    assert (state["set"], state["restore"]) == ("scx_pandemonium/auto", "none"), state
+    said = "scx_pandemonium scheduler (gaming mode) (scx_pandemonium has no gaming mode in scx_loader, so it runs in auto)"
+    assert said in result("bob", "status")["games"][0]["profile"], result("bob", "status")
+    assert said in lines(r"^game started: pan\.exe")[-1], journal()[-2000:]
+    # what is written is what runs
+    assert len(lines(r"^sched_ext: none -> scx_pandemonium/auto$")) == 1, journal()[-2000:]
+    end_game("pan")
+    wait_for("back to none", lambda: running() == "none", 5)
+
+    # what ran before goes back as it was read, its mode included
+    switch("scx_pandemonium", "gaming")
+    start_game("lavd")
+    wait_for("lavd", lambda: running() == "scx_lavd/gaming", 5)
+    assert setting()["restore"] == "scx_pandemonium/gaming", setting()
+    end_game("lavd")
+    wait_for("pandemonium in gaming again", lambda: running() == "scx_pandemonium/gaming", 5)
+    stop()
+
+    # the socket does not save a mode with a scheduler that has it not
+    revision = result("alice", "hello")["revision"]
+    refused = {"kind": "game", "key": "pan2.exe", "scx_scheduler": "scx_pandemonium", "scx_mode": "gaming"}
+    for method in ["profiles.check", "profiles.set"]:
+        status, output = call("alice", method, {"profile": refused})
+        assert status != 0, output
+        assert 'scx_mode = "gaming" is not a mode of scx_pandemonium: scx_loader has only auto for it on this machine' in output, output
+    lavd_modes = result("bob", "hardware")["settings"]["sched_ext"]["modes"]["scx_lavd"]
+    machine.log(f"modes of scx_lavd: {lavd_modes}")
+    for mode in [mode for mode in MODES if mode not in lavd_modes]:
+        status, output = call("alice", "profiles.set", {"profile": {**refused, "scx_scheduler": "scx_lavd", "scx_mode": mode}})
+        assert status != 0 and "is not a mode of scx_lavd" in output, output
+    assert result("alice", "hello")["revision"] == revision, "nothing saved"
+    # auto, or a mode left to the profiles below, is fine
+    for profile in [{**refused, "scx_mode": "auto"}, {"kind": "game", "key": "pan2.exe", "scx_scheduler": "scx_pandemonium"}]:
+        result("alice", "profiles.set", {"profile": profile})
+    result("alice", "profiles.delete", {"profile": {"kind": "game", "key": "pan2.exe"}})
+
+with subtest("Fresh: scx_loader restarted with another configuration, GameCore not"):
+    pid = main_pid()
+    # gaming arguments for scx_pandemonium, which had none
+    machine.succeed(
+        "rm /etc/scx_loader.toml && "
+        "printf 'default_mode = \"Auto\"\\n[scheds.scx_pandemonium]\\ngaming_mode = [\"--no-adaptive\"]\\n' "
+        "> /etc/scx_loader.toml && systemctl restart scx_loader.service"
+    )
+    modes_raw = machine.succeed(f"busctl --system --json=short call {LOADER} org.scx.Loader SchedulerModes s scx_pandemonium")
+    assert json.loads(modes_raw)["data"][0] == [0, 1], modes_raw
+    # the command reads it at once, the socket within a few seconds
+    command = json.loads(machine.succeed("gamecore hardware --json"))["settings"]["sched_ext"]
+    assert command["modes"]["scx_pandemonium"] == ["auto", "gaming"], command
+    wait_for(
+        "the socket offers gaming for scx_pandemonium",
+        lambda: result("bob", "hardware")["settings"]["sched_ext"]["modes"]["scx_pandemonium"] == ["auto", "gaming"],
+        10,
+    )
+    support = result("bob", "status")["settings"]["sched_ext"]["support"]
+    assert support["modes"]["scx_pandemonium"] == ["auto", "gaming"], support
+    assert lines(r"^sched_ext: scx_loader offers now .*scx_pandemonium \(gaming\)"), journal()[-2000:]
+    # the next game start uses it
+    start_game("pan")
+    wait_for("pan: scx_pandemonium in gaming", lambda: running() == "scx_pandemonium/gaming", 5)
+    wait_for("the kernel runs it", lambda: kernel() == "enabled", 30)
+    state = setting()
+    assert (state["set"], state["restore"]) == ("scx_pandemonium/gaming", "none"), state
+    line = lines(r"^game started: pan\.exe")[-1]
+    assert "scx_pandemonium scheduler (gaming mode)" in line and "runs in auto" not in line, line
+    end_game("pan")
+    wait_for("back to none", lambda: running() == "none", 5)
+    # the socket saves gaming with it now
+    gaming = {"kind": "game", "key": "pan2.exe", "scx_scheduler": "scx_pandemonium", "scx_mode": "gaming"}
+    result("alice", "profiles.set", {"profile": gaming})
+    result("alice", "profiles.delete", {"profile": {"kind": "game", "key": "pan2.exe"}})
+    assert main_pid() == pid, "GameCore was not restarted"
+
 with subtest("Missing: a scheduler scx_loader does not list, and no scx_loader at all"):
     checked = machine.succeed("gamecore check /etc/gamecore/config.toml")
     machine.log(checked)
@@ -275,7 +369,7 @@ with subtest("Missing: a scheduler scx_loader does not list, and no scx_loader a
     wait_for("the status names the skipped wish", lambda: "skipped" in setting(), 5)
     state = setting()
     assert state["set"] is None and state["skipped"]["value"] == "scx_rusty/auto", state
-    assert state["skipped"]["reason"] == "scx_rusty is not installed (scx_loader offers only scx_bpfland, scx_lavd on this machine)", state
+    assert state["skipped"]["reason"] == f"scx_rusty is not installed (scx_loader offers only {', '.join(offered)} on this machine)", state
     time.sleep(2)
     assert running() == "none"
     end_game("rusty")

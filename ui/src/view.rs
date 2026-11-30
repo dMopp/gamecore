@@ -6,12 +6,13 @@ use std::collections::BTreeMap;
 
 use crate::backend::{ConfigFile, Daemon, Snapshot};
 use crate::config::{
-    self, is_appid, Config, Layer, PowerProfile, ScxMode, Target, SCX_KEEP, SCX_NONE,
+    self, is_appid, Config, CpuWeight, Layer, Nice, PowerProfile, ScxMode, Target, SCX_KEEP,
+    SCX_NONE, THREADS_KEEP,
 };
 use crate::edit::FromGame;
 use crate::model::{
-    Advice, Game, GameMode, Hardware, Origin, Outcome, SettingStatus, State, Status, Support, Tip,
-    X3d,
+    Advice, Game, GameMode, GameSetting, Hardware, Origin, Outcome, SettingStatus, State, Status,
+    Support, Tip, X3d,
 };
 use crate::protocol::{self, Effective, Kind, Process, ProfileList};
 
@@ -214,16 +215,26 @@ pub enum Field {
     PowerProfile,
     ScxScheduler,
     ScxMode,
+    InhibitIdle,
+    Nice,
+    CpuWeight,
+    IoPriority,
+    PinCores,
     Start,
     Stop,
 }
 
-pub const FIELDS: [Field; 7] = [
+pub const FIELDS: [Field; 12] = [
     Field::X3dMode,
     Field::DisableSplitLock,
     Field::PowerProfile,
     Field::ScxScheduler,
     Field::ScxMode,
+    Field::InhibitIdle,
+    Field::Nice,
+    Field::CpuWeight,
+    Field::IoPriority,
+    Field::PinCores,
     Field::Start,
     Field::Stop,
 ];
@@ -237,6 +248,11 @@ impl Field {
             Field::PowerProfile => "power_profile",
             Field::ScxScheduler => "scx_scheduler",
             Field::ScxMode => "scx_mode",
+            Field::InhibitIdle => "inhibit_idle",
+            Field::Nice => "nice",
+            Field::CpuWeight => "cpu_weight",
+            Field::IoPriority => "io_priority",
+            Field::PinCores => "pin_cores",
             Field::Start => "start",
             Field::Stop => "stop",
         }
@@ -249,6 +265,11 @@ impl Field {
             Field::PowerProfile => "Power profile",
             Field::ScxScheduler => "sched_ext scheduler",
             Field::ScxMode => "Scheduler mode",
+            Field::InhibitIdle => "Screen blanking",
+            Field::Nice => "CPU priority (nice)",
+            Field::CpuWeight => "CPU weight of its unit",
+            Field::IoPriority => "I/O priority",
+            Field::PinCores => "Pin to cores",
             Field::Start => "Start command",
             Field::Stop => "Stop command",
         }
@@ -266,6 +287,11 @@ impl Field {
             Field::PowerProfile => layer.power_profile.map(power_text),
             Field::ScxScheduler => layer.scx_scheduler.as_deref().map(scheduler_text),
             Field::ScxMode => layer.scx_mode.map(scx_mode_text),
+            Field::InhibitIdle => layer.inhibit_idle.map(idle_text),
+            Field::Nice => layer.nice.map(nice_text),
+            Field::CpuWeight => layer.cpu_weight.map(weight_text),
+            Field::IoPriority => layer.io_priority.as_deref().map(io_text),
+            Field::PinCores => layer.pin_cores.as_deref().map(cores_text),
             Field::Start => layer.start.as_deref().map(command_text),
             Field::Stop => layer.stop.as_deref().map(command_text),
         }
@@ -279,6 +305,11 @@ impl Field {
             power_profile: Some(PowerProfile::Performance),
             scx_scheduler: Some(SCX_KEEP.to_string()),
             scx_mode: Some(ScxMode::Auto),
+            inhibit_idle: Some(false),
+            nice: Some(Nice::Keep),
+            cpu_weight: Some(CpuWeight::Keep),
+            io_priority: Some(THREADS_KEEP.to_string()),
+            pin_cores: Some(THREADS_KEEP.to_string()),
             start: Some(String::new()),
             stop: Some(String::new()),
             free: BTreeMap::new(),
@@ -297,6 +328,11 @@ impl Field {
             Field::PowerProfile => &fields.power_profile,
             Field::ScxScheduler => &fields.scx_scheduler,
             Field::ScxMode => &fields.scx_mode,
+            Field::InhibitIdle => &fields.inhibit_idle,
+            Field::Nice => &fields.nice,
+            Field::CpuWeight => &fields.cpu_weight,
+            Field::IoPriority => &fields.io_priority,
+            Field::PinCores => &fields.pin_cores,
             Field::Start => &fields.start,
             Field::Stop => &fields.stop,
         }
@@ -314,6 +350,15 @@ fn x3d_text(mode: config::X3dMode) -> String {
 
 fn split_lock_text(disable: bool) -> String {
     if disable { "Off" } else { "Leave alone" }.to_string()
+}
+
+fn idle_text(inhibit: bool) -> String {
+    if inhibit {
+        "Kept on while playing"
+    } else {
+        "Leave alone"
+    }
+    .to_string()
 }
 
 /// A power profile as power-profiles-daemon names it, for people.
@@ -354,6 +399,50 @@ fn scx_mode_text(mode: ScxMode) -> String {
     scx_mode_name(mode).to_string()
 }
 
+/// A nice value, for people: lower numbers are a higher priority.
+pub fn nice_text(nice: Nice) -> String {
+    match nice {
+        Nice::Keep => "Leave alone".to_string(),
+        Nice::Value(0) => "0 (normal)".to_string(),
+        Nice::Value(value) if value < 0 => format!("{value} (higher priority)"),
+        Nice::Value(value) => format!("{value} (lower priority)"),
+    }
+}
+
+/// A CPU weight, for people: systemd's default is 100.
+pub fn weight_text(weight: CpuWeight) -> String {
+    match weight {
+        CpuWeight::Keep => "Leave alone".to_string(),
+        CpuWeight::Value(100) => "100 (systemd's default)".to_string(),
+        CpuWeight::Value(value) => value.to_string(),
+    }
+}
+
+/// An I/O priority as the daemon writes it (`best-effort/0`, `realtime/4`, `idle`, `none`),
+/// for people.
+pub fn io_text(value: &str) -> String {
+    match value.split_once('/') {
+        Some(("best-effort", level)) => format!("Best effort, level {level}"),
+        Some(("realtime", level)) => format!("Realtime, level {level}"),
+        _ => match value {
+            THREADS_KEEP => "Leave alone".to_string(),
+            "idle" => "Idle".to_string(),
+            "none" => "None (from the CPU priority)".to_string(),
+            other => other.to_string(),
+        },
+    }
+}
+
+/// A choice of cores (`cache`, `p-cores`, a CPU list), for people.
+pub fn cores_text(value: &str) -> String {
+    match value {
+        THREADS_KEEP => "Leave alone".to_string(),
+        "cache" => "Cores with the larger L3 cache".to_string(),
+        "p-cores" => "P-cores".to_string(),
+        list => format!("CPUs {list}"),
+    }
+}
+
 fn command_text(command: &str) -> String {
     if command.is_empty() {
         "None".to_string()
@@ -370,6 +459,12 @@ pub fn setting_title(name: &str) -> String {
         "split_lock_mitigate" => "Split-lock mitigation".to_string(),
         "power_profile" => "Power profile".to_string(),
         "sched_ext" => "sched_ext scheduler".to_string(),
+        "idle_inhibitor" => "Idle inhibitor".to_string(),
+        "units" => "Pausing systemd units".to_string(),
+        "nice" => "CPU priority (nice)".to_string(),
+        "cpu_weight" => "CPU weight of its unit".to_string(),
+        "io_priority" => "I/O priority".to_string(),
+        "pin_cores" => "Pin to cores".to_string(),
         free if config::is_free(free) => free.to_string(),
         other => other.replace('_', " "),
     }
@@ -423,6 +518,9 @@ fn state_text(name: &str, value: &str) -> String {
         ("power_profile", "power-saver") => "Power saver".to_string(),
         ("x3d_mode" | "power_profile", word) => capitalized(word),
         ("sched_ext", value) => sched_ext_text(value),
+        ("idle_inhibitor", "on") => "Held: no screen blanking".to_string(),
+        ("idle_inhibitor", "off") => "Not held".to_string(),
+        (unit, state) if config::is_unit(unit) => capitalized(state),
         (_, other) => other.to_string(),
     }
 }
@@ -524,6 +622,9 @@ pub struct Machine {
     pub schedulers: Option<Vec<String>>,
     /// Per scheduler the modes scx_loader has arguments of its own for.
     pub scheduler_modes: BTreeMap<String, Vec<ScxMode>>,
+    /// The named choices of `pin_cores` this machine has, with their CPUs (`cache`,
+    /// `p-cores`). None: nothing is known, so a named choice is taken to be there.
+    pub cores: Option<BTreeMap<String, String>>,
     /// The free settings of the declarative file: what may be chosen for each and what it is
     /// for (`ProfileList::free`).
     pub free: BTreeMap<String, crate::free::FreeInfo>,
@@ -564,12 +665,32 @@ impl Machine {
                 .is_none_or(|offered| offered.iter().any(|name| name == scheduler))
     }
 
-    /// Has scx_loader arguments of its own for the scheduler in this mode? Where nothing is
-    /// known, yes.
-    pub fn mode_has_arguments(&self, scheduler: &str, mode: ScxMode) -> bool {
-        self.scheduler_modes
-            .get(scheduler)
+    /// Can the game be pinned to `value` here? A CPU list and leaving the cores alone are up to
+    /// the daemon; a named choice needs the machine to have it.
+    pub fn offers_cores(&self, value: &str) -> bool {
+        match value {
+            "cache" | "p-cores" => self
+                .cores
+                .as_ref()
+                .is_none_or(|cores| cores.contains_key(value)),
+            _ => true,
+        }
+    }
+
+    /// Is this a mode of the scheduler in scx_loader (one it has arguments of its own for, or
+    /// auto)? Where nothing is known, yes.
+    pub fn has_mode(&self, scheduler: &str, mode: ScxMode) -> bool {
+        self.modes_of(scheduler)
             .is_none_or(|modes| modes.contains(&mode))
+    }
+
+    /// The modes scx_loader has for a scheduler it offers here, auto among them. None:
+    /// nothing is known (no scheduler, or one that is not offered).
+    pub fn modes_of(&self, scheduler: &str) -> Option<&[ScxMode]> {
+        if !self.offers_scheduler(scheduler) {
+            return None;
+        }
+        self.scheduler_modes.get(scheduler).map(Vec::as_slice)
     }
 }
 
@@ -593,6 +714,7 @@ pub fn machine(snapshot: &Snapshot) -> Machine {
         power_profiles: None,
         schedulers: None,
         scheduler_modes: BTreeMap::new(),
+        cores: None,
         free: snapshot
             .profiles
             .as_ref()
@@ -623,6 +745,9 @@ pub fn machine(snapshot: &Snapshot) -> Machine {
             })
             .collect();
     }
+    machine.cores = machine
+        .support(Field::PinCores)
+        .and_then(|support| support.sets.clone());
     machine.power_profiles = machine
         .support(Field::PowerProfile)
         .and_then(|support| support.values.as_ref())
@@ -635,6 +760,11 @@ pub fn machine(snapshot: &Snapshot) -> Machine {
     machine
 }
 
+/// What pinning is, next to every place that pins a game: the X3D cache mode is no pinning.
+pub const PIN_NOTE: &str = "The game may run on these cores only. The X3D cache mode alone \
+     only ranks the cores; pinning is a strict limit, and a game with more busy threads than \
+     these cores loses the rest. Use it where a measurement showed a gain.";
+
 /// The value a profile row shows, where the machine may not offer it.
 #[derive(Debug, Clone, PartialEq)]
 enum Shown {
@@ -642,6 +772,7 @@ enum Shown {
     Scheduler(String),
     /// The mode, with the scheduler it goes with.
     Mode(String, ScxMode),
+    Cores(String),
 }
 
 /// The value of `field` in an effective profile (`layer`, where it says nothing: `fallback`),
@@ -659,6 +790,11 @@ fn shown(field: Field, layer: &Layer, fallback: &Layer) -> Option<Shown> {
             .or(fallback.power_profile)
             .map(Shown::Power),
         Field::ScxScheduler => scheduler().map(Shown::Scheduler),
+        Field::PinCores => layer
+            .pin_cores
+            .clone()
+            .or(fallback.pin_cores.clone())
+            .map(Shown::Cores),
         Field::ScxMode => Some(Shown::Mode(
             scheduler()?,
             layer.scx_mode.or(fallback.scx_mode)?,
@@ -680,20 +816,29 @@ fn mark_support(row: &mut Row, field: Field, value: Option<Shown>, machine: &Mac
             Some(Shown::Scheduler(name)) if !machine.offers_scheduler(name) => format!(
                 "Skipped on this machine: scx_loader does not offer the scheduler \u{201c}{name}\u{201d}."
             ),
+            Some(Shown::Cores(value)) if !machine.offers_cores(value) => format!(
+                "Skipped on this machine: it has no \u{201c}{}\u{201d}.",
+                cores_text(value)
+            ),
+            Some(Shown::Cores(value)) if value != THREADS_KEEP => {
+                // what the cores are here, and what pinning is and the cache mode is not
+                if let Some(cpus) = machine.cores.as_ref().and_then(|cores| cores.get(value)) {
+                    append(&mut row.subtitle, &format!("Here: CPUs {cpus}."));
+                }
+                append(&mut row.subtitle, PIN_NOTE);
+                return;
+            }
             Some(Shown::Mode(name, mode))
                 if name != SCX_KEEP
                     && name != SCX_NONE
                     && machine.offers_scheduler(name)
-                    && !machine.mode_has_arguments(name, *mode) =>
+                    && !machine.has_mode(name, *mode) =>
             {
-                row.pill = pill("Scheduler defaults", Tone::Neutral);
+                row.pill = pill("Runs as Auto", Tone::Neutral);
                 row.help = Some(help::SETTING);
                 append(
                     &mut row.subtitle,
-                    &format!(
-                        "scx_loader has no arguments of its own for this mode of {name}: it runs \
-                         with the scheduler's defaults, as in Auto."
-                    ),
+                    &format!("Not a mode of {name} in scx_loader: it runs as Auto here."),
                 );
                 return;
             }
@@ -1037,6 +1182,11 @@ pub fn running_layer(game: &Game, list: &ProfileList) -> Layer {
         power_profile: decided(Field::PowerProfile).and_then(|layer| layer.power_profile),
         scx_scheduler: decided(Field::ScxScheduler).and_then(|layer| layer.scx_scheduler),
         scx_mode: decided(Field::ScxMode).and_then(|layer| layer.scx_mode),
+        inhibit_idle: decided(Field::InhibitIdle).and_then(|layer| layer.inhibit_idle),
+        nice: decided(Field::Nice).and_then(|layer| layer.nice),
+        cpu_weight: decided(Field::CpuWeight).and_then(|layer| layer.cpu_weight),
+        io_priority: decided(Field::IoPriority).and_then(|layer| layer.io_priority),
+        pin_cores: decided(Field::PinCores).and_then(|layer| layer.pin_cores),
         start: decided(Field::Start).and_then(|layer| layer.start),
         stop: decided(Field::Stop).and_then(|layer| layer.stop),
         // what the game has now: values the declarative file offers, or "keep"
@@ -1115,6 +1265,9 @@ fn game_card(
         mark_support(&mut row, field, value, support);
         rows.push(row);
     }
+    for (name, setting) in &game.settings {
+        rows.push(thread_row(name, setting));
+    }
     for (name, origin) in &game.why.fields.free {
         let layer = deciding_layer(origin, list);
         let value = layer
@@ -1126,6 +1279,23 @@ fn game_card(
             &format!("From the {origin}"),
             support,
         ));
+    }
+    #[cfg(feature = "measure")]
+    if let Some(held) = &game.temporary {
+        // first of all: what the game runs with now is not what its profile says
+        rows.insert(
+            0,
+            Row::new(
+                "Overridden for a while",
+                held.describe.clone(),
+                format!(
+                    "Set through the socket by uid {} (gamecore measure), for at most {} more. \
+                     The profile applies again when the measurement ends or is interrupted.",
+                    held.uid,
+                    duration_text(held.until.saturating_sub(now))
+                ),
+            ),
+        );
     }
     rows.push(Row::new(
         "Processes",
@@ -1148,7 +1318,11 @@ fn game_card(
             duration_text(now.saturating_sub(game.since)),
             layers_text(&game.why.layers)
         ),
-        pill: pill("Running", Tone::Active),
+        pill: if measuring(game) {
+            pill("Measuring", Tone::Warning)
+        } else {
+            pill("Running", Tone::Active)
+        },
         rows,
         profile: None,
         // without the profiles there is nothing to fill a game profile from
@@ -1157,6 +1331,80 @@ fn game_card(
             action: FromGame::of(&game.key, list),
             editing: editing.clone(),
         }),
+    }
+}
+
+/// What a running game's threads got for one setting (`nice`, `io_priority`, `pin_cores`).
+fn thread_row(name: &str, setting: &GameSetting) -> Row {
+    let title = format!("{} now", setting_title(name));
+    let shown = |value: &str| match name {
+        "io_priority" => io_text(value),
+        "pin_cores" => format!("CPUs {value}"),
+        _ => value.to_string(),
+    };
+    if let Some(skipped) = &setting.skipped {
+        let mut row = Row::new(
+            &title,
+            "Not set",
+            format!(
+                "The game wants {}, which is not set here: {}",
+                match name {
+                    "pin_cores" => cores_text(&skipped.value),
+                    "io_priority" => io_text(&skipped.value),
+                    _ => skipped.value.clone(),
+                },
+                skipped.reason
+            ),
+        );
+        row.pill = pill("Not available here", Tone::Warning);
+        row.help = Some(help::SETTING);
+        return row;
+    }
+    let Some(set) = &setting.set else {
+        return Row::new(&title, "Not set", "");
+    };
+    let restore: Vec<String> = setting
+        .restore
+        .iter()
+        .filter(|value| *value != set)
+        .map(|value| shown(value))
+        .collect();
+    let threads = match setting.threads {
+        1 => "1 thread".to_string(),
+        count => format!("{count} threads"),
+    };
+    if let Some(unit) = &setting.unit {
+        // the weight is the unit's: say what else gets it
+        let mut subtitle = match setting.processes {
+            Some(count) => {
+                format!("Set on {unit}, which holds {count} processes; all of them share it")
+            }
+            None => format!("Set on {unit}"),
+        };
+        if !restore.is_empty() {
+            subtitle.push_str(&format!("; it goes back to {}", restore.join(" or ")));
+        }
+        return Row::new(&title, shown(set), subtitle);
+    }
+    let subtitle = if restore.is_empty() {
+        format!("Set on {threads} of the game")
+    } else {
+        format!(
+            "Set on {threads} of the game; they go back to {} when the game no longer asks for it",
+            restore.join(" or ")
+        )
+    };
+    Row::new(&title, shown(set), subtitle)
+}
+
+/// Is the game overridden for a measurement? Never without the build feature `measure`.
+fn measuring(game: &Game) -> bool {
+    #[cfg(feature = "measure")]
+    return game.temporary.is_some();
+    #[cfg(not(feature = "measure"))]
+    {
+        let _ = game;
+        false
     }
 }
 
@@ -1332,6 +1580,25 @@ fn hardware_page(hardware: &Result<Hardware, String>) -> HardwarePage {
         "CPU flag bus_lock_detect: the kernel only warns.",
     ));
     processor.push(Row::new("Kernel", cpu.kernel.clone(), ""));
+    if let Some(power) = &hardware.power {
+        let batteries: Vec<String> = power
+            .batteries
+            .iter()
+            .map(|battery| match battery.capacity {
+                Some(capacity) => format!("{} {capacity} %", battery.name),
+                None => battery.name.clone(),
+            })
+            .collect();
+        processor.push(Row::new(
+            "Power",
+            if power.on_battery {
+                "On battery"
+            } else {
+                "On AC"
+            },
+            batteries.join(", "),
+        ));
+    }
 
     let settings = hardware
         .settings
@@ -1398,6 +1665,23 @@ fn layer_rows(layer: &Layer, below: &[(Origin, &Layer)], support: &Machine) -> V
                         Field::ScxMode => (
                             scx_mode_text(inherited.scx_mode.value),
                             &inherited.scx_mode.origin,
+                        ),
+                        Field::InhibitIdle => (
+                            idle_text(inherited.inhibit_idle.value),
+                            &inherited.inhibit_idle.origin,
+                        ),
+                        Field::Nice => (nice_text(inherited.nice.value), &inherited.nice.origin),
+                        Field::CpuWeight => (
+                            weight_text(inherited.cpu_weight.value),
+                            &inherited.cpu_weight.origin,
+                        ),
+                        Field::IoPriority => (
+                            io_text(&inherited.io_priority.value),
+                            &inherited.io_priority.origin,
+                        ),
+                        Field::PinCores => (
+                            cores_text(&inherited.pin_cores.value),
+                            &inherited.pin_cores.origin,
                         ),
                         Field::Start => (
                             command_text(&inherited.start.value),
@@ -1976,12 +2260,15 @@ pub fn pattern_preview(pattern: &str, style: PreviewStyle) -> String {
 /// The template whose list of non-games the window speaks about.
 pub const WINE_TEMPLATE: &str = "wine";
 
-/// Where the README says where the lists come from and what to do when a launcher is
-/// missing, in the version of this program.
-pub fn template_readme() -> String {
+/// The section of `docs/games.md` that says where the lists come from and what to do when a
+/// launcher is missing. A test makes sure it is a heading of the file.
+pub const TEMPLATE_LISTS: &str =
+    "where-the-lists-come-from-and-what-to-do-when-a-launcher-is-missing";
+
+/// Where `docs/games.md` says where the lists come from, in the version of this program.
+pub fn template_docs() -> String {
     format!(
-        "https://github.com/dMopp/gamecore/blob/v{}/README.md\
-         #where-the-lists-come-from-and-what-to-do-when-a-launcher-is-missing",
+        "https://github.com/dMopp/gamecore/blob/v{}/docs/games.md#{TEMPLATE_LISTS}",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -2186,7 +2473,7 @@ pub fn template_note(list: &ProfileList, processes: Option<&[Process]>) -> Optio
         },
         state,
         matches,
-        link: template_readme(),
+        link: template_docs(),
     })
 }
 
@@ -2243,6 +2530,11 @@ fn game_purpose(key: &str, layer: &Layer, ignored: bool) -> String {
                 Field::PowerProfile => "the power profile",
                 Field::ScxScheduler => "the sched_ext scheduler",
                 Field::ScxMode => "the scheduler mode",
+                Field::InhibitIdle => "screen blanking",
+                Field::Nice => "the CPU priority",
+                Field::CpuWeight => "the CPU weight of its unit",
+                Field::IoPriority => "the I/O priority",
+                Field::PinCores => "the cores it may run on",
                 Field::Start => "a start command",
                 Field::Stop => "a stop command",
             }
@@ -2398,6 +2690,60 @@ mod tests {
             ("None", "From the built-in default")
         );
         assert!(!start.code);
+    }
+
+    #[cfg(feature = "measure")]
+    #[test]
+    fn a_game_overridden_for_a_measurement_says_so_first() {
+        let mut status: serde_json::Value = serde_json::from_str(STATUS_WITH_GAME).unwrap();
+        status["games"][0]["override"] = serde_json::json!({
+            "settings": {"x3d_mode": "frequency"},
+            "describe": "x3d_mode=frequency",
+            "uid": 1000,
+            "since": 1795951026,
+            "until": 1795951026 + 100,
+        });
+        let measuring = pages(&snapshot(&status.to_string(), CONFIG), 1795951026 + 10);
+        let game = &measuring.overview.games[0];
+        assert_eq!(game.pill.as_ref().unwrap().text, "Measuring");
+        let first = &game.rows[0];
+        assert_eq!(
+            (first.title.as_str(), first.value.as_str()),
+            ("Overridden for a while", "x3d_mode=frequency")
+        );
+        assert!(first.subtitle.contains("uid 1000"), "{}", first.subtitle);
+        assert!(
+            first.subtitle.contains("applies again"),
+            "{}",
+            first.subtitle
+        );
+        // without one the card is as before
+        let pages = pages(&snapshot(STATUS_WITH_GAME, CONFIG), 1795951026);
+        assert_eq!(
+            pages.overview.games[0].pill.as_ref().unwrap().text,
+            "Running"
+        );
+        assert_eq!(pages.overview.games[0].rows[0].title, "Why this profile");
+    }
+
+    #[cfg(not(feature = "measure"))]
+    #[test]
+    fn without_the_feature_measure_an_override_is_not_shown() {
+        let mut status: serde_json::Value = serde_json::from_str(STATUS_WITH_GAME).unwrap();
+        status["games"][0]["override"] = serde_json::json!({
+            "settings": {"x3d_mode": "frequency"},
+            "describe": "x3d_mode=frequency",
+            "uid": 1000,
+            "since": 1795951026,
+            "until": 1795951026 + 100,
+        });
+        let shown = pages(&snapshot(&status.to_string(), CONFIG), 1795951026 + 10);
+        let game = &shown.overview.games[0];
+        assert_eq!(game.pill.as_ref().unwrap().text, "Running");
+        assert!(game
+            .rows
+            .iter()
+            .all(|row| row.title != "Overridden for a while"));
     }
 
     const THP: &str = "/sys/kernel/mm/transparent_hugepage/enabled";
@@ -2726,8 +3072,11 @@ mod tests {
         );
         assert!(machine.offers_scheduler("scx_lavd") && machine.offers_scheduler("none"));
         assert!(!machine.offers_scheduler("scx_cake"));
-        assert!(machine.mode_has_arguments("scx_bpfland", ScxMode::Gaming));
-        assert!(!machine.mode_has_arguments("scx_lavd", ScxMode::Gaming));
+        assert!(machine.has_mode("scx_bpfland", ScxMode::Gaming));
+        assert!(!machine.has_mode("scx_lavd", ScxMode::Gaming));
+        assert!(machine.has_mode("scx_lavd", ScxMode::Auto));
+        assert_eq!(machine.modes_of("scx_lavd"), Some(&[ScxMode::Auto][..]));
+        assert_eq!(machine.modes_of("none"), None);
         // the mode row asks about the scheduler's support
         assert_eq!(
             machine
@@ -2752,8 +3101,11 @@ mod tests {
         assert_eq!(row(&rows, "sched_ext scheduler").pill, None);
         let mode = row(&rows, "Scheduler mode");
         assert_eq!(mode.value, "Gaming");
-        assert_eq!(mode.pill, pill("Scheduler defaults", Tone::Neutral));
-        assert!(!mode.dimmed, "it is set all the same");
+        assert_eq!(mode.pill, pill("Runs as Auto", Tone::Neutral));
+        assert!(mode
+            .subtitle
+            .contains("Not a mode of scx_lavd in scx_loader"));
+        assert!(!mode.dimmed, "the scheduler is set all the same");
         // the built-in value leaves the scheduler alone
         let rows = layer_rows(&Layer::default(), &[], &machine);
         assert_eq!(row(&rows, "sched_ext scheduler").value, "Leave alone");
@@ -2972,6 +3324,30 @@ mod tests {
         assert_eq!(split.pill.as_ref().unwrap().text, "No effect here");
         assert!(split.dimmed);
         assert!(split.subtitle.ends_with("Profile key: disable_split_lock"));
+    }
+
+    #[test]
+    fn the_hardware_page_says_whether_a_laptop_runs_on_battery() {
+        // `gamecore hardware --json --root tests/fixtures/hardware/i5-8350u-laptop`
+        let laptop: Hardware =
+            serde_json::from_str(include_str!("../tests/fixtures/hardware-laptop.json")).unwrap();
+        let page = hardware_page(&Ok(laptop.clone()));
+        let power = row(&page.processor, "Power");
+        assert_eq!(
+            (power.value.as_str(), power.subtitle.as_str()),
+            ("On AC", "BAT0 81 %, BAT1 96 %")
+        );
+        let mut unplugged = laptop;
+        if let Some(power) = &mut unplugged.power {
+            power.on_battery = true;
+        }
+        assert_eq!(
+            row(&hardware_page(&Ok(unplugged)).processor, "Power").value,
+            "On battery"
+        );
+        // a desktop has no battery and no such row
+        let desktop = pages(&snapshot(STATUS_IDLE, CONFIG), 0).hardware;
+        assert!(desktop.processor.iter().all(|row| row.title != "Power"));
     }
 
     #[test]
@@ -3430,7 +3806,7 @@ mod tests {
             "Made a game by \u{201c}wine-games\u{201d}"
         );
         assert!(note.link.starts_with(&format!(
-            "https://github.com/dMopp/gamecore/blob/v{}/README.md#where-the-lists-come-from",
+            "https://github.com/dMopp/gamecore/blob/v{}/docs/games.md#where-the-lists-come-from",
             env!("CARGO_PKG_VERSION")
         )));
     }
@@ -3731,6 +4107,13 @@ mod tests {
                 env!("CARGO_PKG_VERSION")
             )
         );
+        // the page that says where the lists of the wine template come from
+        assert!(
+            anchors(include_str!("../../docs/games.md"))
+                .iter()
+                .any(|heading| heading == TEMPLATE_LISTS),
+            "docs/games.md has no heading for #{TEMPLATE_LISTS}"
+        );
         // the anchor rule itself, on headings with punctuation
         assert_eq!(
             anchors("## GameCore runs, but its socket does not answer\n### A: b_c (d)"),
@@ -3901,5 +4284,105 @@ mod tests {
         assert!(advice_page(&Ok(unknown))
             .description
             .contains("Void Linux is no distribution GameCore knows"));
+    }
+
+    #[test]
+    fn priorities_and_cores_are_shown_in_words_and_pinning_says_what_it_is() {
+        assert_eq!(nice_text(Nice::Value(-5)), "-5 (higher priority)");
+        assert_eq!(io_text("best-effort/0"), "Best effort, level 0");
+        assert_eq!(io_text("none"), "None (from the CPU priority)");
+        assert_eq!(cores_text("cache"), "Cores with the larger L3 cache");
+        assert_eq!(cores_text("0-3"), "CPUs 0-3");
+
+        let machine = Machine {
+            cores: Some([("cache".to_string(), "0-7,16-23".to_string())].into()),
+            ..Machine::default()
+        };
+        let game = Layer {
+            nice: Some(Nice::Value(-5)),
+            pin_cores: Some("cache".to_string()),
+            ..Layer::default()
+        };
+        let rows = layer_rows(&game, &[], &machine);
+        let pin = rows.iter().find(|row| row.title == "Pin to cores").unwrap();
+        assert_eq!(pin.value, "Cores with the larger L3 cache");
+        assert!(
+            pin.subtitle.contains("Here: CPUs 0-7,16-23"),
+            "{}",
+            pin.subtitle
+        );
+        assert!(
+            pin.subtitle.contains("only ranks the cores"),
+            "{}",
+            pin.subtitle
+        );
+        let p_cores = Layer {
+            pin_cores: Some("p-cores".to_string()),
+            ..Layer::default()
+        };
+        let rows = layer_rows(&p_cores, &[], &machine);
+        let pin = rows.iter().find(|row| row.title == "Pin to cores").unwrap();
+        assert!(
+            pin.subtitle.contains("Skipped on this machine"),
+            "{}",
+            pin.subtitle
+        );
+        // inherited: leave alone, from the built-in values
+        let rows = layer_rows(&Layer::default(), &[], &machine);
+        let nice = rows
+            .iter()
+            .find(|row| row.title == "CPU priority (nice)")
+            .unwrap();
+        assert_eq!(nice.value, "Leave alone");
+
+        let row = thread_row(
+            "nice",
+            &GameSetting {
+                set: Some("-5".to_string()),
+                restore: vec!["0".to_string(), "2".to_string()],
+                threads: 42,
+                skipped: None,
+                ..GameSetting::default()
+            },
+        );
+        assert_eq!(row.title, "CPU priority (nice) now");
+        assert_eq!(row.value, "-5");
+        assert_eq!(
+            row.subtitle,
+            "Set on 42 threads of the game; they go back to 0 or 2 when the game no longer asks for it"
+        );
+        let row = thread_row(
+            "pin_cores",
+            &GameSetting {
+                skipped: Some(crate::model::Skipped {
+                    value: "cache".to_string(),
+                    reason: "every L3 cache has the same size".to_string(),
+                }),
+                ..GameSetting::default()
+            },
+        );
+        assert_eq!(row.value, "Not set");
+        assert!(row
+            .subtitle
+            .contains("Cores with the larger L3 cache, which is not set here"));
+        let row = thread_row(
+            "cpu_weight",
+            &GameSetting {
+                set: Some("1000".to_string()),
+                restore: vec!["[not set]".to_string()],
+                unit: Some("app-steam@1.scope (user 1000)".to_string()),
+                processes: Some(57),
+                ..GameSetting::default()
+            },
+        );
+        assert_eq!(row.title, "CPU weight of its unit now");
+        assert_eq!(
+            row.subtitle,
+            "Set on app-steam@1.scope (user 1000), which holds 57 processes; all of them share it; it goes back to [not set]"
+        );
+        assert_eq!(
+            weight_text(CpuWeight::Value(100)),
+            "100 (systemd's default)"
+        );
     }
 }

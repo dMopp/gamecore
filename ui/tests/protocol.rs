@@ -739,3 +739,76 @@ fn a_pattern_of_many_lines_is_saved_and_listed_as_it_was_written() {
     // changed, so no longer the template's
     assert_eq!(own.template, None);
 }
+
+/// A running game's priorities and cores go into its own profile on a daemon that knows the
+/// keys; a daemon from before them is not sent them. A setting without effect here, or cores
+/// the machine lacks, are left to be inherited.
+#[test]
+fn the_priorities_and_cores_of_a_running_game_are_kept_only_where_the_daemon_knows_them() {
+    for threads in [true, false] {
+        let fixture = fixture(if threads {
+            "threads-new"
+        } else {
+            "threads-old"
+        });
+        fixture.mock.with(|state| {
+            state.threads = threads;
+            // a daemon from before the keys cannot have them in its files either
+            let text = if threads {
+                "[default]\nnice = -5\nio_priority = \"best-effort/0\"\n\
+                 [games.\"game.exe\"]\npin_cores = \"cache\"\n"
+            } else {
+                "[games.\"game.exe\"]\nx3d_mode = \"cache\"\n"
+            };
+            state.config = mock::profiles_of(&Config::parse(text).unwrap(), Source::Config);
+        });
+        let mut client = client(&fixture);
+        let list: ProfileList = client.ask("profiles.list", Value::Null).unwrap();
+        assert_eq!(list.knows_threads(), threads);
+        let mut why = gamecore_ui::model::Why::default();
+        why.fields.nice = Origin::General;
+        why.fields.io_priority = Origin::General;
+        why.fields.pin_cores = Origin::Game {
+            key: "game.exe".to_string(),
+        };
+        let game = Game {
+            key: "game.exe".to_string(),
+            name: "game.exe".to_string(),
+            why,
+            ..Game::default()
+        };
+        // I/O priorities do nothing here
+        let support = |key: &str, state| Support {
+            state,
+            profile_key: key.to_string(),
+            ..Support::default()
+        };
+        let machine = Machine {
+            support: [
+                (
+                    "nice".to_string(),
+                    support("nice", SupportState::Applicable),
+                ),
+                (
+                    "io_priority".to_string(),
+                    support("io_priority", SupportState::NoEffect),
+                ),
+            ]
+            .into(),
+            cores: Some([("cache".to_string(), "0-7,16-23".to_string())].into()),
+            ..Machine::default()
+        };
+        let draft = from_game(&game, &list, &machine);
+        let params = draft.params(true, list.power_form());
+        let profile = &params["profile"];
+        if threads {
+            assert_eq!(profile["nice"], -5, "{params}");
+            assert_eq!(profile["pin_cores"], "cache", "{params}");
+            assert!(profile.get("io_priority").is_none(), "{params}");
+        } else {
+            assert!(profile.get("nice").is_none(), "{params}");
+        }
+        let saved: Checked = client.ask("profiles.set", params).unwrap();
+        assert!(saved.created || !saved.overrides);
+    }
+}

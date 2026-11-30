@@ -12,11 +12,39 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::knobs;
+use crate::tasks::{self, CpuList, IoClass, IoPrio};
 
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// A word of `words` read into a value by `pick`; anything else, a number too, is refused
+/// with the words named, as serde names the variants of an enum for a word it does not know.
+fn one_of<'de, D, T>(
+    deserializer: D,
+    words: &'static [&'static str],
+    pick: fn(&str) -> Option<T>,
+) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Words<T> {
+        words: &'static [&'static str],
+        pick: fn(&str) -> Option<T>,
+    }
+    impl<T> serde::de::Visitor<'_> for Words<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            let words: Vec<String> = self.words.iter().map(|word| format!("`{word}`")).collect();
+            write!(f, "one of {}", words.join(", "))
+        }
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<T, E> {
+            (self.pick)(value).ok_or_else(|| E::unknown_variant(value, self.words))
+        }
+    }
+    deserializer.deserialize_str(Words { words, pick })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum X3dMode {
     /// Prefer the cores with the large L3 cache.
@@ -25,6 +53,21 @@ pub enum X3dMode {
     Frequency,
     /// Leave the mode alone.
     Keep,
+}
+
+impl<'de> Deserialize<'de> for X3dMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        one_of(
+            deserializer,
+            &["cache", "frequency", "keep"],
+            |word| match word {
+                "cache" => Some(X3dMode::Cache),
+                "frequency" => Some(X3dMode::Frequency),
+                "keep" => Some(X3dMode::Keep),
+                _ => None,
+            },
+        )
+    }
 }
 
 impl X3dMode {
@@ -38,7 +81,7 @@ impl X3dMode {
 }
 
 /// The profile of power-profiles-daemon a game runs with (`power_profile`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PowerProfile {
     Performance,
@@ -46,6 +89,22 @@ pub enum PowerProfile {
     PowerSaver,
     /// Leave the profile alone.
     Keep,
+}
+
+impl<'de> Deserialize<'de> for PowerProfile {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let words = &["performance", "balanced", "power-saver", "keep"];
+        one_of(deserializer, words, |word| {
+            [
+                PowerProfile::Performance,
+                PowerProfile::Balanced,
+                PowerProfile::PowerSaver,
+                PowerProfile::Keep,
+            ]
+            .into_iter()
+            .find(|profile| profile.key() == word)
+        })
+    }
 }
 
 impl PowerProfile {
@@ -214,6 +273,244 @@ impl std::str::FromStr for ScxMode {
     }
 }
 
+/// The CPU priority of a game's threads (`nice`): a nice value from -20 (highest) to 19, or
+/// `"keep"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nice {
+    Keep,
+    Value(i32),
+}
+
+impl Nice {
+    pub const MIN: i32 = -20;
+    pub const MAX: i32 = 19;
+
+    /// The value the threads get, as the setting takes it. None: nothing is asked for.
+    pub fn wish(self) -> Option<String> {
+        match self {
+            Nice::Keep => None,
+            Nice::Value(nice) => Some(nice.to_string()),
+        }
+    }
+}
+
+impl Serialize for Nice {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Nice::Keep => serializer.serialize_str("keep"),
+            Nice::Value(nice) => serializer.serialize_i64(i64::from(*nice)),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Nice {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Nice, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = Nice;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a nice value from -20 (highest priority) to 19, or \"keep\"")
+            }
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Nice, E> {
+                if text == "keep" {
+                    return Ok(Nice::Keep);
+                }
+                Err(E::custom(format!(
+                    "{text:?} is no nice value: use a whole number from -20 (highest priority) \
+                     to 19, or \"keep\""
+                )))
+            }
+            fn visit_i64<E: serde::de::Error>(self, number: i64) -> Result<Nice, E> {
+                match i32::try_from(number) {
+                    Ok(nice) if (Nice::MIN..=Nice::MAX).contains(&nice) => Ok(Nice::Value(nice)),
+                    _ => Err(E::custom(format!(
+                        "{number} is no nice value: nice goes from -20 (highest priority) to 19"
+                    ))),
+                }
+            }
+            fn visit_u64<E: serde::de::Error>(self, number: u64) -> Result<Nice, E> {
+                self.visit_i64(i64::try_from(number).unwrap_or(i64::MAX))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// The CPU weight of the systemd unit a game runs in (`cpu_weight`): 1 to 10000 (systemd's
+/// default is 100), or `"keep"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuWeight {
+    Keep,
+    Value(u32),
+}
+
+impl CpuWeight {
+    pub const MIN: u32 = 1;
+    pub const MAX: u32 = 10000;
+
+    /// The value the unit gets. None: nothing is asked for.
+    pub fn wish(self) -> Option<String> {
+        match self {
+            CpuWeight::Keep => None,
+            CpuWeight::Value(weight) => Some(weight.to_string()),
+        }
+    }
+}
+
+impl Serialize for CpuWeight {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            CpuWeight::Keep => serializer.serialize_str("keep"),
+            CpuWeight::Value(weight) => serializer.serialize_u32(*weight),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CpuWeight {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<CpuWeight, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = CpuWeight;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a CPU weight from 1 to 10000, or \"keep\"")
+            }
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<CpuWeight, E> {
+                if text == "keep" {
+                    return Ok(CpuWeight::Keep);
+                }
+                Err(E::custom(format!(
+                    "{text:?} is no CPU weight: use a whole number from 1 to 10000 (systemd's \
+                     default is 100), or \"keep\""
+                )))
+            }
+            fn visit_i64<E: serde::de::Error>(self, number: i64) -> Result<CpuWeight, E> {
+                match u32::try_from(number) {
+                    Ok(weight) if (CpuWeight::MIN..=CpuWeight::MAX).contains(&weight) => {
+                        Ok(CpuWeight::Value(weight))
+                    }
+                    _ => Err(E::custom(format!(
+                        "{number} is no CPU weight: it goes from 1 to 10000 (systemd's default \
+                         is 100)"
+                    ))),
+                }
+            }
+            fn visit_u64<E: serde::de::Error>(self, number: u64) -> Result<CpuWeight, E> {
+                self.visit_i64(i64::try_from(number).unwrap_or(i64::MAX))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// The I/O priority of a game's threads (`io_priority`): `"best-effort/LEVEL"`,
+/// `"realtime/LEVEL"` (LEVEL 0 is the highest, 7 the lowest; without one it is 4, as with
+/// `ionice`), `"idle"`, or `"keep"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum IoPriority {
+    Keep,
+    Set(IoPrio),
+}
+
+impl IoPriority {
+    /// As written in a profile.
+    pub fn key(self) -> String {
+        match self {
+            IoPriority::Keep => "keep".to_string(),
+            IoPriority::Set(prio) => prio.to_string(),
+        }
+    }
+
+    /// The value the threads get. None: nothing is asked for.
+    pub fn wish(self) -> Option<String> {
+        match self {
+            IoPriority::Keep => None,
+            IoPriority::Set(prio) => Some(prio.to_string()),
+        }
+    }
+}
+
+impl TryFrom<String> for IoPriority {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<IoPriority, String> {
+        if text == "keep" {
+            return Ok(IoPriority::Keep);
+        }
+        let prio: IoPrio = text.parse()?;
+        if prio.class == IoClass::None {
+            return Err(
+                "\"none\" is what a thread has before anyone sets a priority; to leave the \
+                 priority alone, use \"keep\""
+                    .to_string(),
+            );
+        }
+        Ok(IoPriority::Set(prio))
+    }
+}
+
+impl From<IoPriority> for String {
+    fn from(priority: IoPriority) -> String {
+        priority.key()
+    }
+}
+
+/// The cores a game's threads may run on (`pin_cores`): `"cache"` (the cores with the larger
+/// L3 cache), `"p-cores"` (the performance cores of a hybrid processor), a CPU list such as
+/// `"0-7,16-23"`, or `"keep"`. Only a game's own profile may set it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum PinCores {
+    Keep,
+    Cache,
+    PCores,
+    List(CpuList),
+}
+
+impl PinCores {
+    /// As written in a profile.
+    pub fn key(&self) -> String {
+        match self {
+            PinCores::Keep => "keep".to_string(),
+            PinCores::Cache => "cache".to_string(),
+            PinCores::PCores => "p-cores".to_string(),
+            PinCores::List(cpus) => cpus.to_string(),
+        }
+    }
+
+    /// What the setting is asked for. None: nothing.
+    pub fn wish(&self) -> Option<String> {
+        match self {
+            PinCores::Keep => None,
+            other => Some(other.key()),
+        }
+    }
+}
+
+impl TryFrom<String> for PinCores {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<PinCores, String> {
+        match text.as_str() {
+            "keep" => Ok(PinCores::Keep),
+            "cache" => Ok(PinCores::Cache),
+            "p-cores" => Ok(PinCores::PCores),
+            list => list.parse().map(PinCores::List).map_err(|error| {
+                format!(
+                    "{text:?} is no choice of cores ({error}): use \"cache\", \"p-cores\", a CPU \
+                     list such as \"0-7,16-23\", or \"keep\""
+                )
+            }),
+        }
+    }
+}
+
+impl From<PinCores> for String {
+    fn from(cores: PinCores) -> String {
+        cores.key()
+    }
+}
+
 /// What applies while one game runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Profile {
@@ -226,10 +523,16 @@ pub struct Profile {
     pub scx_scheduler: ScxScheduler,
     /// Only of use together with a scheduler by name.
     pub scx_mode: ScxMode,
+    /// No screen blanking or locking while the game runs (logind's idle inhibitor).
+    pub inhibit_idle: bool,
+    pub nice: Nice,
+    pub cpu_weight: CpuWeight,
+    pub io_priority: IoPriority,
+    pub pin_cores: PinCores,
     pub start: String,
     pub stop: String,
     pub ignore: bool,
-    /// The free settings the game gets (`sysfs`, `sysctl`), by name, with their value. A
+    /// The free settings the game gets (`sysfs`, `sysctl`, `units`), by name, with their value. A
     /// setting a layer keeps (`"keep"`) is not here.
     pub free: BTreeMap<String, String>,
 }
@@ -243,6 +546,22 @@ impl Profile {
             ScxScheduler::None => Some("none".to_string()),
             ScxScheduler::Named(name) => Some(format!("{name}/{}", self.scx_mode.key())),
         }
+    }
+
+    /// What it asks the settings of its own threads for (`tasks::NICE` …), in the form
+    /// `Tasks` takes: `-5`, `best-effort/0`, `cache`.
+    pub fn thread_wishes(&self) -> BTreeMap<String, String> {
+        let mut wishes = BTreeMap::new();
+        if let Some(nice) = self.nice.wish() {
+            wishes.insert(tasks::NICE.to_string(), nice);
+        }
+        if let Some(prio) = self.io_priority.wish() {
+            wishes.insert(tasks::IO_PRIORITY.to_string(), prio);
+        }
+        if let Some(cores) = self.pin_cores.wish() {
+            wishes.insert(tasks::PIN_CORES.to_string(), cores);
+        }
+        wishes
     }
 
     /// What the profile asks for, whatever the machine.
@@ -267,8 +586,54 @@ impl Profile {
         if let Some(wish) = self.scx_wish() {
             wishes.insert(knobs::SCHED_EXT.to_string(), wish);
         }
+        if self.inhibit_idle {
+            wishes.insert(
+                knobs::IDLE_INHIBITOR.to_string(),
+                crate::idle::ON.to_string(),
+            );
+        }
         wishes.extend(self.free.clone());
         wishes
+    }
+
+    /// This profile with what `layer` sets laid over it: the profile a game has while a
+    /// temporary override (`overrides.set`) holds. A free setting the layer keeps is left out.
+    pub fn with(&self, layer: &Layer) -> Profile {
+        let mut profile = self.clone();
+        if let Some(mode) = layer.x3d_mode {
+            profile.x3d_mode = mode;
+        }
+        if let Some(off) = layer.disable_split_lock {
+            profile.disable_split_lock = off;
+        }
+        if let Some(power) = layer.power_profile {
+            profile.power_profile = power;
+        }
+        if let Some(scheduler) = &layer.scx_scheduler {
+            profile.scx_scheduler = scheduler.clone();
+        }
+        if let Some(mode) = layer.scx_mode {
+            profile.scx_mode = mode;
+        }
+        if let Some(nice) = layer.nice {
+            profile.nice = nice;
+        }
+        if let Some(weight) = layer.cpu_weight {
+            profile.cpu_weight = weight;
+        }
+        if let Some(priority) = layer.io_priority {
+            profile.io_priority = priority;
+        }
+        if let Some(cores) = &layer.pin_cores {
+            profile.pin_cores = cores.clone();
+        }
+        for (name, value) in &layer.free {
+            match value {
+                Some(value) => profile.free.insert(name.clone(), value.clone()),
+                None => profile.free.remove(name),
+            };
+        }
+        profile
     }
 
     /// The same on this machine: a setting that is not written here is marked with why
@@ -301,6 +666,27 @@ impl Profile {
                 format!("{name} scheduler ({} mode)", self.scx_mode.key()),
             ),
         }
+        if self.inhibit_idle {
+            add(knobs::IDLE_INHIBITOR, "no screen blanking".to_string());
+        }
+        if let Nice::Value(nice) = self.nice {
+            add(tasks::NICE, format!("nice {nice}"));
+        }
+        if let CpuWeight::Value(weight) = self.cpu_weight {
+            add(crate::weight::CPU_WEIGHT, format!("CPU weight {weight}"));
+        }
+        if let IoPriority::Set(prio) = self.io_priority {
+            add(tasks::IO_PRIORITY, format!("I/O priority {prio}"));
+        }
+        match &self.pin_cores {
+            PinCores::Keep => {}
+            PinCores::Cache => add(
+                tasks::PIN_CORES,
+                "pinned to the cores with the larger L3 cache".to_string(),
+            ),
+            PinCores::PCores => add(tasks::PIN_CORES, "pinned to the P-cores".to_string()),
+            PinCores::List(cpus) => add(tasks::PIN_CORES, format!("pinned to CPUs {cpus}")),
+        }
         for (name, value) in &self.free {
             add(name, format!("{name}={value}"));
         }
@@ -320,12 +706,96 @@ pub struct Layer {
     pub power_profile: Option<PowerProfile>,
     pub scx_scheduler: Option<ScxScheduler>,
     pub scx_mode: Option<ScxMode>,
+    pub inhibit_idle: Option<bool>,
+    pub nice: Option<Nice>,
+    pub cpu_weight: Option<CpuWeight>,
+    pub io_priority: Option<IoPriority>,
+    /// Only in a game's own profile; the configuration refuses it elsewhere.
+    pub pin_cores: Option<PinCores>,
     pub start: Option<String>,
     pub stop: Option<String>,
-    /// Free settings (`sysfs`, `sysctl`; see `free.rs`), by name: the value, or None for
+    /// Free settings (`sysfs`, `sysctl`, `units`; see `free.rs`), by name: the value, or None for
     /// `"keep"`, which leaves an inherited one alone. Each is a field of its own when layers
     /// are laid over each other. Only the declarative file may set them.
     pub free: BTreeMap<String, Option<String>>,
+}
+
+impl Layer {
+    /// The settings this layer decides, by the name of the setting as [`Profile::wishes`]
+    /// names them: `scx_scheduler` and `scx_mode` both decide `sched_ext`. Start and stop
+    /// commands are no settings.
+    pub fn settings(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        if self.x3d_mode.is_some() {
+            names.insert(knobs::X3D_MODE.to_string());
+        }
+        if self.disable_split_lock.is_some() {
+            names.insert(knobs::SPLIT_LOCK.to_string());
+        }
+        if self.power_profile.is_some() {
+            names.insert(knobs::POWER_PROFILE.to_string());
+        }
+        if self.scx_scheduler.is_some() || self.scx_mode.is_some() {
+            names.insert(knobs::SCHED_EXT.to_string());
+        }
+        if self.nice.is_some() {
+            names.insert(tasks::NICE.to_string());
+        }
+        if self.cpu_weight.is_some() {
+            names.insert(crate::weight::CPU_WEIGHT.to_string());
+        }
+        if self.io_priority.is_some() {
+            names.insert(tasks::IO_PRIORITY.to_string());
+        }
+        if self.pin_cores.is_some() {
+            names.insert(tasks::PIN_CORES.to_string());
+        }
+        names.extend(self.free.keys().cloned());
+        names
+    }
+
+    #[cfg(feature = "measure")]
+    /// What the layer sets, as `key=value` in the words of a profile: `x3d_mode=frequency`,
+    /// `/sys/kernel/mm/transparent_hugepage/enabled=madvise`.
+    pub fn words(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(mode) = self.x3d_mode {
+            let mode = mode.sysfs().unwrap_or("keep");
+            parts.push(format!("x3d_mode={mode}"));
+        }
+        if let Some(off) = self.disable_split_lock {
+            parts.push(format!("disable_split_lock={off}"));
+        }
+        if let Some(power) = self.power_profile {
+            parts.push(format!("power_profile={}", power.key()));
+        }
+        if let Some(scheduler) = &self.scx_scheduler {
+            parts.push(format!("scx_scheduler={}", scheduler.key()));
+        }
+        if let Some(mode) = self.scx_mode {
+            parts.push(format!("scx_mode={}", mode.key()));
+        }
+        match self.nice {
+            Some(Nice::Value(nice)) => parts.push(format!("nice={nice}")),
+            Some(Nice::Keep) => parts.push("nice=keep".to_string()),
+            None => {}
+        }
+        match self.cpu_weight {
+            Some(CpuWeight::Value(weight)) => parts.push(format!("cpu_weight={weight}")),
+            Some(CpuWeight::Keep) => parts.push("cpu_weight=keep".to_string()),
+            None => {}
+        }
+        if let Some(priority) = self.io_priority {
+            parts.push(format!("io_priority={}", priority.key()));
+        }
+        if let Some(cores) = &self.pin_cores {
+            parts.push(format!("pin_cores={}", cores.key()));
+        }
+        for (name, value) in &self.free {
+            parts.push(format!("{name}={}", value.as_deref().unwrap_or("keep")));
+        }
+        parts.join(", ")
+    }
 }
 
 /// Where a value comes from.
@@ -364,6 +834,16 @@ pub struct FieldOrigins {
     pub scx_scheduler: Origin,
     #[serde(default)]
     pub scx_mode: Origin,
+    #[serde(default)]
+    pub inhibit_idle: Origin,
+    #[serde(default)]
+    pub nice: Origin,
+    #[serde(default)]
+    pub cpu_weight: Origin,
+    #[serde(default)]
+    pub io_priority: Origin,
+    #[serde(default)]
+    pub pin_cores: Origin,
     pub start: Origin,
     pub stop: Origin,
     /// The layer that decided each free setting the game gets.
@@ -399,6 +879,11 @@ impl Why {
             ("power_profile", &fields.power_profile),
             ("scx_scheduler", &fields.scx_scheduler),
             ("scx_mode", &fields.scx_mode),
+            ("inhibit_idle", &fields.inhibit_idle),
+            ("nice", &fields.nice),
+            ("cpu_weight", &fields.cpu_weight),
+            ("io_priority", &fields.io_priority),
+            ("pin_cores", &fields.pin_cores),
             ("start", &fields.start),
             ("stop", &fields.stop),
         ]
@@ -449,6 +934,13 @@ pub fn resolve(key: &str, name: &str, ignore: bool, layers: &[(Origin, &Layer)])
     let (scx_scheduler, scx_scheduler_from) =
         pick(ScxScheduler::Keep, layers, |l| l.scx_scheduler.as_ref());
     let (scx_mode, scx_mode_from) = pick(ScxMode::Auto, layers, |l| l.scx_mode.as_ref());
+    // off unless asked for: keeping the screen on is for games played with a gamepad
+    let (inhibit_idle, inhibit_idle_from) = pick(false, layers, |l| l.inhibit_idle.as_ref());
+    let (nice, nice_from) = pick(Nice::Keep, layers, |l| l.nice.as_ref());
+    let (cpu_weight, cpu_weight_from) = pick(CpuWeight::Keep, layers, |l| l.cpu_weight.as_ref());
+    let (io_priority, io_priority_from) =
+        pick(IoPriority::Keep, layers, |l| l.io_priority.as_ref());
+    let (pin_cores, pin_cores_from) = pick(PinCores::Keep, layers, |l| l.pin_cores.as_ref());
     let (start, start_from) = pick(String::new(), layers, |l| l.start.as_ref());
     let (stop, stop_from) = pick(String::new(), layers, |l| l.stop.as_ref());
     // every free setting is a field of its own; None, "keep", leaves it out
@@ -470,6 +962,11 @@ pub fn resolve(key: &str, name: &str, ignore: bool, layers: &[(Origin, &Layer)])
             power_profile,
             scx_scheduler,
             scx_mode,
+            inhibit_idle,
+            nice,
+            cpu_weight,
+            io_priority,
+            pin_cores,
             start,
             stop,
             ignore,
@@ -483,6 +980,11 @@ pub fn resolve(key: &str, name: &str, ignore: bool, layers: &[(Origin, &Layer)])
                 power_profile: power_profile_from,
                 scx_scheduler: scx_scheduler_from,
                 scx_mode: scx_mode_from,
+                inhibit_idle: inhibit_idle_from,
+                nice: nice_from,
+                cpu_weight: cpu_weight_from,
+                io_priority: io_priority_from,
+                pin_cores: pin_cores_from,
                 start: start_from,
                 stop: stop_from,
                 free: free_from,
@@ -673,6 +1175,11 @@ mod tests {
             power_profile: PowerProfile::Performance,
             scx_scheduler: ScxScheduler::Keep,
             scx_mode: ScxMode::Auto,
+            inhibit_idle: false,
+            nice: Nice::Keep,
+            cpu_weight: CpuWeight::Keep,
+            io_priority: IoPriority::Keep,
+            pin_cores: PinCores::Keep,
             start: String::new(),
             stop: String::new(),
             ignore: false,
@@ -835,7 +1342,7 @@ mod tests {
         assert_eq!(
             why.describe_fields(),
             "x3d_mode: regex \"wine\", disable_split_lock: built-in, power_profile: [default], \
-             scx_scheduler: built-in, scx_mode: built-in, start: game \"wow.exe\", stop: built-in"
+             scx_scheduler: built-in, scx_mode: built-in, inhibit_idle: built-in, nice: built-in, cpu_weight: built-in, io_priority: built-in, pin_cores: built-in, start: game \"wow.exe\", stop: built-in"
         );
     }
 

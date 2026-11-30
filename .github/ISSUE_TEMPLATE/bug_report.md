@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: GameCore does something wrong, or does not do what the README says
+about: GameCore does something wrong, or does not do what the documentation says
 labels: bug
 ---
 

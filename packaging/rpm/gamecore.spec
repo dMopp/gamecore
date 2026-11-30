@@ -5,18 +5,18 @@
 # describe for projects whose dependencies are not packaged ("Using vendor tarballs"):
 # Source1 is made with
 #   cargo vendor --locked --versioned-dirs --sync ui/Cargo.toml vendor
-#   tar -cJf gamecore-0.1.0-alpha.2-vendor.tar.xz vendor
+#   tar -cJf gamecore-0.1.0-beta.1-vendor.tar.xz vendor
 # so the build needs no network (mock, COPR). packaging/ci/build-rpm.sh does both steps.
 
 %bcond check 1
 
-# 0.1.0-alpha.2 upstream; the tilde makes it sort before 0.1.0
-%global upstream_version 0.1.0-alpha.2
+# 0.1.0-beta.1 upstream; the tilde makes it sort before 0.1.0
+%global upstream_version 0.1.0-beta.1
 
 Name:           gamecore
-Version:        0.1.0~alpha.2
+Version:        0.1.0~beta.1
 Release:        1%{?dist}
-Summary:        Per-game system tuning: AMD X3D cache mode, split-lock mitigation, power profile
+Summary:        Per-game system tuning: X3D mode, power profile, sched_ext, priorities
 
 # GameCore itself is MIT. LICENSE.dependencies (made by %%cargo_license during the build) lists
 # the licences of the crates linked into each program, THIRD-PARTY-LICENSES has their texts;
@@ -47,8 +47,13 @@ Recommends:     ppd-service
 GameCore is a small system service that recognises running games (everything
 Steam starts, and what the configuration names or matches) and tunes the
 system for as long as they run: the AMD X3D cache or frequency mode, the
-kernel's split-lock mitigation, the power profile, and start and stop commands
+kernel's split-lock mitigation, the power profile, a sched_ext scheduler
+through scx_loader, the CPU and I/O priority of the game and the CPU weight
+of its systemd unit, pinning it to cores, any sysfs file or sysctl, pausing
+systemd units, keeping the screen from blanking, and start and stop commands
 run as the playing user. Everything is put back when the last game ends.
+
+It also checks the system for common problems (gamecore advice).
 
 This package holds the daemon and the command line program.
 
@@ -60,8 +65,9 @@ Requires:       hicolor-icon-theme
 
 %description    ui
 A GTK4/libadwaita window for the GameCore daemon: its status, the profile of
-each running game and why it applies, and an editor for profiles including
-regex profiles with a live preview of the processes they match.
+each running game and why it applies, an editor for profiles including regex
+profiles with a live preview of the processes they match, what the hardware
+offers, and the optimisation advice.
 
 
 %prep
@@ -87,8 +93,8 @@ popd
 
 
 %install
-make -f packaging/Makefile install-daemon install-ui \
-    DESTDIR=%{buildroot} BINDIR=%{_bindir} DATADIR=%{_datadir} \
+make -f packaging/Makefile install-daemon install-ui install-doc \
+    DESTDIR=%{buildroot} BINDIR=%{_bindir} DATADIR=%{_datadir} DOCDIR=%{_pkgdocdir} \
     SYSCONFDIR=%{_sysconfdir} UNITDIR=%{_unitdir} \
     TARGET=target/rpm UI_TARGET=ui/target/rpm
 # /var/lib/gamecore belongs to the service (StateDirectory=); owned here so that removing
@@ -120,7 +126,8 @@ popd
 
 %files
 %license LICENSE THIRD-PARTY-LICENSES LICENSE.dependencies cargo-vendor.txt
-%doc README.md config.example.toml docs/protocol.md docs/hardware.md
+# the documentation as in the source tree (packaging/Makefile, install-doc)
+%{_pkgdocdir}
 %{_bindir}/gamecore
 %{_unitdir}/gamecore.service
 %dir %{_sysconfdir}/gamecore
@@ -136,6 +143,9 @@ popd
 
 
 %changelog
+* Mon Nov 30 2026 Daniel Quolke <5166587+dMopp@users.noreply.github.com> - 0.1.0~beta.1-1
+- First beta: priorities and core pinning, a quieter background, battery
+
 * Mon Nov 30 2026 Daniel Quolke <5166587+dMopp@users.noreply.github.com> - 0.1.0~alpha.2-1
 - Second pre-release: free settings, sched_ext through scx_loader, optimisation advice
 

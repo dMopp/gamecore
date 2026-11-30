@@ -48,6 +48,9 @@ pub struct State {
     /// Knows the sched_ext scheduler (`scx_scheduler`, `scx_mode`); false as the daemons
     /// before that, which refuse the keys.
     pub scx: bool,
+    /// Knows the priorities and cores of a game's threads (`nice`, `io_priority`,
+    /// `pin_cores`); false as the daemons before that, which refuse the keys.
+    pub threads: bool,
     /// Every request that came in: method and params.
     pub calls: Vec<(String, Value)>,
     subscribers: Vec<UnixStream>,
@@ -221,6 +224,11 @@ impl State {
             list["builtin"]["scx_scheduler"] = json!("keep");
             list["builtin"]["scx_mode"] = json!("auto");
         }
+        if self.threads {
+            for key in ["nice", "cpu_weight", "io_priority", "pin_cores"] {
+                list["builtin"][key] = json!("keep");
+            }
+        }
         if self.templates {
             let names: Vec<Option<String>> = wine_template()
                 .into_iter()
@@ -392,6 +400,8 @@ impl State {
                 || key == "stop"
                 || (key == "power_profile" && self.power == PowerForm::Named)
                 || (matches!(key, "scx_scheduler" | "scx_mode") && self.scx)
+                || (matches!(key, "nice" | "cpu_weight" | "io_priority" | "pin_cores")
+                    && self.threads)
         };
         if let Some(unknown) = object.keys().find(|key| !known(key)) {
             return refuse(2, "invalid_profile", format!("unknown key '{unknown}'"));
@@ -874,7 +884,7 @@ impl State {
                     PowerForm::Switch => 1,
                     PowerForm::Named => 2,
                 },
-                "version": "0.1.0-alpha.2", "pid": std::process::id(), "started": 1764412800u64,
+                "version": "0.1.0-beta.1", "pid": std::process::id(), "started": 1764412800u64,
                 "dry_run": false, "write": self.write, "write_group": "wheel", "revision": self.revision,
             })),
             "status" => Ok(self.status.clone()),
@@ -1019,6 +1029,7 @@ impl Mock {
             power: PowerForm::Named,
             templates: true,
             scx: false,
+            threads: false,
             calls: Vec::new(),
             subscribers: Vec::new(),
             connections: Vec::new(),

@@ -15,8 +15,8 @@ detect_steam = true   # every game Steam starts counts, listed below or not
 
 # Settings GameCore writes although its hardware detection says they have no effect on this
 # machine - for a machine the detection gets wrong. Names as in the profiles: "x3d_mode",
-# "disable_split_lock", "power_profile", "scx_scheduler". A setting the machine does not have
-# cannot be forced.
+# "disable_split_lock", "power_profile", "scx_scheduler", "inhibit_idle", "nice", "io_priority". A setting the
+# machine does not have cannot be forced.
 # `gamecore hardware` shows what the detection found and what is forced.
 force_settings = []
 
@@ -49,13 +49,35 @@ power_profile = "performance"
 # first keeps its scheduler; a later game's other wish waits until it ends.
 scx_scheduler = "keep"
 # The mode scx_loader starts it in: "auto" | "gaming" | "powersave" | "lowlatency" |
-# "server". Inherited apart from scx_scheduler; only of use with a scheduler by name.
+# "server". Inherited apart from scx_scheduler; only of use with a scheduler by name that has
+# the mode in scx_loader (`gamecore hardware`), else it runs in "auto".
 scx_mode = "auto"
+# No screen blanking or locking while the game runs, for games played with a gamepad: GameCore
+# holds logind's idle inhibitor. Only an idle service that honours it keeps the screen on
+# (hypridle, KDE Plasma, Noctalia, logind's IdleAction; not swayidle or GNOME); where only such
+# ignore it, it is "no effect here" (docs/quiet.md).
+inhibit_idle = false
+# The CPU priority of every thread of the game and of what it starts: a nice value from -20
+# (highest) to 19, or "keep". Each thread gets its own value back afterwards. Where the
+# kernel shares the CPU by cgroup first (systemd's user sessions) nice orders the game within
+# its cgroup only; where it does so by session (autogroups) it is "no effect", see
+# `gamecore hardware`.
+nice = "keep"
+# The CPU weight of the systemd unit the game runs in (CPUWeight=): 1 to 10000, systemd's
+# default is 100, or "keep". Where systemd shares the CPU by cgroup first this is what counts
+# against other programs. The unit is often more than the game - for a Steam game Steam's
+# scope with all its games - and all of it gets the weight.
+cpu_weight = "keep"
+# Their I/O priority: "best-effort/LEVEL" | "realtime/LEVEL" (LEVEL 0 highest ... 7 lowest; 4
+# without one) | "idle" | "keep". Only an I/O scheduler that honours it does anything: bfq
+# (class and level) or mq-deadline (the class); NVMe disks usually run none.
+io_priority = "keep"
+# pin_cores is not allowed here or in a regex profile: see the game profiles below.
 start = ""                  # shell command when the game starts, run as the playing user
 stop = ""                   # shell command when the game ends
 
 # Free settings: any file below /sys and any sysctl, with the value it has while the game runs
-# (README, "Free settings"). In every kind of profile, merged key by key; "keep" leaves an
+# (docs/free-settings.md). In every kind of profile, merged key by key; "keep" leaves an
 # inherited one alone. Of several games the one that started first decides. Only this file
 # brings new ones: the window, the socket and the daemon's own file can only choose among the
 # settings and values named here, or "keep". [descriptions] says in your words what one is for.
@@ -66,6 +88,15 @@ stop = ""                   # shell command when the game ends
 # "/sys/kernel/mm/transparent_hugepage/enabled" = "madvise"
 # [default.sysctl]
 # "vm.compaction_proactiveness" = 0
+#
+# systemd units to pause while the game runs (docs/quiet.md), by their full
+# name: "frozen" (they go on where they were afterwards; needs cgroup v2, not for a running
+# oneshot service) or "stopped" (started again afterwards). Only a unit that ran is continued.
+# The same rules as for the free settings above.
+#
+# [default.units]
+# "btrfs-scrub@-.service" = "frozen"
+# "nix-gc.service" = "stopped"
 
 # Regex profiles: one table per profile, for every program its pattern matches. Such a
 # program is a game, keyed by its program name. If several profiles match, the highest
@@ -98,6 +129,11 @@ x3d_mode = "frequency"
 [games."wow.exe"]
 name = "World of Warcraft"
 start = 'notify-send "GameCore" "$GAMECORE_NAME started"'
+# Pin the game to some cores, only in a game's own profile and off unless set: "cache" (the
+# cores with the larger L3 cache), "p-cores" (Intel hybrid), a CPU list such as "0-7,16-23",
+# or "keep". x3d_mode = "cache" only ranks the cores; this is a strict limit, and a game with
+# more busy threads than these cores loses the rest. Use it where a measurement showed a gain.
+# pin_cores = "cache"
 
 # Not a game: never apply a profile for it.
 [games.431960]

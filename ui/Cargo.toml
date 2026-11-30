@@ -1,11 +1,15 @@
 [package]
 name = "gamecore-ui"
-version = "0.1.0-alpha.2"
+version = "0.1.0-beta.1"
 edition = "2021"
 description = "GTK4/libadwaita interface for the GameCore daemon"
 license = "MIT"
 repository = "https://github.com/dMopp/gamecore"
 readme = "../README.md"
+
+[features]
+# Shows a game a measurement overrides (see the daemon's feature of the same name).
+measure = []
 
 [dependencies]
 adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }

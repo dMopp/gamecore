@@ -1,4 +1,80 @@
-# Hardware detection – rules and sources
+# Hardware: what fits your CPU
+
+Not every setting does something on every machine. `gamecore hardware` shows what GameCore
+found and, for each setting, whether it is applicable, applicable but without effect, or not
+applicable – with the reason and, where there is one, the remedy. On the development machine
+(two lists shortened with …):
+
+```
+CPU:      AMD Ryzen 9 9950X3D 16-Core Processor (AuthenticAMD, family 26 model 68), 32 logical CPUs
+Kernel:   7.3.6
+L3 cache: 98304 KiB on CPUs 0-7,16-23
+          32768 KiB on CPUs 8-15,24-31
+X3D:      yes, only part of the cores have the large cache
+Hybrid:   no
+
+Settings:
+  power_profile          applicable      power-profiles-daemon is running; its profile is switched
+                                         -> offers: performance, balanced, power-saver
+  sched_ext              applicable      scx_loader is running; it starts the sched_ext scheduler a profile names
+                                         -> offers: scx_beerland, scx_bpfland, scx_cosmos, scx_lavd, scx_rusty, …
+                                         -> modes with arguments of their own: scx_bpfland: gaming, powersave, lowlatency, server; …
+  split_lock_mitigate    no effect       this processor reports bus-lock detection only, for which the kernel warns but never slows a program down
+  x3d_mode               applicable      the kernel driver amd_x3d_vcache offers the switch between cache and frequency mode
+```
+
+- **`x3d_mode`** needs an X3D processor on which only part of the cores have the large cache,
+  kernel 6.13 or newer with the driver `amd_x3d_vcache` (module `amd_3d_vcache`), and a
+  firmware that offers the switch. On an X3D with a single CCD (7800X3D, 9800X3D) every core
+  has the large cache and there is nothing to switch. If the switch is missing, the output says
+  which of these is the cause.
+- **`disable_split_lock`** only does something on a CPU with the flag `split_lock_detect`.
+  A CPU that reports `bus_lock_detect` only – the Ryzen 9 9950X3D, for one – is never slowed
+  down by the kernel in the first place, so the switch changes nothing there.
+- **`power_profile`** needs power-profiles-daemon, and offers the profiles that daemon has on
+  the machine – not every machine has a `performance` profile. `gamecore hardware` lists them
+  (`-> offers: …`). Without power-profiles-daemon GameCore switches the CPU governor instead,
+  which can stand in for `"performance"` only; `"balanced"` and `"power-saver"` are then not
+  applicable. A profile that names a power profile the machine does not offer is passed over
+  with a remark (`gamecore check`, the log, `gamecore status`), like any setting that does not
+  fit a machine.
+- **`scx_scheduler`** needs a kernel with sched_ext and scx_loader; what exactly, and how
+  GameCore finds the schedulers that are installed, is in
+  [The sched_ext scheduler](sched-ext.md#what-it-needs).
+- **`nice`, `cpu_weight`, `io_priority` and `pin_cores`**: when each does something, and what
+  `"cache"` and `"p-cores"` stand for, is in
+  [Priorities and pinning to cores](priorities.md#what-fits-your-machine).
+- **Intel processors with P- and E-cores** are recognised and their core types shown; their
+  only use is `pin_cores = "p-cores"`. The kernel already prefers the P-cores, and nothing could
+  be tested on real hardware yet.
+
+On a machine with a battery a line `Power:` follows `Hybrid:` – `on AC (BAT0 81 %, BAT1 96 %)`
+or `on battery (BAT0 47 %)` – and `--json` has it as `power` (`on_battery`, and per battery
+`name`, `capacity`, `status`); a desktop has neither. It switches nothing: the tip `battery` of
+[Optimisation advice](advice.md) uses it.
+
+`gamecore hardware --json` gives the same as JSON with stable field names, `gamecore status`
+shows the reason next to a setting that is missing or without effect, and the daemon logs it
+once at start. A setting without effect is not written; the daemon looks at the hardware when
+it starts and again on a reload (`SIGHUP`). The rules and their sources in the kernel follow
+from [How the detection works](#how-the-detection-works) on.
+
+## One configuration for several machines
+
+A profile may use a setting that does not fit the machine: one configuration is often shared
+between several machines. `gamecore check` then prints a note and still succeeds:
+
+```
+note: x3d_mode (set by [default], game "427520") is not applicable on this machine and is skipped here: this is not an AMD X3D processor
+```
+
+The detection for CPUs other than the 9950X3D was written from the kernel documentation and
+tested against hand-made copies of `/sys` and `/proc`
+([`tests/fixtures/hardware`](../tests/fixtures/hardware)); Intel hybrid processors in particular
+have never been tried on real hardware. If GameCore gets your CPU wrong, the script in that
+directory captures the few files it reads.
+
+## How the detection works
 
 `gamecore hardware` (and `--json`) shows the CPU and, for every setting, one of three states
 with the reason in a sentence:
@@ -27,9 +103,20 @@ is listed under [Not verified](#not-verified).
 | `/sys/bus/platform/drivers/amd_x3d_vcache/*/amd_x3d_mode` | the X3D switch |
 | `/sys/bus/acpi/devices/AMDI0101:*` | does the firmware offer the X3D switch |
 | `/sys/bus/event_source/devices/{cpu_core,cpu_atom,cpu_lowpower}/cpus` | core types of a hybrid CPU |
+| `/sys/kernel/sched_ext` | does the kernel have sched_ext |
+| `/sys/fs/cgroup/cgroup.controllers` | unified cgroup hierarchy (cgroup v2): can systemd freeze units |
+| `/proc/1/comm` | is systemd the service manager |
+| `/proc/<pid>/comm`, owner of `/proc/<pid>` (uid 1000 and up) | which idle services run in the sessions |
+| `/proc/<pid>/cmdline` and `~/.config/hypr/hypridle.conf` of a running hypridle | does it ignore logind's inhibitors |
+| `/sys/class/power_supply/*/{type,online,status,capacity,scope}` | mains or battery, and the charge |
+| `/sys/devices/system/cpu/online` | the CPUs a game can be pinned to |
+| `/proc/sys/kernel/sched_autogroup_enabled`, `/sys/fs/cgroup/cgroup.subtree_control` | does `nice` reach beyond the game's session or cgroup |
+| `/sys/block/*/queue/scheduler` (not `loop*`, `ram*`, `zram*`, `dm-*`, `md*`, `nbd*`, `sr*`) | the I/O scheduler of each disk, for `io_priority` |
 
 Both roots are replaceable: `gamecore hardware --root DIR` reads `DIR/sys` and `DIR/proc`, and
-the tests run against the trees in `tests/fixtures/hardware`.
+the tests run against the trees in `tests/fixtures/hardware`. For such a tree the services on
+the bus (power-profiles-daemon, scx_loader, systemd-logind) and the idle services of this
+machine's sessions are not asked; the output says so.
 
 ## AMD X3D
 
@@ -95,24 +182,31 @@ from the first scan after it appears, for example once the X3D driver is loaded.
 
 ## Forcing a setting
 
-The detection can be wrong for a machine, and a test in a virtual machine cannot make every
-setting effective. The configuration can therefore list settings that are written although
-the detection sees no effect:
+If GameCore says a setting has no effect and you know better – the detection can be wrong for
+a machine, and a test in a virtual machine cannot make every setting effective – name it in
+the configuration, at the top level, by the name profiles use:
 
 ```toml
 force_settings = ["disable_split_lock"]   # top level; names as profiles use them
 ```
 
-| Detection says | Listed in `force_settings` | What happens |
-|---|---|---|
-| applicable | yes or no | written; the list changes nothing and is not mentioned |
 | no effect | no | not written |
 | no effect | yes | written and restored like an applicable setting |
 | not applicable | yes | cannot be forced: there is nothing to write. Said as a warning at start, in `status`, `hardware` and `check` |
 
 Forcing does not change what the detection reports. `state` stays `no_effect`; each setting
 carries `forced` (true when the configuration lists it) in `gamecore hardware --json` and
-under `support` in `gamecore status --json`, so a reader sees both what was found and what is
+
+A forced setting is written and restored like one that is applicable. The detection is not
+overruled in what it reports: the state stays "no effect", and next to it stands that the
+setting is forced – in `gamecore hardware`, in `gamecore status`, in `gamecore check` and in
+the daemon's log at start:
+
+```
+split_lock_mitigate    no effect       this processor reports bus-lock detection only, for which the kernel warns but never slows a program down
+                                       -> listed in force_settings: written anyway
+```
+
 done. Where the list comes from:
 
 - the daemon: its configuration, re-read on reload. A setting taken off the list while a game
@@ -123,6 +217,12 @@ done. Where the list comes from:
   `/etc/gamecore/config.toml`; `check` its argument). `hardware` still shows the machine when
   that file has a mistake, and with `--root DIR` only a file named with `--config` applies –
   a captured tree is another machine.
+
+
+Naming a setting that is applicable anyway changes nothing, so one list can serve several
+machines. An unknown name is a configuration error. [Free settings](free-settings.md) cannot be
+forced: GameCore's detection does not judge them. And if the detection really is wrong for
+your CPU, please report it.
 
 ## Power profile
 
@@ -178,14 +278,204 @@ org.freedesktop.DBus.Properties GetAll s org.scx.Loader`):
   back after it.
 
 Per scheduler it asks `SchedulerModes`, the modes scx_loader has arguments of its own for –
-the setting's `modes` (`-> modes with arguments of their own: …`, auto left out). In any other
-mode scx_loader runs the scheduler with that scheduler's own defaults, as in auto.
+the setting's `modes` (`-> modes with arguments of their own: …`, auto left out). Those and
+auto are the modes of the scheduler. Asked for another mode, scx_loader starts the scheduler
+with its own defaults, as in auto, yet reports the mode asked for; GameCore therefore starts it
+in auto, and the status shows that.
+
+None of this is built into GameCore, and none of it is kept from the start: scx_loader may be
+restarted with another configuration, or schedulers installed, while the daemon runs. Before
+it switches for a game the daemon asks again whether the scheduler is offered and which modes
+it has; the socket (the window) gets the offer read again once it is more than 5 seconds old.
+While a game runs nothing is switched because the offer changed; the next game start goes by
+the new one, and what ran before a game goes back as it was. GameCore does not listen for
+scx_loader restarting (`NameOwnerChanged`): that would need a process of its own on the bus
+for the whole time, and asking before each switch comes to the same.
 
 It writes with `SwitchScheduler` (name and mode), `SwitchSchedulerWithArgs` (to put back a
 scheduler started with arguments) and `StopScheduler`. scx_loader answers at once and starts
 the program afterwards; whether the kernel took it shows in `/sys/kernel/sched_ext/state`
 (`enabled`). scx_loader asks polkit whether the caller may do this
 (`org.scx.loader.manage-schedulers`); root may.
+
+## Idle inhibitor
+
+`inhibit_idle` holds a logind inhibitor lock of the type `idle` (`systemd-inhibit
+--what=idle --mode=block`). logind blanks and locks nothing itself; its own idle handling
+(`IdleAction=`) and the idle service of the session do, and the lock does something only
+where they honour it. "systemd's idle blockers are just about blocking suspend-on-idle",
+in the words of a systemd developer (Red Hat bug 1077579); the rest is up to the desktop.
+
+- **not applicable** when systemd-logind does not answer on the system bus (its property
+  `IdleAction` cannot be read).
+- **no effect** when idle services run and none of them honours the lock, and logind's own
+  `IdleAction=` is `ignore` (the default). The hint names what to do.
+- **applicable** otherwise: an idle service honours it, `IdleAction=` is set, or no idle
+  service GameCore knows runs (the lock is taken then, and the reason says so).
+
+The idle services, by the name of their process (`/proc/<pid>/comm`, cut to 15 characters by
+the kernel), of users with uid 1000 and up:
+
+| Process | Honours the lock | Source |
+|---|---|---|
+| logind, `IdleAction=` other than `ignore` | yes: it is logind's own idle handling | logind.conf(5): `IdleAction=`, `IdleActionSec=`; systemd-inhibit(1): `idle` |
+| `hypridle` | yes, unless `ignore_systemd_inhibit = true` (section `general`, default false) in its configuration, `-c`/`--config` or `~/.config/hypr/hypridle.conf` | Hyprland wiki, hypridle; option since hypridle 0.1.4 |
+| `org_kde_powerdevil` (`org_kde_powerde`) | yes: PowerDevil watches logind's `BlockInhibited` and takes an `idle` lock as its own inhibition, since Plasma 5.21 | powerdevil merge request 30 ("Take into account logind sleep and idle inhibitions") |
+| `noctalia`, `.noctalia-wrapp` (NixOS) | yes: Noctalia 5.6.0 logs "logind idle inhibit monitor active" and reads `BlockInhibited` for `:idle:`; its documentation only says it "respects active idle inhibitors" | the journal of the development machine; docs.noctalia.dev, Idle |
+| `swayidle` | no: its events are `timeout`, `before-sleep`, `after-resume`, `lock`, `unlock` and `idlehint`, none of them an inhibitor | swayidle(1), 1.9.1 |
+| `gnome-shell` | no: "systemd-based idle inhibiting is not supported in GNOME" | Red Hat bug 1077579 |
+
+Which service runs is a matter of the session and changes after GameCore starts (a user logs
+in later). So the daemon does not take this state from the detection at start: the knob
+looks again when a game starts to want the lock and skips it with "no effect here" where it
+would do nothing. `gamecore hardware` shows the picture of the moment.
+
+## Pausing systemd units
+
+Not a setting of its own: each unit of a profile's table `units` is a free setting. What
+`gamecore hardware` says under `units`:
+
+- **not applicable** when systemd is not the service manager (`/proc/1/comm` is not
+  `systemd`).
+- **applicable** otherwise, and the reason says whether systemd can freeze units: that needs
+  the unified cgroup hierarchy, `/sys/fs/cgroup/cgroup.controllers` exists
+  (`Documentation/admin-guide/cgroup-v2.rst`, "cgroup.freeze"; systemd.unit(5) and
+  systemctl(1), `freeze`: "only supported on systems that use the unified cgroup hierarchy").
+  On cgroup v1 units can only be stopped.
+
+Per unit, GameCore asks systemd (`systemctl show
+--property=LoadState,ActiveState,FreezerState,CanFreeze,ControlGroup`) when a game wants it
+paused and on every scan after that: not loaded – not available here; `CanFreeze=no` – not
+frozen, with the reason (cgroup v1, or systemd cannot freeze it); `ActiveState=activating`
+– not frozen: systemd freezes only an active unit without a job, and a oneshot service keeps
+its start job while it runs (tried in the system test `quiet`: "Failed to freeze unit …: Unit
+has a pending job"); a `ControlGroup` that holds GameCore (`/proc/self/cgroup`) or
+`/user.slice` – refused.
+
+## `nice`
+
+The settings of this and the next two sections belong to a game's threads, not to the machine
+(`src/tasks.rs`). Their sources were checked in the kernel tree at commit `fe6ff8d5d675`
+(7.4-rc5, 2026-11-29) on git.kernel.org.
+
+`nice` is written per thread with `setpriority(PRIO_PROCESS, tid, …)`. What it decides depends
+on how the kernel groups tasks before it looks at their nice value:
+
+- **The cgroup `cpu` controller is on** – `cpu` in `/sys/fs/cgroup/cgroup.subtree_control`.
+  Then every process outside the root cgroup belongs to a task group of its own cgroup, and the
+  groups share the CPU by their weight (`cpu.weight`) before nice counts within each. systemd
+  turns the controller on for the user sessions (`user@.service` delegates `cpu`); on the
+  development machine it is on all the way down to the app scopes
+  (`…/user@1000.service/app.slice` has `cpu io memory pids`). **Applicable**, and the reason
+  says that nice orders the game within its cgroup only. GameCore does not change a cgroup's
+  weight: `ProtectControlGroups=` keeps `/sys/fs/cgroup` read-only for the service.
+- **No `cpu` controller, `kernel.sched_autogroup_enabled = 1`** – the kernel puts every session
+  into an autogroup and shares the CPU between those first: `autogroup_task_group()` in
+  `kernel/sched/autogroup.h` returns the autogroup's task group for a task that wants one.
+  Nice then only orders the game against processes of its own session. **No effect**; the hint
+  is to turn autogroups off (`kernel.sched_autogroup_enabled = 0`, or `noautogroup` on the
+  kernel command line), or to force the setting. The value of the session itself
+  (`/proc/<pid>/autogroup`, `proc_sched_autogroup_set_nice()` in `kernel/sched/autogroup.c`) is
+  not set: the file is `S_IWUSR` for the task's owner (`REG("autogroup", S_IRUGO|S_IWUSR, …)` in
+  `fs/proc/base.c`), so root would need `CAP_DAC_OVERRIDE`, which the service does not get.
+- **Neither** – nice orders the game against every other program. **Applicable.**
+
+The `cpu` controller wins over autogroups: `task_wants_autogroup()` in
+`kernel/sched/autogroup.c` gives a task an autogroup only while it is in the root task group
+(`if (tg != &root_task_group) return false;`). On the development machine
+`kernel.sched_autogroup_enabled` is 1, but every user process is in a cgroup with the `cpu`
+controller, so autogroups do nothing there – `/proc/<pid>/autogroup` still shows one, because
+`proc_sched_autogroup_show_task()` shows the session's autogroup whether it is in use or not.
+
+Another user's thread, and any nice value below the current one, take `CAP_SYS_NICE`:
+`set_one_prio_perm()` in `kernel/sys.c`, `can_nice()` in `kernel/sched/syscalls.c`.
+
+## `cpu_weight`
+
+The CPU weight of the systemd unit the game's first process is in (`src/weight.rs`), the
+means against other programs where the cgroup `cpu` controller decides first (above). Decided
+by the project owner on 2026-11-30, instead of writing the autogroup with `CAP_DAC_OVERRIDE`.
+
+- **applicable** when process 1 is systemd (`/proc/1/comm`) and the unified hierarchy offers
+  the `cpu` controller (`cpu` in `/sys/fs/cgroup/cgroup.controllers`); systemd turns it on in
+  the parent cgroups of a unit that gets a weight;
+- **not applicable** otherwise.
+
+The unit is the last `.service` or `.scope` in the `0::` line of `/proc/<pid>/cgroup`; a
+`user@<uid>.service` before it makes it a unit of that user's systemd. `init.scope`,
+`user@*.service`, `session-*.scope` and GameCore's own service are passed over with the reason.
+It is written with `systemctl set-property --runtime -- UNIT CPUWeight=N` and read with
+`systemctl show --property=CPUWeight --value -- UNIT` (`[not set]` while the unit has none;
+it is put back with an empty `CPUWeight=`). The system manager does not know the units of a
+user's systemd – in the system test, `systemctl set-property` on one answered "Unit … not
+found" – and a user's systemd lets in only that user on its private socket, so for those
+GameCore runs `systemd-run --uid=<uid> --pipe --wait -- systemctl --user …`.
+
+Measured in the system test `cores-priorities`: two programs pinned to the same CPU in two
+units of `system.slice`; with `CPUWeight=1000` on the game's unit it got 0.91 of the CPU time
+(1000 / (1000 + 100)), without 0.50.
+
+## `io_priority`
+
+Written per thread with `ioprio_set(IOPRIO_WHO_PROCESS, tid, …)`, read with `ioprio_get`
+(which gives the value as set, `get_task_raw_ioprio()` in `block/ioprio.c`; `none`, class 0, is
+a thread without one, whose I/O priority the kernel derives from its nice value,
+`task_nice_ioprio()` in `include/linux/ioprio.h`). The values are those of
+`include/uapi/linux/ioprio.h`: class in bits 13–15 (1 realtime, 2 best-effort, 3 idle), level
+in bits 0–2 (0 highest … 7 lowest); a class without a level gets 4, as `ionice` does.
+
+Only the I/O scheduler of the disk acts on it:
+
+- **`bfq`** honours class and level (`block/bfq-iosched.c`, which keeps per-class and
+  per-priority queues) → **applicable**;
+- **`mq-deadline`** honours the class only: `ioprio_class_to_prio[]` in `block/mq-deadline.c`
+  maps realtime, best-effort and idle to three queues, the level is not looked at →
+  **applicable**, and the reason says so;
+- **`none`** and **`kyber`** do nothing with it (`block/kyber-iosched.c` has no mention of the
+  I/O priority) → where every disk runs one of these: **no effect**. The NVMe disks of the
+  development machine run `none` (`/sys/block/nvme0n1/queue/scheduler`: `[none] mq-deadline
+  kyber`; bfq is built as a module there, `CONFIG_IOSCHED_BFQ=m`, and not loaded).
+
+The detection looks at every disk, not at the one a game is on: which disk that is cannot be
+told from a process (a btrfs file has no block device of its own). The reason names each disk
+with its scheduler. Another user's thread takes `CAP_SYS_NICE` (`set_task_ioprio()` in
+`block/blk-ioc.c`), the realtime class takes it in any case (`ioprio_check_cap()` in
+`block/ioprio.c`). With the cgroup `io` controller on, bfq shares the disk between cgroups by
+their weight before the priorities within one count (`CONFIG_BFQ_GROUP_IOSCHED`).
+
+## `pin_cores`
+
+Written per thread with `sched_setaffinity(tid, …)`, read with `sched_getaffinity`; another
+user's thread takes `CAP_SYS_NICE` (`sched_setaffinity()` in `kernel/sched/syscalls.c`). The
+setting is always **applicable**; what it can name is in its `values` and `sets`:
+
+- **`cache`**: the CPUs of the largest L3 caches, where not every L3 cache has the same size –
+  read from the cache sizes (`/sys/devices/system/cpu/cpu*/cache/index*`, as for X3D), so it
+  works whoever made the processor. On the 9950X3D: CPUs `0-7,16-23`.
+- **`p-cores`**: the performance cores of a hybrid processor (`cpu_core/cpus`, see below).
+- a **list of CPUs**, which must all be online (`/sys/devices/system/cpu/online`).
+
+A named choice the machine lacks, or a list with a CPU that is not online, is passed over with
+the reason; `gamecore check` notes it.
+
+**Intel processors with a large cache on part of the cores (24).** Looked up on 2026-11-30 in
+the kernel tree above: there is no switch for them like `amd_x3d_vcache`.
+
+- `drivers/platform/x86/intel/` has no driver that ranks or selects cores by cache;
+  `Documentation/ABI/testing/` documents a cache-mode switch for `amd_x3d_vcache` only
+  (`sysfs-bus-platform-drivers-amd_x3d_vcache`).
+- What Intel has ranks cores by **frequency**: ITMT, Turbo Boost Max 3.0
+  (`arch/x86/kernel/itmt.c`: the scheduler prefers "the CPUs with higher max turbo
+  frequencies"; switch `sched_itmt_enabled` in debugfs).
+- The kernel's **cache-aware load balancing** (`CONFIG_SCHED_CACHE`, `init/Kconfig`: "aggregate
+  tasks from the same process onto a single Last Level Cache (LLC) domain"; on in the 7.3
+  kernel of the development machine) keeps a process's threads together in one LLC. It picks
+  that LLC by the occupancy of the process's threads (`task_cache_work()` in
+  `kernel/sched/fair.c`), not by its size, and has no setting per process; its switch is
+  `sched/llc_balancing/enabled` in debugfs. It is no way to send a game to the larger cache.
+
+So `pin_cores = "cache"` is the means on such a processor; the detection of unequal L3 caches
+already covers it.
 
 ## Hybrid processors (P- and E-cores)
 
@@ -202,14 +492,23 @@ therefore not shown in `/proc/cpuinfo` (the header of that file explains the rul
 is only enabled "on hybrid processors without SMT"
 (`Documentation/admin-guide/pm/intel_pstate.rst`).
 
-GameCore only detects and shows the core types and has, deliberately, no setting for them
-for now. The kernel already prefers the performance cores
-(`intel_pstate.rst`, "Hybrid Processors with SMT"), and without Intel hardware neither the
-benefit of pinning nor a rule could be tested. To be decided again once someone can measure on
-a real hybrid processor.
+GameCore detects and shows the core types; their only use is `pin_cores = "p-cores"`, a strict
+limit a game profile can ask for. Nothing changes on its own: the kernel already prefers the
+performance cores (`intel_pstate.rst`, "Hybrid Processors with SMT"), and without Intel
+hardware the benefit of pinning could not be tested.
 
 ## Not verified
 
+- **Priorities and pinning with a real game.** `nice`, `io_priority` and `pin_cores` were set
+  and put back in a virtual machine (system test `cores-priorities`), and `nice` and
+  `pin_cores` for a sham game on the development machine. How much `nice`
+  gains inside a cgroup, and whether pinning a game to its cache cores beats the cache mode,
+  has not been measured.
+- **`cpu_weight` for Steam's scope**: in the virtual machine for a system unit and for a unit
+  of a user's systemd made with `systemd-run --user`, and on the development machine for a
+  sham game's own scope; never for Steam's scope.
+- **An autogroup setup without the cgroup `cpu` controller** has only been tested against a
+  hand-made tree; the virtual machine runs with autogroups off.
 - **Intel hybrid detection has never run on real hardware.** The fixture `intel-hybrid` is
   hand-made from the documentation above. The PMU directories need the kernel's perf support
   for Intel CPUs and are missing in most virtual machines.
@@ -228,3 +527,10 @@ a real hybrid processor.
   the ranking of CPU 8 (226) is above that of CPU 0 (196). GameCore does not check this.
 - **Whether a power profile does anything** on the machine is not checked: a profile
   power-profiles-daemon offers counts as usable, whatever driver stands behind it.
+- **The idle services** were not run against the lock here, except that Noctalia's log on the
+  development machine shows its monitor of logind's inhibitors; the table follows the sources
+  named. Idle services GameCore does not know (xfce4-power-manager, xss-lock and others) leave
+  the state applicable, with a reason that says none it knows was found.
+- **Freezing a process that waits in the kernel** (a btrfs scrub in its `ioctl`) was not
+  tried: the cgroup freezer stops a task when it returns to user space, so such a unit may stay
+  "freezing" until the call returns. GameCore counts "freezing" as frozen.

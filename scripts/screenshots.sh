@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Takes the README's pictures of the window, one per page, without touching the system:
+# Takes the pictures of the window in docs/window.md, one per page, without touching the system:
 #
 #   - a daemon in a dry run (it writes no setting) with config.example.toml,
 #   - gamecore-ui in a headless sway.

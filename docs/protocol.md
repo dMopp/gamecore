@@ -1,9 +1,9 @@
 # GameCore – socket protocol (version 2)
 
 How a client (the GTK UI, the `gamecore` command line, a script) talks to the running daemon.
-It is the interface behind what the [README](../README.md) describes from the user's side:
-the [two layers of configuration](../README.md#profiles-made-while-the-daemon-runs),
-[who may do what](../README.md#who-may-do-what) and [the window](../README.md#the-window).
+It is the interface behind what the [documentation](README.md) describes from the user's side:
+the [two layers of configuration](configuration.md#profiles-made-while-the-daemon-runs),
+[who may do what](service.md#who-may-do-what) and [the window](window.md).
 
 ## Transport
 
@@ -77,6 +77,8 @@ text for people and may change. Further keys in `error.data` are named with the 
 | 9 | `too_large` | the request line is longer than the limit; the connection is closed |
 | 10 | `too_many_connections` | sent once with `id` null right after connecting; the connection is closed |
 | 11 | `timeout` | a request line was begun and not finished in time; the connection is closed |
+| 12 | `busy` | (only with the build feature `measure`) `overrides.set`: another connection holds an override for that game, or Feral GameMode is in use |
+| 13 | `not_written` | (only with the build feature `measure`) `overrides.set`: a setting it names is not written on this machine (missing or without effect); `message` says which and why |
 
 ## Limits
 
@@ -125,7 +127,23 @@ Only keys were added, so the number stayed:
   `profiles.effective` and in `why.fields`;
 - the setting `sched_ext` in `status.settings` and `hardware.settings`, with `values`,
   `modes` and `not_installed` in `hardware`;
-- `status.settings.<name>.waiting`, also in the event `setting_changed`.
+- `status.settings.<name>.waiting`, also in the event `setting_changed`;
+- the setting `inhibit_idle` in every profile, in `builtin`, in `profiles.effective` and in
+  `why.fields`, and the setting `idle_inhibitor` in `status.settings` and
+  `hardware.settings`;
+- the free settings of the table `units` (systemd units, by name) in profiles, in
+  `status.settings`, in `free` of `profiles.list`, and `hardware.settings.units`;
+- behind the build feature `measure`, planned for 0.1.0-beta.2: the methods `overrides.set` and
+  `overrides.clear` ([Temporary overrides](#temporary-overrides-write)),
+  the key `override` of a game in `status.games[]` and the game events, and the error codes
+  12 `busy` and 13 `not_written`.
+
+A daemon that knows `inhibit_idle` has it in `builtin`; a client shows the key only there,
+as with `scx_scheduler`, because a daemon from before refuses an unknown key.
+- the settings `nice`, `cpu_weight`, `io_priority` and `pin_cores` in every profile
+  (`pin_cores` only in game profiles), in `builtin`, in `profiles.effective` and in
+  `why.fields`; `games[].settings` in `status` and in the game events; `nice`, `cpu_weight`,
+  `io_priority` and `pin_cores` in `hardware.settings`, with `values` and `sets` for `pin_cores`, and `cpu.online`.
 
 ## Methods for everyone (read)
 
@@ -137,7 +155,7 @@ No parameters. Who the daemon is and what this connection may do.
 {"jsonrpc":"2.0","id":1,"method":"hello"}
 {"jsonrpc":"2.0","id":1,"result":{
   "protocol": 2,
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-beta.1",
   "pid": 1234,
   "started": 1764412800,
   "dry_run": false,
@@ -177,9 +195,16 @@ daemon runs no advice checks and the socket has no method for them.
           "power_profile": {"kind":"builtin"},
           "scx_scheduler": {"kind":"builtin"},
           "scx_mode": {"kind":"builtin"},
+          "nice": {"kind":"general"},
+          "io_priority": {"kind":"builtin"},
+          "pin_cores": {"kind":"game","key":"wow.exe"},
           "start": {"kind":"game","key":"wow.exe"},
           "stop": {"kind":"builtin"}
         }
+      },
+      "settings": {
+        "nice": {"set": "-5", "restore": ["0"], "threads": 64},
+        "pin_cores": {"set": "0-7,16-23", "restore": ["0-31"], "threads": 64}
       }
     }
   ],
@@ -206,6 +231,11 @@ daemon runs no advice checks and the socket has no method for them.
 }}
 ```
 
+- `games[].override` (only with the build feature `measure`, planned for 0.1.0-beta.2): absent,
+  or while a [temporary override](#temporary-overrides-write) holds
+  `{"settings":{"x3d_mode":"frequency"},"describe":"x3d_mode=frequency","uid":1000,"since":1764413300,"until":1764413400}`:
+  the settings in the form of a profile, the same in words, who set it, unix times it was set
+  and it runs out at the latest. `profile` and `why` stay those of the game's profile.
 - `games[]`: `key` is the Steam AppId or the lower-case program name; `name` is how the game
   is called in messages; `since` unix time; `profile` the effective settings in words, a
   setting that is not written on this machine marked with why ("(no effect here, not
@@ -219,16 +249,43 @@ daemon runs no advice checks and the socket has no method for them.
   `hardware`.
 - `settings.<name>.skipped`: absent, or `{"value":"power-saver","reason":"…"}` while the
   running games want a value this machine does not offer. Nothing is written then (`set` is
-  null); it is a remark, not an error. Today `power_profile`, `sched_ext` and free settings can have it.
-- A **free setting** (`sysfs`, `sysctl` in a declarative profile) is listed under its name –
-  the path of a sysfs file (`"/sys/kernel/mm/transparent_hugepage/enabled"`) or the dotted
-  name of a sysctl (`"vm.compaction_proactiveness"`) – with the same keys and no `support`
-  (null): the hardware detection does not judge free settings. A name that begins with `/` or
-  holds a dot is a free setting; the built-in names hold neither. Every free setting the
+  null); it is a remark, not an error. Today `power_profile`, `sched_ext`, `idle_inhibitor`
+  and free settings can have it.
+- A **free setting** (`sysfs`, `sysctl`, `units` in a declarative profile) is listed under its
+  name – the path of a sysfs file (`"/sys/kernel/mm/transparent_hugepage/enabled"`), the
+  dotted name of a sysctl (`"vm.compaction_proactiveness"`) or the name of a systemd unit
+  (`"nix-daemon.service"`) – with the same keys and no `support` (null): the hardware
+  detection does not judge free settings. A name that begins with `/` or holds a dot is a
+  free setting, a unit one that ends in `.service`, `.scope` or `.slice`; the built-in names
+  hold neither. Every free setting the
   configuration names is listed, whether a game wants it or not; one whose file is missing
   has `current` null. `skipped` also says why one that is there is not written (it cannot be
   written, it belongs to the service's own network namespace, its file does not offer the
   value). With several games at once the game that started first decides a free setting.
+- `games[].settings`: the settings of the game's own threads, by name (`nice`, `io_priority`,
+  `pin_cores`), only those the game asks for; absent when it asks for none. `set` is the value
+  its threads have from GameCore – for `pin_cores` the CPUs, as the kernel lists them, also
+  where the profile says `"cache"` –, null while none is given (a setting without effect here
+  is not written and not listed); `restore` the values the threads had before, each once, which
+  they go back to; `threads` how many threads of the game (and of what it started) GameCore has
+  set; `skipped` as for `settings.<name>`, for example
+  `{"value":"cache","reason":"every L3 cache of this processor has the same size, so no core has a larger one"}`.
+  `cpu_weight` is set on the game's systemd unit, not on its threads: it has no `threads`, but
+  `unit` (`"app-steam@1.scope (user 1000)"` for a unit of that user's systemd) and
+  `processes`, how many processes that unit holds – all of them share the weight; its values
+  are numbers as text, and `"[not set]"` for a unit without a weight of its own. Of several
+  games in one unit the one that started first decides; another's wish is `skipped`.
+  The values are those of the profile keys: a nice value as text (`"-5"`), an I/O priority as
+  `"best-effort/0"`, `"realtime/4"`, `"idle"` or `"none"` (no priority of its own), CPUs as a
+  list (`"0-7,16-23"`). These settings are not in `settings`: every game has its own.
+- A **unit**'s values are its state: `"running"`, `"frozen"` or `"stopped"` (not running).
+  `set` is what the games want it to be (`"frozen"`, `"stopped"`), also while the unit does
+  not run and nothing needs doing; `restore` is `"running"` once GameCore has paused it, so
+  that it is continued afterwards, and `"stopped"` while it has not. A unit that starts while
+  it is to be paused is paused at the next scan and its `restore` becomes `"running"`.
+- `settings.idle_inhibitor`: logind's idle inhibitor of GameCore, `"on"` while GameCore holds
+  it, else `"off"`; null where logind does not answer. `skipped` with a reason that begins
+  with `no effect here` says that the idle service of the session ignores it.
 - `why.fields.free`: per free setting the game gets, the profile that decided it; absent when
   the game gets none. Daemons from before free settings never send it.
 - `settings.power_profile.set`: with several games at once the strongest wish wins:
@@ -250,7 +307,10 @@ daemon runs no advice checks and the socket has no method for them.
 ### `hardware`
 
 No parameters. The same object as `gamecore hardware --json`, as the daemon sees the machine
-(looked at when it starts and on every reload).
+(looked at when it starts and on every reload). `settings.sched_ext` is read again from
+scx_loader when it is more than 5 seconds old, here and in `status` (`support`) as well as
+for the check of `profiles.check`, `profiles.set` and `profiles.import`: scx_loader can be
+restarted with another configuration, or schedulers installed, while the daemon runs.
 
 ```json
 {"jsonrpc":"2.0","id":3,"method":"hardware"}
@@ -259,23 +319,40 @@ No parameters. The same object as `gamecore hardware --json`, as the daemon sees
     "vendor": "AuthenticAMD", "model_name": "AMD Ryzen 9 9950X3D 16-Core Processor",
     "family": 26, "model": 68, "logical_cpus": 32, "kernel": "7.3.6",
     "l3_caches": [{"cpus":"0-7,16-23","size_kb":98304}, {"cpus":"8-15,24-31","size_kb":32768}],
-    "x3d": "some_cores", "hybrid": null, "split_lock_detect": false, "bus_lock_detect": true
+    "x3d": "some_cores", "hybrid": null, "split_lock_detect": false, "bus_lock_detect": true,
+    "online": "0-31"
   },
   "settings": {
     "x3d_mode": {"state":"applicable","reason":"…","hint":null,"profile_key":"x3d_mode","forced":false},
     "split_lock_mitigate": {"state":"no_effect","reason":"…","hint":null,"profile_key":"disable_split_lock","forced":false},
     "power_profile": {"state":"applicable","reason":"…","hint":null,"profile_key":"power_profile","forced":false,"values":["performance","balanced","power-saver"]},
-    "sched_ext": {"state":"applicable","reason":"…","hint":null,"profile_key":"scx_scheduler","forced":false,"values":["scx_bpfland","scx_lavd"],"modes":{"scx_bpfland":["auto","gaming"],"scx_lavd":["auto","gaming","powersave","lowlatency","server"]}}
+    "sched_ext": {"state":"applicable","reason":"…","hint":null,"profile_key":"scx_scheduler","forced":false,"values":["scx_bpfland","scx_lavd"],"modes":{"scx_bpfland":["auto","gaming"],"scx_lavd":["auto","gaming","powersave","lowlatency","server"]}},
+    "idle_inhibitor": {"state":"applicable","reason":"Noctalia honours logind's idle inhibitor","hint":null,"profile_key":"inhibit_idle","forced":false},
+    "units": {"state":"applicable","reason":"systemd can freeze and stop units here (unified cgroup hierarchy, cgroup v2)","hint":null,"profile_key":"units","forced":false},
+    "nice": {"state":"applicable","reason":"…","hint":null,"profile_key":"nice","forced":false},
+    "io_priority": {"state":"no_effect","reason":"no disk has an I/O scheduler that honours I/O priorities: nvme0n1, nvme1n1 (none)","hint":"…","profile_key":"io_priority","forced":false},
+    "pin_cores": {"state":"applicable","reason":"…","hint":null,"profile_key":"pin_cores","forced":false,"values":["cache"],"sets":{"cache":"0-7,16-23"}}
   }
 }}
 ```
 
+- `cpu.online`: the CPUs that are online, as the kernel lists them (empty where that cannot be
+  read). `settings.pin_cores.values`: the named choices this machine has (`"cache"` where the
+  L3 caches differ in size, `"p-cores"` on a hybrid processor; a CPU list always works), and
+  `sets` the CPUs each stands for.
 - `cpu.x3d`: `"none"`, `"all_cores"`, `"some_cores"`, `"unknown"`. `cpu.hybrid`: null or
   `{"performance_cpus":"0-15","efficiency_cpus":"16-23","low_power_cpus":null}`.
 - `settings.<name>.state`: `"applicable"` (written), `"no_effect"` (there, but changes nothing
   here: not written unless `forced`), `"not_applicable"` (not there). `reason` one sentence,
   `hint` what the user can do or null, `profile_key` the key in a profile that drives the
   setting, `forced` it is listed in `force_settings`.
+- `settings.idle_inhibitor`: whether the idle services running in the sessions right now
+  honour logind's idle inhibitor (`"no_effect"`: only services that ignore it run; the hint
+  says what to do). It is looked at again when a game starts to want it, so this is a picture
+  of the moment, not what the daemon decides.
+- `settings.units`: whether systemd is there to pause units, and in `reason` whether it can
+  freeze them (cgroup v2) or only stop them. It is no knob; each unit is a free setting of
+  its own in `status.settings`.
 - `settings.power_profile.values`: the values of `power_profile` this machine can set,
   strongest first. With power-profiles-daemon these are the profiles it offers (its property
   `Profiles`), for instance `["balanced","power-saver"]` on a machine without a performance
@@ -291,8 +368,9 @@ No parameters. The same object as `gamecore hardware --json`, as the daemon sees
   them). `[]` when the setting is not applicable (no sched_ext in the kernel, scx_loader does
   not answer, or none of its schedulers is installed). `"none"` and `"keep"` are always possible
   and never listed. `settings.sched_ext.modes`: per scheduler the modes scx_loader has
-  arguments of its own for (`SchedulerModes`, `"auto"` always among them); in another mode
-  the scheduler runs with its own defaults, as in `"auto"`, and is set all the same. The other
+  arguments of its own for (`SchedulerModes`, `"auto"` always among them): the modes of that
+  scheduler. A profile that asks for another mode gets the scheduler in `"auto"`, which
+  `settings.sched_ext.set` then shows (`"scx_pandemonium/auto"`). The other
   settings have neither `values` nor `modes`.
 
 ## Profiles
@@ -330,31 +408,46 @@ two keys are the **profile reference** that names a profile everywhere in this p
 - Settings, each optional: `x3d_mode` (`"cache"`, `"frequency"`, `"keep"`),
   `disable_split_lock` (bool), `power_profile` (`"performance"`, `"balanced"`,
   `"power-saver"`, `"keep"`), `scx_scheduler` (a scheduler name, `"none"`, `"keep"`),
-  `scx_mode` (`"auto"`, `"gaming"`, `"powersave"`, `"lowlatency"`, `"server"`), `start`
+  `scx_mode` (`"auto"`, `"gaming"`, `"powersave"`, `"lowlatency"`, `"server"`),
+  `inhibit_idle` (bool, built-in false: logind's idle inhibitor while the game runs),
+  `nice` (a
+  whole number from -20 to 19, or `"keep"`), `cpu_weight` (a whole number from 1 to
+  10000, or `"keep"`), `io_priority` (`"best-effort/LEVEL"`,
+  `"realtime/LEVEL"` with LEVEL 0 to 7, `"idle"`, `"keep"`; a class without a level is level
+  4 and comes back as `"best-effort/4"`), `pin_cores` (`"cache"`, `"p-cores"`, a CPU list
+  such as `"0-7,16-23"`, which comes back as the kernel writes it, or `"keep"`), `start`
   (string), `stop` (string). A setting that is absent or null is inherited from the weaker
   layers (game > regex > general > built-in); `scx_scheduler` and `scx_mode` are inherited
   apart.
+- `pin_cores` is taken in a **game profile only**: in a general or a regex profile anything but
+  `"keep"` is `invalid_profile`, with the reason in the message. It would pin every game the
+  profile covers.
 - `scx_scheduler` names the sched_ext scheduler scx_loader starts while the game runs, by the
   name scx_loader gives it (any name of lower-case letters, digits, `_` and `-` is taken; one
   scx_loader does not list is skipped on that machine). `"none"` stops a running scheduler
   for the game, `"keep"` (built-in) leaves it alone. `scx_mode` is the mode it is started
-  in; it only matters with a scheduler by name.
+  in; it only matters with a scheduler by name. A request (`profiles.check`, `profiles.set`,
+  `profiles.import`) whose profile names a scheduler and a mode scx_loader does not have for
+  it here (`settings.sched_ext.modes` of `hardware`) is `invalid_profile`. A mode the
+  scheduler is inherited for is taken, and so is anything in the declarative file: there the
+  daemon starts the scheduler in `"auto"` and says so.
 - `power_profile` names the profile of power-profiles-daemon a game runs with; `"keep"` leaves
   the profile alone. It goes back to what it was before the game, unless someone else changed
   it meanwhile.
 - The older key `performance` (bool) is still read in requests and in TOML text: `true` is
   `"performance"`, `false` is `"keep"`. A profile with both keys is `invalid_profile`.
   Results never carry it.
-- Free settings: `sysfs` (an object of absolute paths below `/sys`) and `sysctl` (an object
-  of sysctl names), each value a string as written or `"keep"`, which leaves an inherited
+- Free settings: `sysfs` (an object of absolute paths below `/sys`), `sysctl` (an object
+  of sysctl names) and `units` (an object of unit names, each `"frozen"` or `"stopped"`),
+  each value a string as written or `"keep"`, which leaves an inherited
   value alone; a setting that is absent is inherited. In results each object is present only
   where the profile has an entry. In requests (`profiles.check`, `profiles.set`) and in TOML
   text (`profiles.import`) each entry must be a choice the `config` layer offers: the setting
   must be one a `config` profile names, and its value `"keep"` or one that some `config`
   profile gives this very setting (`profiles.list`, `free`). Anything else is
   `invalid_profile` – a setting `config` does not name also as `"keep"` –, because free
-  settings have the daemon write files as root and these methods are open to more users than
-  root. A number is taken as text, as in the file.
+  settings have the daemon write files or stop services as root and these methods are open
+  to more users than root. A number is taken as text, as in the file.
 - Mind the two meanings of `name`: for a regex profile it is the identity, for a game profile
   the display name; the identity of a game profile is `key` (Steam AppId, or the program name;
   the daemon lower-cases it).
@@ -382,7 +475,7 @@ No parameters. Every profile of both layers.
     "config": {"path": "/etc/gamecore/config.toml", "present": true},
     "state": {"path": "/var/lib/gamecore/profiles.toml", "present": true, "error": null}
   },
-  "builtin": {"x3d_mode":"cache","disable_split_lock":true,"power_profile":"performance","scx_scheduler":"keep","scx_mode":"auto","start":"","stop":""},
+  "builtin": {"x3d_mode":"cache","disable_split_lock":true,"power_profile":"performance","scx_scheduler":"keep","scx_mode":"auto","inhibit_idle":false,"start":"","stop":""},
   "profiles": [
     {"kind":"general","source":"config","shadowed":false,"x3d_mode":"cache","power_profile":"performance"},
     {"kind":"regex","name":"wine-games","source":"config","shadowed":true,"order":null,
@@ -423,8 +516,8 @@ No parameters. Every profile of both layers.
   names of its regex profiles: `{"wine": ["wine-steam", "wine-system", "wine-launchers",
   "wine-launcher-dirs", "wine-games"]}`. Which of them are in use is said by `template` on
   each regex profile.
-- `free`: every free setting a `config` profile names, by name: `kind` (`"sysfs"` or
-  `"sysctl"`), `values` (what a `state` profile may set it to besides `"keep"`: every value a
+- `free`: every free setting a `config` profile names, by name: `kind` (`"sysfs"`,
+  `"sysctl"` or `"units"`), `values` (what a `state` profile may set it to besides `"keep"`: every value a
   `config` profile gives it, sorted), `about` (GameCore's own sentence about it, null for one
   it has none for), `sources` (where `about` comes from), `docs` (the section of
   docs.kernel.org about a sysctl, else its page; null for a sysfs file) and `description`
@@ -450,13 +543,13 @@ What a game gets after merging. Parameters – exactly one of `key` and `pid`:
   "ignore": false,
   "running": true,
   "regex": "wine-games",
-  "profile": {"x3d_mode":"frequency","disable_split_lock":true,"power_profile":"performance","scx_scheduler":"keep","scx_mode":"auto","start":"notify-send hi","stop":""},
+  "profile": {"x3d_mode":"frequency","disable_split_lock":true,"power_profile":"performance","scx_scheduler":"keep","scx_mode":"auto","inhibit_idle":false,"start":"notify-send hi","stop":""},
   "describe": "x3d_mode=frequency, split-lock mitigation off, performance profile",
   "why": {
     "layers": [{"kind":"general"}, {"kind":"regex","name":"wine-games"}, {"kind":"game","key":"wow.exe"}],
     "fields": {"x3d_mode":{"kind":"regex","name":"wine-games"},"disable_split_lock":{"kind":"builtin"},
                "power_profile":{"kind":"general"},"scx_scheduler":{"kind":"builtin"},"scx_mode":{"kind":"builtin"},
-               "start":{"kind":"game","key":"wow.exe"},"stop":{"kind":"builtin"}}
+               "inhibit_idle":{"kind":"builtin"},"start":{"kind":"game","key":"wow.exe"},"stop":{"kind":"builtin"}}
   }
 }}
 ```
@@ -465,7 +558,7 @@ What a game gets after merging. Parameters – exactly one of `key` and `pid`:
   game profile, or a regex profile matches). False: the profile is what it would get.
 - `ignore`: the configuration says it is no game. `running`: the daemon looks after it now.
 - `regex`: the name of the regex profile that applies, or null.
-- `profile.sysfs`, `profile.sysctl`: the free settings the game gets, by name, each with its
+- `profile.sysfs`, `profile.sysctl`, `profile.units`: the free settings the game gets, by name, each with its
   value as a string; absent where it gets none. One a profile keeps (`"keep"`) is not there.
 - Errors: `not_found` (no process `pid`, or it belongs to a user this connection may not
   see, see `processes.list`).
@@ -566,7 +659,7 @@ connecting, read the state (`status`, `profiles.list`) and then follow the event
 | `event` | when | `data` |
 |---|---|---|
 | `game_started` | the daemon begins to look after a game | the game as in `status.games[]` |
-| `game_changed` | a running game got another profile through a configuration change | the game as in `status.games[]` |
+| `game_changed` | a running game got another profile through a configuration change, or a temporary override of it came, changed or ended | the game as in `status.games[]` |
 | `game_ended` | the daemon stops looking after a game | `{"key","name","reason"}`; `reason` is `"ended"` (its processes are gone; the stop command ran) or `"configuration"` (the new configuration no longer counts it as a game; no stop command) |
 | `setting_changed` | the daemon wrote or restored a setting, or no longer holds it; or a wanted value is passed over because the machine does not offer it, or no longer is; or the list of waiting wishes changed | `{"name","set","restore"}` as in `status.settings` (`set` null: GameCore holds it no longer); `skipped` and `waiting` as in `status.settings` are added while there is one |
 | `gamemode_changed` | Feral GameMode came into use or went out of use, or what `status.gamemode` says changed (another number of registered games) | `{"gamemode": …}` as `status.gamemode` (null: out of use) |
@@ -583,7 +676,7 @@ that follows events treats the end of the connection as "state unknown": it conn
 
 ## Methods that change something (*write*)
 
-All of them change the `state` layer only, write `/var/lib/gamecore/profiles.toml` atomically
+All of them except the [temporary overrides](#temporary-overrides-write) change the `state` layer only, write `/var/lib/gamecore/profiles.toml` atomically
 and take effect at once, as a reload does: a running game stays active and gets
 its new profile, only settings that differ are written, no start or stop command runs for the
 change. A running program that becomes a game through the change counts as newly started; one
@@ -716,6 +809,71 @@ Take profiles from TOML text into the `state` layer, all or nothing.
   `conflict`,
   `permission_denied`, `storage_failed`.
 - A request without `dry_run` from a connection that may only read is `permission_denied`.
+
+## Temporary overrides (*write*)
+
+**Behind the build feature `measure`, planned for 0.1.0-beta.2.** A daemon built without it –
+the packages of 0.1.0-beta.1 – answers `overrides.set` and `overrides.clear` with
+`method_not_found` and never sends `games[].override`; the protocol is version 2 either way.
+
+Settings laid over the profile of a running game for a while, for `gamecore measure` (the
+A/B measurement): it switches a setting through the daemon instead of writing it behind the
+daemon's back. Nothing of it is saved; the configuration, its `revision` and
+`/var/lib/gamecore/profiles.toml` stay as they are, and no start or stop command runs.
+
+- An override has the last word on the settings it names, over the game's own profile and
+  over every other running game: each gets the value the game's profile would give it with the
+  override on top, or none (`"keep"`, `disable_split_lock: false`) – then the setting goes back
+  to the value it had before the games, as when no game wants it. Settings it does not name
+  follow the profiles as before.
+- It **ends** when the connection that set it closes (the client is done, interrupted with
+  Ctrl+C or killed), when it is cleared, when its time runs out, when the game ends, and with the
+  daemon: it lives in memory only, so a restarted daemon knows of none. Then the profiles apply
+  again with the next scan.
+- One override per game. The connection that set it may replace it at any time (switching
+  between A and B); another connection gets `busy` until it ends. While Feral GameMode is in
+  use every `overrides.set` is `busy`: GameCore changes no setting then.
+- Like the profiles of the second layer, an override chooses free settings only among the
+  values the declarative file gives that setting somewhere (`invalid_profile` otherwise).
+
+### `overrides.set`
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `game` | string, required | | the key of a running game, as in `status.games[].key` (case does not matter) |
+| `settings` | object, required | | the settings of a profile in its JSON form: `x3d_mode`, `disable_split_lock`, `power_profile`, `scx_scheduler`, `scx_mode`, `sysfs`, `sysctl`; at least one; `start`, `stop`, `name`, `ignore` are `invalid_profile` |
+| `ttl` | number | 300 | seconds it holds at most, 1 to 3600; every call starts the time anew |
+
+```json
+{"jsonrpc":"2.0","id":14,"method":"overrides.set","params":{"game":"wow.exe","settings":{"x3d_mode":"frequency"},"ttl":120}}
+{"jsonrpc":"2.0","id":14,"result":{
+  "game": "wow.exe",
+  "name": "World of Warcraft (wow.exe)",
+  "settings": {"x3d_mode": "frequency"},
+  "wants": {"x3d_mode": "frequency"},
+  "until": 1764413420
+}}
+```
+
+- `wants`: per setting the override names (by the name of `status.settings`), the value it is
+  to have now; null: none, it goes back. The daemon writes it with the scan that follows at
+  once; a client that needs it in place waits until `status.settings.<name>.current` says so
+  (and looks at `skipped`, for a value the machine does not offer).
+- Errors: `permission_denied` (checked first), `invalid_params`, `invalid_profile`,
+  `not_found` (no running game has the key), `busy`, `not_written`.
+
+### `overrides.clear`
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `game` | string | | end the override of this game, whoever set it; without it, the overrides of this connection |
+
+```json
+{"jsonrpc":"2.0","id":15,"method":"overrides.clear","params":{}}
+{"jsonrpc":"2.0","id":15,"result":{"cleared":["wow.exe"]}}
+```
+
+`cleared` may be empty. Errors: `permission_denied`, `invalid_params`.
 
 ## Trying it by hand
 

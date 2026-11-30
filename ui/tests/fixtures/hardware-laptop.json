@@ -1,0 +1,83 @@
+{
+  "cpu": {
+    "vendor": "GenuineIntel",
+    "model_name": "Intel(R) Core(TM) i5-8350U CPU @ 1.70GHz",
+    "family": 6,
+    "model": 142,
+    "logical_cpus": 8,
+    "kernel": "6.18.64",
+    "l3_caches": [
+      {
+        "cpus": "0-7",
+        "size_kb": 6144
+      }
+    ],
+    "x3d": "none",
+    "hybrid": null,
+    "split_lock_detect": false,
+    "bus_lock_detect": false
+  },
+  "settings": {
+    "idle_inhibitor": {
+      "state": "applicable",
+      "reason": "the idle services of the sessions and systemd-logind are not asked for a captured tree",
+      "hint": null,
+      "profile_key": "inhibit_idle",
+      "forced": false
+    },
+    "power_profile": {
+      "state": "applicable",
+      "reason": "power-profiles-daemon is not asked for a captured tree; without it the CPU governor is switched, and that can only do \"performance\"",
+      "hint": null,
+      "profile_key": "power_profile",
+      "forced": false,
+      "values": [
+        "performance"
+      ]
+    },
+    "sched_ext": {
+      "state": "not_applicable",
+      "reason": "scx_loader is not asked for a captured tree",
+      "hint": "install scx_loader and the scx schedulers (on NixOS: services.scx-loader.enable)",
+      "profile_key": "scx_scheduler",
+      "forced": false,
+      "values": []
+    },
+    "split_lock_mitigate": {
+      "state": "no_effect",
+      "reason": "this processor reports no split-lock detection, so the kernel never slows a program down for it",
+      "hint": null,
+      "profile_key": "disable_split_lock",
+      "forced": false
+    },
+    "units": {
+      "state": "applicable",
+      "reason": "systemd can stop units here; whether it can freeze them (cgroup v2) does not show without /sys/fs/cgroup",
+      "hint": null,
+      "profile_key": "units",
+      "forced": false
+    },
+    "x3d_mode": {
+      "state": "not_applicable",
+      "reason": "this is not an AMD X3D processor",
+      "hint": null,
+      "profile_key": "x3d_mode",
+      "forced": false
+    }
+  },
+  "power": {
+    "on_battery": false,
+    "batteries": [
+      {
+        "name": "BAT0",
+        "capacity": 81,
+        "status": "Not charging"
+      },
+      {
+        "name": "BAT1",
+        "capacity": 96,
+        "status": "Not charging"
+      }
+    ]
+  }
+}

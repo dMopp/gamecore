@@ -1,4 +1,4 @@
-# What GameCore says about free settings it knows (README, "Free settings"). The window and
+# What GameCore says about free settings it knows (docs/free-settings.md). The window and
 # `gamecore call profiles.list` show it next to the setting, together with the link to the
 # kernel documentation that every sysctl gets (kernel-docs.tsv). Each text says what its
 # sources say and no more; where a tip (`gamecore tips`) speaks about the same setting, the two

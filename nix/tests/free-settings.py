@@ -1,6 +1,6 @@
 # System test: free settings (set-up: free-settings.nix).
 #
-# Expected: README ("Free settings", "What the service is allowed to do") and docs/protocol.md.
+# Expected: docs/free-settings.md, docs/service.md ("What the service is allowed to do") and docs/protocol.md.
 # The test aborts at the first failure: the steps build on each other.
 #
 # alice is a member of wheel and may change profiles, the games belong to bob.

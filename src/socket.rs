@@ -63,6 +63,10 @@ pub enum ErrorKind {
     TooLarge,
     TooManyConnections,
     Timeout,
+    #[cfg(feature = "measure")]
+    Busy,
+    #[cfg(feature = "measure")]
+    NotWritten,
 }
 
 impl ErrorKind {
@@ -84,6 +88,10 @@ impl ErrorKind {
             ErrorKind::TooLarge => 9,
             ErrorKind::TooManyConnections => 10,
             ErrorKind::Timeout => 11,
+            #[cfg(feature = "measure")]
+            ErrorKind::Busy => 12,
+            #[cfg(feature = "measure")]
+            ErrorKind::NotWritten => 13,
         }
     }
 
@@ -105,6 +113,10 @@ impl ErrorKind {
             ErrorKind::TooLarge => "too_large",
             ErrorKind::TooManyConnections => "too_many_connections",
             ErrorKind::Timeout => "timeout",
+            #[cfg(feature = "measure")]
+            ErrorKind::Busy => "busy",
+            #[cfg(feature = "measure")]
+            ErrorKind::NotWritten => "not_written",
         }
     }
 }
@@ -140,6 +152,9 @@ pub struct Peer {
     pub gid: u32,
     /// Its supplementary groups.
     pub groups: Vec<u32>,
+    /// Which connection this is, unique while the daemon runs: what a connection holds (a
+    /// temporary override) ends when it closes (`Server::take_closed`).
+    pub connection: u64,
 }
 
 impl Peer {
@@ -380,6 +395,11 @@ pub struct Server {
     turn: usize,
     window: Instant,
     spent: Duration,
+    /// The number of the next connection (`Peer::connection`).
+    next_connection: u64,
+    #[cfg(feature = "measure")]
+    /// Connections that were closed since `take_closed`.
+    closed: Vec<u64>,
 }
 
 impl Server {
@@ -400,6 +420,9 @@ impl Server {
             turn: 0,
             window: Instant::now(),
             spent: Duration::ZERO,
+            next_connection: 1,
+            #[cfg(feature = "measure")]
+            closed: Vec::new(),
         })
     }
 
@@ -537,7 +560,11 @@ impl Server {
                 Ok((stream, _)) => stream,
                 Err(_) => return,
             };
-            let Ok(peer) = peer_of(&stream) else { continue };
+            let Ok(mut peer) = peer_of(&stream) else {
+                continue;
+            };
+            peer.connection = self.next_connection;
+            self.next_connection += 1;
             if stream.set_nonblocking(true).is_err() {
                 continue;
             }
@@ -594,10 +621,25 @@ impl Server {
             }
         }
         let before = self.connections.len();
-        self.connections.retain(|c| !c.finished(now));
+        #[cfg(feature = "measure")]
+        let closed = &mut self.closed;
+        self.connections.retain(|c| {
+            let finished = c.finished(now);
+            #[cfg(feature = "measure")]
+            if finished {
+                closed.push(c.peer.connection);
+            }
+            !finished
+        });
         if self.connections.len() != before {
             log::debug(|| format!("socket: {} connection(s) open", self.connections.len()));
         }
+    }
+
+    #[cfg(feature = "measure")]
+    /// The connections that were closed since the last call, by `Peer::connection`.
+    pub fn take_closed(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.closed)
     }
 
     #[cfg(test)]
@@ -646,6 +688,7 @@ fn peer_of(stream: &UnixStream) -> io::Result<Peer> {
         uid: cred.uid,
         gid: cred.gid,
         groups,
+        connection: 0,
     })
 }
 
@@ -733,6 +776,39 @@ mod tests {
         stream.write_all(text.as_bytes()).unwrap();
         pump(server, &mut echo, Duration::from_millis(60));
         lines(stream)
+    }
+
+    #[cfg(feature = "measure")]
+    #[test]
+    fn every_connection_has_its_own_number_and_its_end_is_told() {
+        let dir = TempDir::new("socket");
+        let (mut server, path) = server(&dir);
+        let mut whose = |peer: &Peer, _: &str, _: Map<String, Value>| Ok(json!(peer.connection));
+        let request = b"{\"id\":1,\"method\":\"who\"}\n";
+        let mut first = connect(&path);
+        let mut second = connect(&path);
+        first.write_all(request).unwrap();
+        second.write_all(request).unwrap();
+        pump(&mut server, &mut whose, Duration::from_millis(60));
+        let number = |stream: &UnixStream| lines(stream)[0]["result"].as_u64().unwrap();
+        let (one, two) = (number(&first), number(&second));
+        assert_ne!(one, two);
+        assert!(server.take_closed().is_empty());
+
+        // the client goes away, as an interrupted command does
+        drop(first);
+        pump(&mut server, &mut whose, Duration::from_millis(60));
+        assert_eq!(server.take_closed(), [one]);
+        assert!(server.take_closed().is_empty());
+        // a new connection never gets a number that was given before
+        let mut third = connect(&path);
+        third.write_all(request).unwrap();
+        pump(&mut server, &mut whose, Duration::from_millis(60));
+        let three = number(&third);
+        assert!(three != one && three != two);
+        drop(second);
+        pump(&mut server, &mut whose, Duration::from_millis(60));
+        assert_eq!(server.take_closed(), [two]);
     }
 
     #[test]
@@ -1069,6 +1145,7 @@ mod tests {
             uid,
             gid,
             groups: groups.to_vec(),
+            connection: 0,
         };
         const WHEEL: Option<u32> = Some(1);
         // root, whatever its groups

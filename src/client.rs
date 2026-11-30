@@ -77,3 +77,90 @@ pub fn call(socket: &Path, method: &str, params: Value, follow: bool) -> Result<
             .map_err(|error| error.to_string())?;
     }
 }
+
+#[cfg(feature = "measure")]
+/// A connection that stays open for several requests, as `gamecore measure` needs: what the
+/// daemon does for a connection (a temporary override) ends when it closes.
+pub struct Session {
+    reader: BufReader<UnixStream>,
+    next_id: u64,
+}
+
+#[cfg(feature = "measure")]
+/// Why a request of a `Session` failed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Failure {
+    /// The daemon answered with an error: its name (`error.data.name`) and message.
+    Refused { name: String, message: String },
+    /// The connection is gone or the daemon does not answer: stopped, restarted or hung.
+    Gone(String),
+}
+
+#[cfg(feature = "measure")]
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failure::Refused { name, message } => write!(f, "{message} ({name})"),
+            Failure::Gone(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+#[cfg(feature = "measure")]
+impl Session {
+    pub fn connect(socket: &Path) -> Result<Session, String> {
+        let stream = UnixStream::connect(socket).map_err(|error| {
+            format!(
+                "no daemon at {} ({error}) - is the gamecore service running?",
+                socket.display()
+            )
+        })?;
+        stream
+            .set_read_timeout(Some(ANSWER_TIMEOUT))
+            .and_then(|()| stream.set_write_timeout(Some(ANSWER_TIMEOUT)))
+            .map_err(|error| format!("{}: {error}", socket.display()))?;
+        Ok(Session {
+            reader: BufReader::new(stream),
+            next_id: 1,
+        })
+    }
+
+    /// Send one request and wait for its answer; events are passed over.
+    pub fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.reader
+            .get_mut()
+            .write_all(format!("{request}\n").as_bytes())
+            .map_err(|error| Failure::Gone(format!("the daemon went away ({error})")))?;
+        loop {
+            let mut line = String::new();
+            match self.reader.read_line(&mut line) {
+                Ok(0) => return Err(Failure::Gone("the daemon closed the connection".into())),
+                Ok(_) => {}
+                Err(error) => {
+                    return Err(Failure::Gone(format!(
+                        "no answer from the daemon ({error})"
+                    )))
+                }
+            }
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                return Err(Failure::Gone("the daemon sent what is not JSON".into()));
+            };
+            if message.get("id") != Some(&json!(id)) {
+                continue;
+            }
+            if let Some(error) = message.get("error") {
+                return Err(Failure::Refused {
+                    name: error["data"]["name"]
+                        .as_str()
+                        .unwrap_or("error")
+                        .to_string(),
+                    message: error["message"].as_str().unwrap_or("").to_string(),
+                });
+            }
+            return Ok(message["result"].clone());
+        }
+    }
+}

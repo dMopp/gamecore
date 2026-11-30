@@ -12,16 +12,17 @@ use std::time::Duration;
 use adw::prelude::*;
 use gamecore_ui::backend::Worker;
 use gamecore_ui::config::X3dMode;
-use gamecore_ui::config::{Target, SCX_KEEP};
+use gamecore_ui::config::{ScxMode, Target, SCX_KEEP};
 use gamecore_ui::edit::{
-    mode_choices, mode_note, power_choices, scheduler_choices, Draft, Input, Intent,
+    cores_choices, io_choices, mode_choices, mode_note, nice_choices, power_choices,
+    scheduler_choices, weight_choices, Draft, Input, Intent,
 };
 use gamecore_ui::model::Origin;
 use gamecore_ui::model::State;
 use gamecore_ui::protocol::{
     CallError, Checked, Hello, Kind, PowerForm, ProcessList, ProfileList, RegexTest,
 };
-use gamecore_ui::view::{Field, Machine};
+use gamecore_ui::view::{Field, Machine, PIN_NOTE};
 use gtk::glib;
 use serde_json::{json, Value};
 
@@ -442,6 +443,23 @@ pub fn open(
     split_lock.connect_selected_notify(move |_| apply());
     settings.add(&split_lock);
 
+    // a daemon from before the idle inhibitor does not know its key: no row for it
+    if editor.list.knows_idle() {
+        let idle = choice_row(
+            Field::InhibitIdle,
+            &[inherit, "Keep the screen on", "Leave alone"],
+            switch_choice(profile.inhibit_idle),
+            support,
+        );
+        let row = idle.clone();
+        let apply = change(
+            &editor,
+            Box::new(move |draft| draft.profile.inhibit_idle = choice_switch(row.selected())),
+        );
+        idle.connect_selected_notify(move |_| apply());
+        settings.add(&idle);
+    }
+
     let form = editor.list.power_form();
     let choices = power_choices(inherit, profile.power_profile, form, support);
     let labels: Vec<&str> = choices.iter().map(|choice| choice.label.as_str()).collect();
@@ -512,26 +530,51 @@ pub fn open(
                 .unwrap_or(0) as u32,
             support,
         );
-        let modes = mode_choices(inherit);
-        let labels: Vec<&str> = modes.iter().map(|(label, _)| label.as_str()).collect();
+        // the mode [default] or the built-in value gives, where the profile says nothing
+        let inherited = if kind == Kind::General {
+            ScxMode::Auto
+        } else {
+            editor
+                .list
+                .in_effect(&Origin::General)
+                .and_then(|general| general.layer().scx_mode)
+                .unwrap_or(ScxMode::Auto)
+        };
+        // the scheduler the profile ends up with, by the choice of the scheduler row
+        let ends_with = {
+            let schedulers = schedulers.clone();
+            move |row: &adw::ComboRow| {
+                schedulers
+                    .get(row.selected() as usize)
+                    .and_then(|choice| choice.value.clone())
+                    .unwrap_or_else(|| below.clone())
+            }
+        };
+        let (choices, open) =
+            mode_choices(inherit, &ends_with(&scheduler), profile.scx_mode, support);
+        let labels: Vec<&str> = choices.iter().map(|choice| choice.label.as_str()).collect();
         let mode = choice_row(
             Field::ScxMode,
             &labels,
-            modes
+            choices
                 .iter()
-                .position(|(_, value)| *value == profile.scx_mode)
+                .position(|choice| choice.value == profile.scx_mode)
                 .unwrap_or(0) as u32,
             support,
         );
+        // the modes of the scheduler chosen: the list changes with it
+        let modes = Rc::new(RefCell::new(choices));
         // what the hardware detection says comes first; otherwise say what the choice means here
         let own_notes = scheduler
             .subtitle()
             .is_none_or(|subtitle| subtitle.is_empty());
         if own_notes {
+            mode.set_sensitive(open);
             let note = {
                 let schedulers = schedulers.clone();
                 let modes = modes.clone();
                 let support = support.clone();
+                let ends_with = ends_with.clone();
                 Rc::new(move |scheduler: &adw::ComboRow, mode: &adw::ComboRow| {
                     let chosen = schedulers.get(scheduler.selected() as usize);
                     scheduler.set_subtitle(if chosen.is_some_and(|choice| choice.missing) {
@@ -539,22 +582,41 @@ pub fn open(
                     } else {
                         ""
                     });
-                    let name = chosen
-                        .and_then(|choice| choice.value.clone())
-                        .unwrap_or_else(|| below.clone());
                     let value = modes
+                        .borrow()
                         .get(mode.selected() as usize)
-                        .and_then(|(_, value)| *value);
-                    // a mode that is inherited is said about where it is chosen
-                    let text = value
-                        .and_then(|value| mode_note(&name, value, &support))
+                        .and_then(|choice| choice.value);
+                    let text = mode_note(&ends_with(scheduler), value, inherited, &support)
                         .unwrap_or_default();
                     mode.set_subtitle(&text);
                 })
             };
             note(&scheduler, &mode);
-            let (on_scheduler, other) = (note.clone(), mode.clone());
-            scheduler.connect_selected_notify(move |row| on_scheduler(row, &other));
+            // another scheduler: its modes, the chosen one kept, marked where it is none of them
+            let refresh = {
+                let (modes, support, note, other) =
+                    (modes.clone(), support.clone(), note.clone(), mode.clone());
+                move |row: &adw::ComboRow| {
+                    let value = modes
+                        .borrow()
+                        .get(other.selected() as usize)
+                        .and_then(|choice| choice.value);
+                    let (choices, open) = mode_choices(inherit, &ends_with(row), value, &support);
+                    let labels: Vec<&str> =
+                        choices.iter().map(|choice| choice.label.as_str()).collect();
+                    let model = gtk::StringList::new(&labels);
+                    let selected = choices
+                        .iter()
+                        .position(|choice| choice.value == value)
+                        .unwrap_or(0) as u32;
+                    *modes.borrow_mut() = choices;
+                    other.set_model(Some(&model));
+                    other.set_selected(selected);
+                    other.set_sensitive(open);
+                    note(row, &other);
+                }
+            };
+            scheduler.connect_selected_notify(refresh);
             let other = scheduler.clone();
             mode.connect_selected_notify(move |row| note(&other, row));
         }
@@ -574,12 +636,166 @@ pub fn open(
             &editor,
             Box::new(move |draft| {
                 draft.profile.scx_mode = modes
+                    .borrow()
                     .get(row.selected() as usize)
-                    .and_then(|(_, value)| *value)
+                    .and_then(|choice| choice.value)
             }),
         );
         mode.connect_selected_notify(move |_| apply());
         settings.add(&mode);
+    }
+
+    // a daemon from before the priorities and cores does not know their keys: no rows for them
+    if editor.list.knows_threads() {
+        let nices = nice_choices(inherit);
+        let labels: Vec<&str> = nices.iter().map(|(label, _)| label.as_str()).collect();
+        let nice = choice_row(
+            Field::Nice,
+            &labels,
+            nices
+                .iter()
+                .position(|(_, value)| *value == profile.nice)
+                .unwrap_or(0) as u32,
+            support,
+        );
+        if nice.subtitle().is_none_or(|subtitle| subtitle.is_empty()) {
+            nice.set_subtitle(
+                "Of the game's threads and what it starts; lower is a higher priority",
+            );
+        }
+        let row = nice.clone();
+        let apply = change(
+            &editor,
+            Box::new(move |draft| {
+                draft.profile.nice = nices.get(row.selected() as usize).and_then(|(_, v)| *v)
+            }),
+        );
+        nice.connect_selected_notify(move |_| apply());
+        settings.add(&nice);
+
+        if editor.list.knows_weight() {
+            let weights = weight_choices(inherit, profile.cpu_weight);
+            let labels: Vec<&str> = weights.iter().map(|(label, _)| label.as_str()).collect();
+            let weight = choice_row(
+                Field::CpuWeight,
+                &labels,
+                weights
+                    .iter()
+                    .position(|(_, value)| *value == profile.cpu_weight)
+                    .unwrap_or(0) as u32,
+                support,
+            );
+            if weight.subtitle().is_none_or(|subtitle| subtitle.is_empty()) {
+                weight.set_subtitle(
+                    "Set on the systemd unit the game runs in - for a Steam game Steam's, with all its games",
+                );
+            }
+            let row = weight.clone();
+            let apply = change(
+                &editor,
+                Box::new(move |draft| {
+                    draft.profile.cpu_weight =
+                        weights.get(row.selected() as usize).and_then(|(_, v)| *v)
+                }),
+            );
+            weight.connect_selected_notify(move |_| apply());
+            settings.add(&weight);
+        }
+
+        let ios = io_choices(inherit, profile.io_priority.as_deref());
+        let labels: Vec<&str> = ios.iter().map(|(label, _)| label.as_str()).collect();
+        let io = choice_row(
+            Field::IoPriority,
+            &labels,
+            ios.iter()
+                .position(|(_, value)| *value == profile.io_priority)
+                .unwrap_or(0) as u32,
+            support,
+        );
+        if io.subtitle().is_none_or(|subtitle| subtitle.is_empty()) {
+            io.set_subtitle(
+                "Level 0 is the highest; realtime can hold up every other program's disk access",
+            );
+        }
+        let row = io.clone();
+        let apply = change(
+            &editor,
+            Box::new(move |draft| {
+                draft.profile.io_priority = ios
+                    .get(row.selected() as usize)
+                    .and_then(|(_, value)| value.clone())
+            }),
+        );
+        io.connect_selected_notify(move |_| apply());
+        settings.add(&io);
+
+        // pinning is for one game at a time: the daemon refuses it in [default] and regex
+        // profiles (docs/priorities.md, "per game only")
+        if kind == Kind::Game {
+            let choices = cores_choices(inherit, profile.pin_cores.as_deref(), support);
+            let labels: Vec<&str> = choices.iter().map(|choice| choice.label.as_str()).collect();
+            let chosen = choices
+                .iter()
+                .position(|choice| {
+                    choice.value == profile.pin_cores
+                        || (choice.list
+                            && profile.pin_cores.as_deref().is_some_and(|value| {
+                                !["cache", "p-cores", "keep"].contains(&value)
+                            }))
+                })
+                .unwrap_or(0);
+            let cores = choice_row(Field::PinCores, &labels, chosen as u32, support);
+            let list = adw::EntryRow::builder()
+                .title("CPUs, as in 0-7,16-23")
+                .text(
+                    choices
+                        .iter()
+                        .find(|choice| choice.list)
+                        .and_then(|choice| choice.value.clone())
+                        .unwrap_or_default(),
+                )
+                .visible(choices.get(chosen).is_some_and(|choice| choice.list))
+                .build();
+            let note = {
+                let choices = choices.clone();
+                move |row: &adw::ComboRow| {
+                    let choice = choices.get(row.selected() as usize);
+                    row.set_subtitle(match choice {
+                        Some(choice) if choice.missing => {
+                            "This machine does not have the chosen cores; the game is not pinned here"
+                        }
+                        Some(choice) if choice.value.as_deref().is_some_and(|v| v != "keep") => {
+                            PIN_NOTE
+                        }
+                        _ => "Off unless set: only after a measurement showed a gain over the X3D cache mode",
+                    });
+                }
+            };
+            if cores.subtitle().is_none_or(|subtitle| subtitle.is_empty()) {
+                note(&cores);
+                cores.connect_selected_notify(note);
+            }
+            let (row, entry) = (cores.clone(), list.clone());
+            let choices_now = choices.clone();
+            let apply = change(
+                &editor,
+                Box::new(move |draft| {
+                    let choice = choices_now.get(row.selected() as usize);
+                    entry.set_visible(choice.is_some_and(|choice| choice.list));
+                    draft.profile.pin_cores = match choice {
+                        Some(choice) if choice.list => Some(entry.text().trim().to_string()),
+                        Some(choice) => choice.value.clone(),
+                        None => None,
+                    };
+                }),
+            );
+            let apply = Rc::new(apply);
+            let on_list = apply.clone();
+            cores.connect_selected_notify(move |_| apply());
+            list.connect_changed(move |_| on_list());
+            settings.add(&cores);
+            settings.add(&list);
+        }
     }
 
     for (field, value) in [(Field::Start, &profile.start), (Field::Stop, &profile.stop)] {
@@ -621,10 +837,10 @@ pub fn open(
     }
     // free settings: a choice among what the declarative file offers, nothing else
     for (name, info) in &editor.list.free {
-        let current = if info.kind == "sysfs" {
-            profile.sysfs.get(name)
-        } else {
-            profile.sysctl.get(name)
+        let current = match info.kind.as_str() {
+            "sysfs" => profile.sysfs.get(name),
+            "units" => profile.units.get(name),
+            _ => profile.sysctl.get(name),
         };
         // a free setting has no built-in value: in the general profile "inherit" is "not set"
         let unset = if kind == Kind::General {
@@ -654,11 +870,7 @@ pub fn open(
         let apply = change(
             &editor,
             Box::new(move |draft| {
-                let table = if info.kind == "sysfs" {
-                    &mut draft.profile.sysfs
-                } else {
-                    &mut draft.profile.sysctl
-                };
+                let table = draft.profile.free_table(&name);
                 match gamecore_ui::free::chosen(&info, combo.selected()) {
                     Some(value) => table.insert(name.clone(), value),
                     None => table.remove(&name),

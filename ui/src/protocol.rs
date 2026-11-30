@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::config::{Layer, PowerProfile, ScxMode, Target, X3dMode};
+use crate::config::{CpuWeight, Layer, Nice, PowerProfile, ScxMode, Target, X3dMode};
 use crate::model::{Origin, Why};
 
 pub const DEFAULT_SOCKET: &str = "/run/gamecore/gamecore.sock";
@@ -400,6 +400,16 @@ pub struct Profile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scx_mode: Option<ScxMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub inhibit_idle: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nice: Option<Nice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_weight: Option<CpuWeight>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub io_priority: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin_cores: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub start: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop: Option<String>,
@@ -409,6 +419,8 @@ pub struct Profile {
     pub sysfs: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub sysctl: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub units: BTreeMap<String, String>,
 }
 
 impl Profile {
@@ -435,12 +447,18 @@ impl Profile {
                 .or(self.performance.map(PowerProfile::from_switch)),
             scx_scheduler: self.scx_scheduler.clone(),
             scx_mode: self.scx_mode,
+            inhibit_idle: self.inhibit_idle,
+            nice: self.nice,
+            cpu_weight: self.cpu_weight,
+            io_priority: self.io_priority.clone(),
+            pin_cores: self.pin_cores.clone(),
             start: self.start.clone(),
             stop: self.stop.clone(),
             free: self
                 .sysfs
                 .iter()
                 .chain(&self.sysctl)
+                .chain(&self.units)
                 .map(|(n, v)| (n.clone(), v.clone()))
                 .collect(),
         }
@@ -453,13 +471,28 @@ impl Profile {
         self.performance = None;
         self.scx_scheduler = layer.scx_scheduler;
         self.scx_mode = layer.scx_mode;
+        self.inhibit_idle = layer.inhibit_idle;
+        self.nice = layer.nice;
+        self.cpu_weight = layer.cpu_weight;
+        self.io_priority = layer.io_priority;
+        self.pin_cores = layer.pin_cores;
         self.start = layer.start;
         self.stop = layer.stop;
-        let (sysfs, sysctl) = layer
-            .free
-            .into_iter()
-            .partition(|(name, _)| crate::config::free_kind(name) == "sysfs");
-        (self.sysfs, self.sysctl) = (sysfs, sysctl);
+        self.sysfs.clear();
+        self.sysctl.clear();
+        self.units.clear();
+        for (name, value) in layer.free {
+            self.free_table(&name).insert(name, value);
+        }
+    }
+
+    /// The table of the profile a free setting of this name is written in.
+    pub fn free_table(&mut self, name: &str) -> &mut BTreeMap<String, String> {
+        match crate::config::free_kind(name) {
+            "sysfs" => &mut self.sysfs,
+            "units" => &mut self.units,
+            _ => &mut self.sysctl,
+        }
     }
 
     /// The profile as a daemon that writes the power profile in `form` takes it.
@@ -614,6 +647,30 @@ impl ProfileList {
         self.builtin
             .as_ref()
             .is_some_and(|builtin| builtin.scx_scheduler.is_some())
+    }
+
+    /// Does this daemon know the idle inhibitor (`inhibit_idle`)? As for [`knows_scx`]: its
+    /// built-in values show it.
+    ///
+    /// [`knows_scx`]: ProfileList::knows_scx
+    pub fn knows_idle(&self) -> bool {
+        self.builtin
+            .as_ref()
+            .is_some_and(|builtin| builtin.inhibit_idle.is_some())
+    }
+    /// Does this daemon know the priorities and cores of a game's threads (`nice`,
+    /// `io_priority`, `pin_cores`)? As with the scheduler, its built-in values show it.
+    pub fn knows_threads(&self) -> bool {
+        self.builtin
+            .as_ref()
+            .is_some_and(|builtin| builtin.nice.is_some())
+    }
+
+    /// Does this daemon know the CPU weight of a game's unit (`cpu_weight`)?
+    pub fn knows_weight(&self) -> bool {
+        self.builtin
+            .as_ref()
+            .is_some_and(|builtin| builtin.cpu_weight.is_some())
     }
 
     /// How this daemon writes the power profile: version 1 of the protocol as `performance`,
@@ -773,6 +830,38 @@ mod tests {
     pub const LIST: &str = include_str!("../tests/fixtures/profiles-list.json");
 
     #[test]
+    fn the_idle_inhibitor_and_units_are_known_from_the_daemons_answer() {
+        // the fixture is from a daemon before the idle inhibitor
+        let old: ProfileList = serde_json::from_str(LIST).unwrap();
+        assert!(!old.knows_idle());
+        let new = LIST.replace(
+            r#""start":"","stop":""},"#,
+            r#""inhibit_idle":false,"start":"","stop":""},"#,
+        );
+        let new: ProfileList = serde_json::from_str(&new).unwrap();
+        assert!(new.knows_idle());
+        // a unit goes into the table `units`, and back out of it
+        let mut profile: Profile = serde_json::from_value(serde_json::json!({
+            "kind": "game", "key": "wow.exe", "source": "state", "shadowed": false,
+            "inhibit_idle": true,
+            "units": {"nix-daemon.service": "stopped"},
+            "sysctl": {"vm.swappiness": "10"}
+        }))
+        .unwrap();
+        let layer = profile.layer();
+        assert_eq!(layer.inhibit_idle, Some(true));
+        assert_eq!(layer.free["nix-daemon.service"], "stopped");
+        profile.set_layer(layer);
+        let sent = serde_json::to_value(&profile).unwrap();
+        assert_eq!(
+            sent["units"],
+            serde_json::json!({"nix-daemon.service": "stopped"})
+        );
+        assert_eq!(sent["sysctl"], serde_json::json!({"vm.swappiness": "10"}));
+        assert_eq!(sent["inhibit_idle"], true);
+    }
+
+    #[test]
     fn the_profile_list_of_the_protocol_document_is_read() {
         let list: ProfileList = serde_json::from_str(LIST).unwrap();
         assert_eq!(list.revision, 3);
@@ -854,12 +943,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("gamecore.sock");
-        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        stale_socket(&path);
         assert!(matches!(
             Client::connect(&path, Duration::from_millis(100)),
             Err(CallError::NotRunning)
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A socket file nobody listens on, as a daemon that died leaves it: bound, never
+    /// listening, closed. Not a `UnixListener` that is dropped: other tests start programs at
+    /// the same time, and a child forked before the drop holds a copy of the listening socket
+    /// until it execs (close-on-exec), so for that moment a connection is accepted.
+    fn stale_socket(path: &Path) {
+        // SAFETY: an all-zero sockaddr_un is a valid value to fill in.
+        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let bytes = path.as_os_str().as_bytes();
+        assert!(bytes.len() < address.sun_path.len(), "{}", path.display());
+        for (target, byte) in address.sun_path.iter_mut().zip(bytes) {
+            *target = *byte as libc::c_char;
+        }
+        // SAFETY: plain socket(2), bind(2) and close(2) on a descriptor owned here.
+        unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            let bound = libc::bind(
+                fd,
+                std::ptr::addr_of!(address).cast(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            );
+            let error = std::io::Error::last_os_error();
+            libc::close(fd);
+            assert_eq!(bound, 0, "{error}");
+        }
     }
 
     #[test]

@@ -1,11 +1,17 @@
 [package]
 name = "gamecore"
-version = "0.1.0-alpha.2"
+version = "0.1.0-beta.1"
 edition = "2021"
-description = "Per-game system tuning daemon for Linux: AMD X3D cache mode, split-lock mitigation, power profile, start/stop commands"
+description = "Per-game system tuning daemon for Linux: X3D cache mode, split-lock mitigation, power profile, sched_ext scheduler, priorities and core pinning, sysfs and sysctl settings, paused systemd units"
 license = "MIT"
 repository = "https://github.com/dMopp/gamecore"
 readme = "README.md"
+
+[features]
+# The A/B measurement (`gamecore measure`, the socket's temporary overrides, the advice about
+# MangoHud and the results). Off by default: it is planned for 0.1.0-beta.2, and the packages
+# of 0.1.0-beta.1 leave it out. `cargo build --features measure` builds it in.
+measure = []
 
 [dependencies]
 libc = "0.2"

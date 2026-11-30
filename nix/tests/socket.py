@@ -1,8 +1,9 @@
 # System test: the daemon's socket and the second configuration layer (set-up: socket.nix).
 #
-# Expected: README, "Profiles made while the daemon runs" and "The socket" (two layers; apply
-# only what changed, no start or stop commands; anyone may read, only wheel may change), and
-# docs/protocol.md. The test aborts at the first failure: the steps build on each other.
+# Expected: docs/configuration.md, "Profiles made while the daemon runs", and docs/service.md,
+# "The socket" (two layers; apply only what changed, no start or stop commands; anyone may
+# read, only wheel may change), and docs/protocol.md. The test aborts at the first failure:
+# the steps build on each other.
 #
 # alice is a member of wheel, bob is not. The game belongs to bob.
 
@@ -253,10 +254,12 @@ with subtest("Hardening: rating by systemd-analyze security, sandbox unchanged")
     overall = re.search(r"Overall exposure level for \S+: ([0-9.]+) (\S+)", rating)
     assert overall is not None, rating[-400:]
     machine.log(f"systemd-analyze security: {overall.group(1)} {overall.group(2)}")
-    # the same threshold as in systemd.py; before the socket: 1.6 OK
-    assert float(overall.group(1)) <= 1.6, overall.group(0)
+    # before the socket: 1.6 OK; 1.8 since three calls of @resources are allowed for the
+    # priorities and cores of a game's threads (systemd-analyze weighs @resources 0.2)
+    assert float(overall.group(1)) <= 1.8, overall.group(0)
     capabilities = machine.succeed(f"grep CapBnd /proc/{main_pid()}/status").split()[1]
-    assert int(capabilities, 16) == (1 << 2) | (1 << 19), capabilities
+    # CAP_DAC_READ_SEARCH, CAP_SYS_PTRACE, CAP_SYS_NICE
+    assert int(capabilities, 16) == (1 << 2) | (1 << 19) | (1 << 23), capabilities
     assert machine.succeed(f"systemctl show -p StateDirectory --value {SERVICE}").strip() == "gamecore"
 
 with subtest("Without the daemon: no socket, and the command says so"):

@@ -1,16 +1,18 @@
-//! Free settings: any file below `/sys` and any sysctl, named in a profile of the declarative
-//! configuration together with the value it is to have while the game runs (README.md, "Free
-//! settings").
+//! Free settings: any file below `/sys`, any sysctl and any systemd unit, named in a profile of
+//! the declarative configuration together with the value it is to have while the game runs
+//! (docs/free-settings.md, and docs/quiet.md for the units).
 //!
 //! A free setting is known by its name alone: a sysfs file by its absolute path
 //! (`/sys/kernel/mm/transparent_hugepage/enabled`), a sysctl by its dotted name
-//! (`vm.compaction_proactiveness`). The names of the built-in settings hold neither a slash nor
-//! a dot, so the two never mix, and the knob of a free setting can be made from its name - also
-//! for a value a previous run of the daemon left behind and the configuration no longer names.
+//! (`vm.compaction_proactiveness`), a unit by its name with its type (`nix-daemon.service`).
+//! The names of the built-in settings hold neither a slash nor a dot, so they never mix, and
+//! the knob of a free setting can be made from its name - also for a value a previous run of
+//! the daemon left behind and the configuration no longer names.
 //!
 //! They exist in the declarative file only. Whoever may write that file is root already; the
 //! socket and the daemon's own file are open to a group of users, and through them a free
-//! setting would let that group write any file below `/sys` and `/proc/sys` as root.
+//! setting would let that group write any file below `/sys` and `/proc/sys` as root, or stop
+//! any service.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -21,29 +23,39 @@ use std::path::{Component, Path, PathBuf};
 use crate::hardware::Roots;
 use crate::knobs::Knob;
 
-/// The two kinds of free setting, by the table a profile names them in.
+/// The kinds of free setting, by the table a profile names them in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
     /// A file below `/sys`, by its absolute path.
     Sysfs,
     /// A sysctl, by its name as `sysctl` and `sysctl.conf` write it.
     Sysctl,
+    /// A systemd unit of the system manager that is frozen or stopped while the game runs.
+    Unit,
 }
 
 impl Kind {
+    /// Every kind, in the order the tables are written.
+    pub const ALL: [Kind; 3] = [Kind::Sysfs, Kind::Sysctl, Kind::Unit];
+
     /// The key of the table in a profile, and of the object in the protocol.
     pub fn table(self) -> &'static str {
         match self {
             Kind::Sysfs => "sysfs",
             Kind::Sysctl => "sysctl",
+            Kind::Unit => "units",
         }
     }
 
     /// The kind of a setting name, if it is the name of a free setting: a sysfs path begins
-    /// with a slash, a sysctl name holds a dot. Says nothing about whether the name is valid.
+    /// with a slash, a unit ends in the type of a unit GameCore pauses (`.service`, `.scope`,
+    /// `.slice`; no sysctl ends like that), a sysctl name holds a dot. Says nothing about
+    /// whether the name is valid.
     pub fn of(name: &str) -> Option<Kind> {
         if name.starts_with('/') {
             Some(Kind::Sysfs)
+        } else if crate::units::has_unit_type(name) {
+            Some(Kind::Unit)
         } else if name.contains('.') {
             Some(Kind::Sysctl)
         } else {
@@ -129,6 +141,9 @@ pub fn sysctl_name(key: &str) -> Result<String, String> {
     if key.starts_with('/') {
         return wrong("write the name as sysctl does (vm.compaction_proactiveness), not a path");
     }
+    if crate::units::has_unit_type(key) {
+        return wrong("this is the name of a systemd unit; units go into the table `units`");
+    }
     let parts: Vec<&str> = key.split('.').collect();
     if parts.len() < 2 {
         return wrong("must have at least two parts, e.g. vm.compaction_proactiveness");
@@ -155,6 +170,7 @@ pub fn name(kind: Kind, key: &str) -> Result<String, String> {
     match kind {
         Kind::Sysfs => sysfs_path(key),
         Kind::Sysctl => sysctl_name(key),
+        Kind::Unit => crate::units::unit_name(key),
     }
 }
 
@@ -166,6 +182,18 @@ pub fn value(text: &str) -> Result<Option<String>, String> {
         return Err("the value is empty; to leave the setting alone write \"keep\"".to_string());
     }
     Ok((value != KEEP).then_some(value))
+}
+
+/// The value of a free setting of `kind`, as [`value`] takes it; a unit takes only what it
+/// can be while the game runs (`frozen`, `stopped`) or `keep`.
+pub fn value_of(kind: Kind, text: &str) -> Result<Option<String>, String> {
+    let value = value(text)?;
+    if kind == Kind::Unit {
+        if let Some(value) = &value {
+            crate::units::check_value(value)?;
+        }
+    }
+    Ok(value)
 }
 
 /// What a file holds, as a setting's value: a file that offers a choice and marks the one in
@@ -359,6 +387,7 @@ fn other_namespace(proc: &Path, ns: &str) -> Option<String> {
 /// valid name of a free setting.
 pub fn knob_under(name: &str, roots: &Roots) -> Option<FreeKnob> {
     match Kind::of(name)? {
+        Kind::Unit => None,
         Kind::Sysfs => {
             let rest = sysfs_path(name).ok()?;
             let rest = rest.strip_prefix("/sys/")?;
@@ -391,10 +420,34 @@ pub fn knob_under(name: &str, roots: &Roots) -> Option<FreeKnob> {
 
 /// The knob of a free setting on this machine.
 pub fn knob(name: &str) -> Option<Box<dyn Knob>> {
+    if Kind::of(name) == Some(Kind::Unit) {
+        return crate::units::UnitKnob::new(name).map(|knob| Box::new(knob) as Box<dyn Knob>);
+    }
     knob_under(name, &Roots::system()).map(|knob| Box::new(knob) as Box<dyn Knob>)
 }
 
+/// Is this process root? The service is; `gamecore check` and `run --dry-run` need not be.
+pub fn as_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Is the file system `path` is on mounted read-only? False where that cannot be told.
+fn read_only_mount(path: &[u8]) -> bool {
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is NUL-terminated, `stats` is written by the call before it is read.
+    unsafe {
+        libc::statvfs(path.as_ptr().cast(), stats.as_mut_ptr()) == 0
+            && stats.assume_init().f_flag & libc::ST_RDONLY != 0
+    }
+}
+
 /// Why a file may not be written although it is there.
+///
+/// GameCore writes as root. Run by another user (`gamecore check`, `run --dry-run`), it asks
+/// what root may do instead of what the user may: sysfs and procfs refuse a write to a file
+/// without any write bit even to root, and nothing is written on a read-only mount; root may
+/// write any other file. What the sandbox of the service allows shows only when it runs.
 fn not_writable(path: &Path) -> Option<String> {
     let mode = fs::metadata(path).ok()?.permissions().mode();
     if mode & 0o222 == 0 {
@@ -402,6 +455,13 @@ fn not_writable(path: &Path) -> Option<String> {
     }
     let mut bytes = path.as_os_str().as_bytes().to_vec();
     bytes.push(0);
+    if !as_root() {
+        return read_only_mount(&bytes).then(|| {
+            "not available here: the file is on a read-only mount, where not even root can \
+             write it"
+                .to_string()
+        });
+    }
     // SAFETY: `bytes` is a NUL-terminated string that lives until the call returns.
     if unsafe { libc::access(bytes.as_ptr().cast(), libc::W_OK) } == 0 {
         return None;
@@ -469,10 +529,23 @@ impl Knob for FreeKnob {
         file.write_all(value.as_bytes())
     }
 
-    /// A file that cannot be written here is not available, and one that offers a choice
-    /// takes only its words.
+    /// A file that offers a choice takes only its words, and one that cannot be written here
+    /// is not available. The value is looked at first: a wrong one is wrong wherever
+    /// GameCore runs, and `gamecore check` is to say so also when run by a user.
     fn offers(&mut self, value: &str) -> Result<(), String> {
         let path = self.resolve()?;
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                if let Some((_, all)) = choices(&text) {
+                    if !all.iter().any(|word| word == value) {
+                        return Err(format!("the file offers only {}", all.join(", ")));
+                    }
+                }
+            }
+            // a user may lack the right to read what root can
+            Err(_) if !as_root() => {}
+            Err(error) => return Err(error.to_string()),
+        }
         if let Some(why) = not_writable(&path) {
             return Err(why);
         }
@@ -483,13 +556,7 @@ impl Knob for FreeKnob {
         {
             return Err(why);
         }
-        let text = fs::read_to_string(&path).map_err(|error| error.to_string())?;
-        match choices(&text) {
-            Some((_, all)) if !all.iter().any(|word| word == value) => {
-                Err(format!("the file offers only {}", all.join(", ")))
-            }
-            _ => Ok(()),
-        }
+        Ok(())
     }
 }
 
@@ -502,6 +569,14 @@ mod tests {
     fn a_name_tells_its_kind_and_built_in_names_are_none() {
         assert_eq!(Kind::of("/sys/kernel/mm/ksm/run"), Some(Kind::Sysfs));
         assert_eq!(Kind::of("vm.swappiness"), Some(Kind::Sysctl));
+        assert_eq!(Kind::of("nix-daemon.service"), Some(Kind::Unit));
+        assert_eq!(Kind::of("btrfs-scrub@-.service"), Some(Kind::Unit));
+        assert_eq!(Kind::of("builds.slice"), Some(Kind::Unit));
+        // a sysctl that only holds the word is still one
+        assert_eq!(
+            Kind::of("net.ipv4.conf.slice0.forwarding"),
+            Some(Kind::Sysctl)
+        );
         for built_in in ["x3d_mode", "split_lock_mitigate", "power_profile"] {
             assert_eq!(Kind::of(built_in), None, "{built_in}");
         }
@@ -550,6 +625,7 @@ mod tests {
             "vm./.x",
             "vm.swap piness",
             "vm.swap\tpiness",
+            "nix-daemon.service",
         ] {
             let error = sysctl_name(wrong).unwrap_err();
             assert!(error.starts_with("sysctl \""), "{wrong}: {error}");
@@ -656,6 +732,42 @@ mod tests {
         let why = knob.offers("0").unwrap_err();
         assert!(why.starts_with("not available here"), "{why}");
         assert_eq!(knob.trouble(), Some(why));
+    }
+
+    #[test]
+    fn run_by_a_user_it_asks_what_root_may_write() {
+        if as_root() {
+            return;
+        }
+        let (_dir, roots) = tree();
+        // root may write it, its owner may not: as the user, `access` says "Permission denied"
+        let file = roots.proc.join("sys/vm/compaction_proactiveness");
+        fs::write(&file, "20").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o024)).unwrap();
+        let mut knob = knob_under("vm.compaction_proactiveness", &roots).unwrap();
+        assert_eq!(knob.trouble(), None);
+        assert_eq!(knob.offers("0"), Ok(()));
+        // what not even root may write stays unavailable
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(knob.trouble().unwrap().starts_with("not available here"));
+    }
+
+    #[test]
+    fn a_value_the_file_does_not_offer_is_named_whoever_may_write_it() {
+        let (_dir, roots) = tree();
+        let file = roots.sys.join("kernel/mm/transparent_hugepage/enabled");
+        fs::write(&file, "always [madvise] never\n").unwrap();
+        let mut knob = knob_under("/sys/kernel/mm/transparent_hugepage/enabled", &roots).unwrap();
+        // no write bit: not even root may write it, and still a wrong value is said first
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(
+            knob.offers("bfq-turbo").unwrap_err(),
+            "the file offers only always, madvise, never"
+        );
+        assert!(knob
+            .offers("always")
+            .unwrap_err()
+            .starts_with("not available here"));
     }
 
     #[test]

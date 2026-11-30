@@ -1,4 +1,4 @@
-//! The two configuration files on disk (README.md, "Profiles made while the daemon runs"): the
+//! The two configuration files on disk (docs/configuration.md, "Profiles made while the daemon runs"): the
 //! declarative one is only read, the second one is written by the daemon and by nobody else.
 
 use std::fs;
@@ -66,6 +66,21 @@ impl Store {
 
     pub fn state_present(&self) -> bool {
         self.state.exists()
+    }
+
+    /// The files the configuration comes from, in words, naming only what is there:
+    /// "/etc/gamecore/config.toml and /var/lib/gamecore/profiles.toml".
+    pub fn files(&self) -> String {
+        let declarative = if self.config_present() {
+            self.config_path().to_string()
+        } else {
+            format!("the built-in defaults (there is no {})", self.config_path())
+        };
+        if self.state_present() {
+            format!("{declarative} and {}", self.state.display())
+        } else {
+            declarative
+        }
     }
 
     pub fn state_error(&self) -> Option<&str> {
@@ -198,6 +213,20 @@ mod tests {
         let config = store.load().unwrap();
         assert!(config.state.is_empty() && store.state_error().is_none());
         assert!(!store.state_present() && store.config_present());
+        // `run --verbose` names only the files there are
+        let file = dir.path().join("config.toml");
+        assert_eq!(store.files(), file.display().to_string());
+        fs::write(store.state_path(), "").unwrap();
+        assert_eq!(
+            store.files(),
+            format!("{} and {}", file.display(), store.state_path().display())
+        );
+        let missing = dir.path().join("none.toml").display().to_string();
+        let bare = Store::new(Some(missing.clone()), &dir.path().join("no-state"));
+        assert_eq!(
+            bare.files(),
+            format!("the built-in defaults (there is no {missing})")
+        );
         assert_eq!(config.games["1"].name, "One");
     }
 

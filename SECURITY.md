@@ -45,9 +45,9 @@ publicly.
 ## Scope
 
 What the daemon is allowed to do, who may ask it for what, and what the hardening of the unit
-is and is not, is described in the README under
-[What the service is allowed to do](README.md#what-the-service-is-allowed-to-do) and
-[The socket](README.md#the-socket). Reports are especially welcome for:
+is and is not, is described in [docs/service.md](docs/service.md) under
+[What the service is allowed to do](docs/service.md#what-the-service-is-allowed-to-do),
+[Who may do what](docs/service.md#who-may-do-what) and [The socket](docs/service.md#the-socket). Reports are especially welcome for:
 
 - **The socket** – a user who is neither root nor a member of `wheel` changing profiles or
   getting a command run; reading what the protocol says such a user does not get; a client that
@@ -60,7 +60,7 @@ is and is not, is described in the README under
   traversal, oversized or malformed input).
 - **The daemon's own files** – `/run/gamecore` and `/var/lib/gamecore`: files readable or
   writable by the wrong user, state that survives when it should not.
-- **The hardening of the unit** – a way around a restriction the README claims.
+- **The hardening of the unit** – a way around a restriction the documentation claims.
 
 Out of scope, because it is how GameCore is meant to work:
 
@@ -68,7 +68,7 @@ Out of scope, because it is how GameCore is meant to work:
   run as any user who plays: start and stop commands are trusted configuration.
 - Any local user can make GameCore apply a profile by starting a program it recognises as a
   game – recognition goes by the program's name and by Steam's launch line.
-- The limits of the hardening that the README states itself.
+- The limits of the hardening that the documentation states itself.
 
 Also out of scope:
 

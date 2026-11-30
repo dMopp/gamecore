@@ -8,8 +8,9 @@
 //! The built-in settings are fixed when the `Tuner` is made. Free settings (`free.rs`) come and
 //! go with the configuration: `set_free` hands the tuner the names, and it makes their knobs
 //! from the names (`free_knobs`). A knob the configuration no longer names stays until the
-//! value it set is back. A setting of a later kind that is named per configuration (the
-//! systemd units to pause, say) can take the same way.
+//! value it set is back. The systemd units to pause while a game runs (`units.rs`) are free
+//! settings too; their value is the state of something that runs, see `Knob::fits` and
+//! `Knob::follows_drift`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -43,6 +44,26 @@ pub trait Knob {
     /// The configuration lists the setting in `force_settings`: a knob that judges by a
     /// detection of its own (whether a program is installed) takes the value anyway.
     fn set_forced(&mut self, _forced: bool) {}
+    /// What is written for the wish `value`, where the setting takes another value for it:
+    /// that value, and why, in a few words. Asked after `offers`, for a wish only: a value
+    /// put back is written as it was read.
+    fn instead(&mut self, _value: &str) -> Option<(String, String)> {
+        None
+    }
+    /// Does `current` already give what `want` asks for? For a file: the same value. A unit
+    /// that does not run is as quiet as a frozen one, so nothing is to be done for it.
+    fn fits(&self, current: &str, want: &str) -> bool {
+        current == want
+    }
+    /// Is the value the state of something that changes by itself (a unit a timer starts)?
+    /// Then a value that comes about while a game wants the setting, and that GameCore has to
+    /// change, is the one to return to afterwards: a unit started meanwhile is continued after
+    /// the game. And a value is put back only from the one GameCore set, also after a crash:
+    /// a unit someone stopped by hand is not started again. A file keeps the value found
+    /// before the first game as the one to return to.
+    fn follows_drift(&self) -> bool {
+        false
+    }
 }
 
 /// A value in sysfs or procfs: one file, or the same file below several directories
@@ -606,6 +627,26 @@ impl Knob for ScxKnob {
     fn set_forced(&mut self, forced: bool) {
         self.forced = forced;
     }
+
+    /// A mode scx_loader has no arguments of its own for with the scheduler is no mode of it:
+    /// scx_loader would start the scheduler as in auto and still report the mode. It is set
+    /// as auto, so that the status says what runs. Where scx_loader cannot be asked the value
+    /// is written as it is.
+    fn instead(&mut self, value: &str) -> Option<(String, String)> {
+        let Ok(ScxValue::Mode(name, mode)) = value.parse::<ScxValue>() else {
+            return None;
+        };
+        if mode == ScxMode::Auto || self.modes(&name)?.contains(&mode) {
+            return None;
+        }
+        Some((
+            ScxValue::Mode(name.clone(), ScxMode::Auto).to_string(),
+            format!(
+                "{name} has no {} mode in scx_loader, so it runs in auto",
+                mode.key()
+            ),
+        ))
+    }
 }
 
 /// A knob of which GameCore uses a few values only; any other is not offered, with `reason`.
@@ -650,12 +691,24 @@ impl Knob for Only {
         self.knob.set_forced(forced);
     }
 
+    fn fits(&self, current: &str, want: &str) -> bool {
+        self.knob.fits(current, want)
+    }
+
+    fn follows_drift(&self) -> bool {
+        self.knob.follows_drift()
+    }
+
     fn offers(&mut self, value: &str) -> Result<(), String> {
         if self.values.contains(&value) {
             self.knob.offers(value)
         } else {
             Err(self.reason.to_string())
         }
+    }
+
+    fn instead(&mut self, value: &str) -> Option<(String, String)> {
+        self.knob.instead(value)
     }
 }
 
@@ -739,6 +792,14 @@ impl Knob for Fallback {
             self.second.offers(value)
         }
     }
+
+    fn instead(&mut self, value: &str) -> Option<(String, String)> {
+        if self.held.unwrap_or_else(|| self.first.read().is_some()) {
+            self.first.instead(value)
+        } else {
+            self.second.instead(value)
+        }
+    }
 }
 
 /// Name and current value of every knob; None marks a setting this machine lacks.
@@ -754,6 +815,8 @@ pub const SPLIT_LOCK: &str = "split_lock_mitigate";
 pub const POWER_PROFILE: &str = "power_profile";
 /// The sched_ext scheduler; profiles call it `scx_scheduler` (with `scx_mode`).
 pub const SCHED_EXT: &str = "sched_ext";
+/// logind's idle inhibitor, held while a game wants it; profiles call it `inhibit_idle`.
+pub const IDLE_INHIBITOR: &str = "idle_inhibitor";
 
 /// Why the CPU governor stands in for one power profile only.
 ///
@@ -794,6 +857,10 @@ pub fn system_knobs() -> Vec<(String, Box<dyn Knob>)> {
         ),
         (POWER_PROFILE.to_string(), Box::new(power)),
         (SCHED_EXT.to_string(), Box::new(ScxKnob::default())),
+        (
+            IDLE_INHIBITOR.to_string(),
+            Box::new(crate::idle::IdleKnob::default()),
+        ),
     ]
 }
 
@@ -838,6 +905,16 @@ pub struct Tuner {
     /// Wishes for a value the machine does not offer: nothing is written for them. Decided
     /// when the wish comes up and kept while it stands, like the way to a setting.
     skipped: BTreeMap<String, Skipped>,
+    /// Wishes the setting takes another value for (`Knob::instead`), by setting name and wish:
+    /// that value and why. Asked once and kept while the setting is wanted.
+    instead: BTreeMap<(String, String), Instead>,
+}
+
+/// The value written for a wish the setting takes another value for, and why.
+#[derive(Debug, Clone, PartialEq)]
+struct Instead {
+    value: String,
+    reason: String,
 }
 
 impl Tuner {
@@ -860,6 +937,7 @@ impl Tuner {
             left_alone: BTreeSet::new(),
             unavailable: BTreeSet::new(),
             skipped: BTreeMap::new(),
+            instead: BTreeMap::new(),
         }
     }
 
@@ -922,18 +1000,31 @@ impl Tuner {
         self.left_alone = settings;
     }
 
-    /// Look whether this machine has the settings named: a game that is about to start asks
-    /// for them, and what is said about it should already know (`not_written`).
-    pub fn probe<'a>(&mut self, names: impl IntoIterator<Item = &'a String>) {
-        for name in names {
+    /// Look whether this machine has the settings of these wishes (setting name and value),
+    /// and what it writes for a wish it takes another value for: a game that is about to
+    /// start asks for them, and what is said about it should already know (`not_written`).
+    pub fn probe(&mut self, wishes: &BTreeMap<String, String>) {
+        for (name, value) in wishes {
             if self.left_alone.contains(name) {
                 continue;
             }
             if let Some(index) = self.knob(name) {
-                if self.knobs[index].1.read().is_some() {
-                    self.unavailable.remove(name);
-                } else {
+                let knob = &mut self.knobs[index].1;
+                if knob.read().is_none() {
                     self.unavailable.insert(name.clone());
+                    continue;
+                }
+                self.unavailable.remove(name);
+                let key = (name.clone(), value.clone());
+                if self.instead.contains_key(&key) {
+                    continue;
+                }
+                // a value that is not offered is skipped, whatever would stand in for it
+                if let Some((instead, reason)) = knob.instead(value) {
+                    if knob.offers(value).is_ok() {
+                        let value = instead;
+                        self.instead.insert(key, Instead { value, reason });
+                    }
                 }
             }
         }
@@ -952,12 +1043,22 @@ impl Tuner {
                     "no effect here, not written".to_string()
                 } else if self.unavailable.contains(name) {
                     "not available here, not written".to_string()
+                } else if let Some(instead) = self
+                    .skipped
+                    .get(name)
+                    .is_none_or(|skipped| skipped.value != *value)
+                    .then(|| self.instead.get(&(name.clone(), value.clone())))
+                    .flatten()
+                {
+                    instead.reason.clone()
                 } else {
                     let skipped = self.skipped.get(name)?;
                     if skipped.value != *value {
                         return None;
                     }
-                    if skipped.reason.starts_with("not available here") {
+                    if skipped.reason.starts_with("not available here")
+                        || skipped.reason.starts_with("no effect here")
+                    {
                         format!("{}, not written", skipped.reason)
                     } else {
                         format!("not set here: {}", skipped.reason)
@@ -999,19 +1100,35 @@ impl Tuner {
         };
         let leftover: BTreeMap<String, Changed> = serde_json::from_str(&text).unwrap_or_default();
         for (name, entry) in leftover {
+            // a free setting the configuration does not name any more is made from its name
+            let Some(index) = self.knob(&name) else {
+                continue;
+            };
             // Nothing was changed where the value already fitted. Writing it again could undo
             // what someone chose by hand meanwhile, or land on another way to the setting.
-            if entry.saved == entry.set {
+            if self.knobs[index].1.fits(&entry.saved, &entry.set) {
                 continue;
             }
-            // a free setting the configuration does not name any more is made from its name
-            if let Some(index) = self.knob(&name) {
-                log::warn(format!(
-                    "restoring {name} to '{}' (left over from a previous run)",
-                    entry.saved
-                ));
-                self.write(index, &entry.saved, None);
+            if self.knobs[index].1.follows_drift() {
+                // a state is put back only from the one GameCore left it in
+                let current = self.knobs[index].1.read();
+                if current.as_deref() != Some(entry.set.as_str()) {
+                    if current.as_deref() != Some(entry.saved.as_str()) {
+                        log::info(format!(
+                            "{name}: left at '{}' (changed by someone else since a previous run \
+                             set it to '{}')",
+                            current.unwrap_or_else(|| "?".to_string()),
+                            entry.set
+                        ));
+                    }
+                    continue;
+                }
             }
+            log::warn(format!(
+                "restoring {name} to '{}' (left over from a previous run)",
+                entry.saved
+            ));
+            self.write(index, &entry.saved, None);
         }
         self.persist();
         self.prune();
@@ -1027,6 +1144,7 @@ impl Tuner {
                 .filter(|_| !self.left_alone.contains(&name));
             let Some(want) = want.cloned() else {
                 self.skipped.remove(&name);
+                self.instead.retain(|(setting, _), _| *setting != name);
                 self.restore(index);
                 continue;
             };
@@ -1041,6 +1159,10 @@ impl Tuner {
                 }
                 None => {}
             }
+            // a wish the setting takes another value for, as found before
+            let wish = want.clone();
+            let known = self.instead.get(&(name.clone(), wish.clone())).cloned();
+            let want = known.as_ref().map_or(want, |instead| instead.value.clone());
             let entry = self.changed.get(&name).cloned();
             // A knob that is set once and not enforced needs no further look while the wish stands
             if entry.as_ref().is_some_and(|entry| entry.set == want)
@@ -1062,14 +1184,32 @@ impl Tuner {
                 self.put_back(index);
                 continue;
             }
+            let want = match known {
+                Some(_) => want,
+                None => match self.knobs[index].1.instead(&want) {
+                    Some((value, reason)) => {
+                        log::info(format!("{name}: '{wish}' is set as '{value}': {reason}"));
+                        self.instead.insert(
+                            (name.clone(), wish),
+                            Instead {
+                                value: value.clone(),
+                                reason,
+                            },
+                        );
+                        value
+                    }
+                    None => want,
+                },
+            };
             let Some(current) = self.knobs[index].1.read() else {
                 self.unavailable.insert(name);
                 continue;
             };
             self.unavailable.remove(&name);
+            let fits = self.knobs[index].1.fits(&current, &want);
             match entry {
                 None => {
-                    if current != want
+                    if !fits
                         && !self.write(index, &want, Some(format!("{name}: {current} -> {want}")))
                     {
                         continue;
@@ -1084,8 +1224,14 @@ impl Tuner {
                     self.persist();
                 }
                 Some(entry) => {
+                    // a dry run wrote nothing: the value it "set" last is where it goes on from
+                    let current = if self.dry_run {
+                        entry.set.clone()
+                    } else {
+                        current
+                    };
                     let enforce = self.knobs[index].1.enforce();
-                    let drifted = enforce && current != want && !self.dry_run;
+                    let drifted = enforce && !fits && !self.dry_run;
                     // A knob that is set once is left to whoever changes it by hand. That
                     // holds when the games come to want another value, too: what is there is
                     // neither GameCore's value nor the new one, so it is someone's choice.
@@ -1106,14 +1252,20 @@ impl Tuner {
                         continue;
                     }
                     if (entry.set != want || drifted)
-                        && (current == want
+                        && (fits
                             || self.write(
                                 index,
                                 &want,
                                 Some(format!("{name}: {current} -> {want}")),
                             ))
                     {
+                        let follows = self.knobs[index].1.follows_drift();
                         if let Some(entry) = self.changed.get_mut(&name) {
+                            // a unit that came to run while it was to be quiet: that is
+                            // what it goes back to
+                            if follows && !fits && current != entry.set {
+                                entry.saved = current;
+                            }
                             entry.set = want;
                         }
                         self.persist();
@@ -1141,7 +1293,12 @@ impl Tuner {
         // A dry run has written nothing the other tool could have taken for an original value
         if !self.dry_run {
             for (name, entry) in &self.changed {
-                if entry.saved != entry.set {
+                let fitted = self
+                    .knobs
+                    .iter()
+                    .find(|(knob, _)| knob == name)
+                    .is_some_and(|(_, knob)| knob.fits(&entry.saved, &entry.set));
+                if !fitted {
                     // an entry from an earlier, unsettled turn holds the older original
                     self.handed_over
                         .entry(name.clone())
@@ -1750,7 +1907,7 @@ mod tests {
         ]);
         // before a game's settings are applied, a look tells what the machine lacks
         assert!(tuner.not_written(&wishes).keys().eq(["vm.dirty_ratio"]));
-        tuner.probe(wishes.keys());
+        tuner.probe(&wishes);
         assert_eq!(tuner.not_written(&wishes), expected);
         // and applying them says the same
         tuner.apply(&wishes);
@@ -1935,6 +2092,32 @@ mod tests {
             "frequency"
         );
         assert!(!dir.path().join("restore.json").exists());
+    }
+
+    #[test]
+    fn a_dry_run_goes_on_from_the_value_it_set_last() {
+        let dir = TempDir::new("dry-handover");
+        fs::write(dir.path().join("mode"), "balanced").unwrap();
+        let knobs: Vec<(String, Box<dyn Knob>)> = vec![(
+            "mode".to_string(),
+            Box::new(FileKnob::file(dir.path().join("mode"))),
+        )];
+        let mut tuner = Tuner::new(knobs, None, true);
+        let ((), lines) = crate::log::kept(|| {
+            tuner.apply(&wanted(&[("mode", "performance")]));
+            // the game that had its way ends, the other one's wish follows
+            tuner.apply(&wanted(&[("mode", "power-saver")]));
+            tuner.apply(&wanted(&[]));
+        });
+        assert_eq!(
+            lines,
+            [
+                "[dry run] mode: balanced -> performance",
+                "[dry run] mode: performance -> power-saver",
+                "[dry run] mode: power-saver -> balanced (restored)",
+            ]
+        );
+        assert_eq!(value(&dir, "mode"), "balanced");
     }
 
     /// A stand-in for busctl: a shell script that gets the same arguments. `$1` is the verb.
@@ -2220,7 +2403,8 @@ mod tests {
 
     /// A stand-in for scx_loader behind busctl, with its state in `dir`: the file `current`
     /// holds the scheduler ("unknown" for none), `mode` its number, `args` one argument per
-    /// line. Every call is appended to `calls`, one line each. The first two arguments are
+    /// line, `modes-<scheduler>` the answer to `SchedulerModes` where it differs (all five for
+    /// scx_lavd, auto for the others). Every call is appended to `calls`, one line each. The first two arguments are
     /// `--json=short` and `--`; after them come verb, bus name, path, interface, method,
     /// signature and the arguments of the method.
     fn fake_scx(dir: &TempDir) -> ScxKnob {
@@ -2244,8 +2428,9 @@ mod tests {
                 echo "$7" > current; echo 0 > mode; shift 8; printf '%s\n' "$@" > args ;;
               StopScheduler) echo unknown > current; : > args ;;
               SchedulerModes)
-                [ "$7" = scx_lavd ] && echo '{{"type":"au","data":[[0,1,2,3,4]]}}' \
-                  || echo '{{"type":"au","data":[[0]]}}' ;;
+                if [ -f "modes-$7" ]; then cat "modes-$7"
+                elif [ "$7" = scx_lavd ]; then echo '{{"type":"au","data":[[0,1,2,3,4]]}}'
+                else echo '{{"type":"au","data":[[0]]}}'; fi ;;
               *) echo "Unknown method $5" >&2; exit 1 ;;
             esac"#,
             dir.path().display()
@@ -2452,6 +2637,132 @@ mod tests {
             "unknown"
         );
         assert!(tuner.changed().is_empty());
+    }
+
+    #[test]
+    fn a_mode_the_scheduler_has_not_in_scx_loader_is_set_as_auto() {
+        let dir = TempDir::new("scx-instead");
+        let mut knob = fake_scx(&dir);
+        // the stand-in has modes for scx_lavd only
+        let rusty = Some((
+            "scx_rusty/auto".to_string(),
+            "scx_rusty has no gaming mode in scx_loader, so it runs in auto".to_string(),
+        ));
+        assert_eq!(knob.instead("scx_rusty/gaming"), rusty);
+        for value in [
+            "scx_lavd/gaming",
+            "scx_rusty/auto",
+            "none",
+            r#"scx_rusty/["-x"]"#,
+        ] {
+            assert_eq!(knob.instead(value), None, "{value}");
+        }
+        // where scx_loader cannot be asked the value is written as it is
+        fs::remove_dir(dir.path().join("sys/kernel/sched_ext")).unwrap();
+        let mut gone = ScxKnob::with_command(&["/nonexistent/busctl"], dir.path().join("sys"));
+        assert_eq!(gone.instead("scx_rusty/gaming"), None);
+    }
+
+    #[test]
+    fn a_wish_set_as_auto_is_told_and_the_value_before_goes_back_as_it_was() {
+        let dir = TempDir::new("scx-instead-tuner");
+        let knobs: Vec<(String, Box<dyn Knob>)> =
+            vec![(SCHED_EXT.to_string(), Box::new(fake_scx(&dir)))];
+        let mut tuner = Tuner::new(knobs, Some(dir.path().join("restore.json")), false);
+        // started by hand before the game: scx_rusty in gaming, which scx_loader records
+        // even without arguments of its own for it
+        fs::write(dir.path().join("current"), "scx_rusty").unwrap();
+        fs::write(dir.path().join("mode"), "1").unwrap();
+        let wish = wanted(&[(SCHED_EXT, "scx_rusty/server")]);
+        // what is said when the game starts knows it already
+        tuner.probe(&wish);
+        let said = "scx_rusty has no server mode in scx_loader, so it runs in auto";
+        assert_eq!(
+            tuner.not_written(&wish),
+            BTreeMap::from([(SCHED_EXT.to_string(), said.to_string())])
+        );
+        tuner.apply(&wish);
+        assert_eq!(
+            tuner.changed()[SCHED_EXT],
+            Changed {
+                saved: "scx_rusty/gaming".to_string(),
+                set: "scx_rusty/auto".to_string()
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("mode")).unwrap().trim(),
+            "0"
+        );
+        assert_eq!(tuner.not_written(&wish)[SCHED_EXT], said);
+        // the next scans ask scx_loader nothing more
+        let before = calls(&dir).len();
+        tuner.apply(&wish);
+        tuner.apply(&wish);
+        assert_eq!(calls(&dir).len(), before);
+        // the value before goes back as it was read, its mode included
+        tuner.apply(&wanted(&[]));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("current"))
+                .unwrap()
+                .trim(),
+            "scx_rusty"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("mode")).unwrap().trim(),
+            "1"
+        );
+        assert!(tuner.changed().is_empty());
+        assert!(
+            tuner.not_written(&wish).is_empty(),
+            "nothing kept once unwanted"
+        );
+    }
+
+    #[test]
+    fn what_scx_loader_offers_is_read_for_each_new_wish_and_not_switched_under_a_game() {
+        let dir = TempDir::new("scx-fresh-modes");
+        let knobs: Vec<(String, Box<dyn Knob>)> =
+            vec![(SCHED_EXT.to_string(), Box::new(fake_scx(&dir)))];
+        let mut tuner = Tuner::new(knobs, Some(dir.path().join("restore.json")), false);
+        let wish = wanted(&[(SCHED_EXT, "scx_rusty/gaming")]);
+        tuner.probe(&wish);
+        tuner.apply(&wish);
+        assert_eq!(tuner.changed()[SCHED_EXT].set, "scx_rusty/auto");
+        // scx_loader restarted with gaming arguments for scx_rusty while the game runs:
+        // nothing is switched under it
+        fs::write(
+            dir.path().join("modes-scx_rusty"),
+            r#"{"type":"au","data":[[0,1]]}"#,
+        )
+        .unwrap();
+        let switches = |dir: &TempDir| {
+            calls(dir)
+                .iter()
+                .filter(|call| call.contains("SwitchScheduler") || call.contains("StopScheduler"))
+                .count()
+        };
+        let before = switches(&dir);
+        tuner.probe(&wish);
+        tuner.apply(&wish);
+        assert_eq!(switches(&dir), before);
+        assert_eq!(tuner.changed()[SCHED_EXT].set, "scx_rusty/auto");
+        // the game ends; the next one with the same wish gets the mode scx_loader has now
+        tuner.apply(&wanted(&[]));
+        tuner.probe(&wish);
+        assert!(tuner.not_written(&wish).is_empty());
+        tuner.apply(&wish);
+        assert_eq!(tuner.changed()[SCHED_EXT].set, "scx_rusty/gaming");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("mode")).unwrap().trim(),
+            "1"
+        );
+        // a scheduler that is gone from scx_loader's list is skipped, with the reason
+        tuner.apply(&wanted(&[]));
+        let cake = wanted(&[(SCHED_EXT, "scx_cake/auto")]);
+        tuner.apply(&cake);
+        assert!(tuner.skipped()[SCHED_EXT]
+            .reason
+            .starts_with("scx_loader offers only "));
     }
 
     #[test]

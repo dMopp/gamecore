@@ -13,7 +13,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{is_appid, Config, Profile, X3dMode};
 use crate::knobs::{self, Tuner};
-use crate::profile::{PowerProfile, Resolved, Why};
+use crate::profile::{Layer, PowerProfile, Resolved, Why};
+#[cfg(feature = "measure")]
+use crate::tasks;
+use crate::tasks::{CoreSets, GameSetting, GameWish, Tasks};
+use crate::weight::{GameWeight, Weights, CPU_WEIGHT};
 use crate::{log, scanner, script, user};
 
 struct ActiveGame {
@@ -95,15 +99,15 @@ pub struct GameModeStatus {
 /// (CPU governor, `kernel.split_lock_mitigate`) and puts back what it found; two tools doing
 /// that at once take each other's values for the original ones.
 ///
-/// GameCore then changes no setting itself (README.md, "GameMode"). Start and stop commands
+/// GameCore then changes no setting itself (docs/gamemode.md). Start and stop commands
 /// still run, because they are the user's own actions and GameMode has nothing like them.
 pub const GAMEMODE_MESSAGE: &str = "GameCore changes no setting while a game is registered with \
      GameMode - for no game, also not for one started without GameMode. Start and stop commands \
      still run.";
 
 /// What a user can do about it, one step per entry. Every statement is backed by GameMode's
-/// own README and source (1.8.2) or by the source of the launcher it names; the README of
-/// GameCore lists where.
+/// own README and source (1.8.2) or by the source of the launcher it names; docs/gamemode.md
+/// lists where.
 pub const GAMEMODE_ADVICE: [&str; 8] = [
     "To keep using GameMode: nothing to do, it looks after its games. GameCore's own settings \
      (the X3D mode, for one) apply again as soon as no game is registered with GameMode.",
@@ -262,6 +266,54 @@ pub struct GameStatus {
     /// The profiles that apply to the game, and for each setting the one that decided it.
     #[serde(default)]
     pub why: Why,
+    /// The settings of the game's own threads (`nice`, `io_priority`, `pin_cores`), each
+    /// with what GameCore gave them; only those the game asks for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, GameSetting>,
+    /// A temporary override through the socket (`overrides.set`) while one holds.
+    #[serde(default, rename = "override", skip_serializing_if = "Option::is_none")]
+    pub temporary: Option<OverrideStatus>,
+}
+
+/// A temporary override of a running game's settings, as the status shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverrideStatus {
+    /// The settings it sets, in the JSON form of a profile.
+    pub settings: serde_json::Value,
+    /// The same in words, `x3d_mode=frequency`.
+    pub describe: String,
+    /// Who set it.
+    pub uid: u32,
+    /// Unix times it was set and it runs out at the latest.
+    pub since: u64,
+    pub until: u64,
+}
+
+/// A temporary change of a running game's settings through the socket (`overrides.set`): the
+/// settings it names get the values the game's profile would get with it laid on top, and
+/// win over every other game. It holds while the connection that set it stays open, the game
+/// runs and its time has not run out, and never across a restart of the daemon: it lives in
+/// memory only. Then the profiles apply again. Made for `gamecore measure`; without the build
+/// feature `measure` nothing sets one, and the table of them stays empty.
+#[cfg_attr(not(feature = "measure"), allow(dead_code))]
+pub struct Override {
+    pub layer: Layer,
+    pub status: OverrideStatus,
+    /// The connection that set it (`Peer::connection`).
+    pub owner: u64,
+    pub until: Instant,
+}
+
+#[cfg(feature = "measure")]
+/// Why an override was not taken.
+#[derive(Debug, PartialEq)]
+pub enum OverrideRefused {
+    /// No game of that key runs.
+    NotRunning,
+    /// Another connection holds an override for the game, or GameMode is in use.
+    Busy(String),
+    /// A setting of it is not written on this machine; by setting name, why.
+    NotWritten(BTreeMap<String, String>),
 }
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -327,6 +379,10 @@ pub struct Daemon {
     names: BTreeSet<String>,
     steam_ids: BTreeSet<String>,
     tuner: Tuner,
+    /// The settings of the games' own threads.
+    tasks: Tasks,
+    /// The CPU weight of the games' systemd units.
+    weights: Weights,
     proc_root: PathBuf,
     status_file: Option<PathBuf>,
     dry_run: bool,
@@ -352,6 +408,8 @@ pub struct Daemon {
     next_seq: u64,
     /// The waiting wishes already said in the log, as (game, value).
     waiting_said: BTreeSet<(String, String)>,
+    /// Temporary overrides through the socket, by game key.
+    overrides: BTreeMap<String, Override>,
 }
 
 impl Daemon {
@@ -364,11 +422,33 @@ impl Daemon {
     ) -> Daemon {
         let mut tuner = tuner;
         tuner.set_free(config.free_names());
+        // the tests never change a real thread
+        #[cfg(not(test))]
+        let tasks = Tasks::new(proc_root.clone(), None, dry_run);
+        #[cfg(test)]
+        let tasks = Tasks::with_threads(
+            proc_root.clone(),
+            Box::new(crate::tasks::Memory::default()),
+            None,
+            dry_run,
+        );
+        #[cfg(not(test))]
+        let weights = Weights::new(None, dry_run);
+        #[cfg(test)]
+        let weights = Weights::with_systemd(
+            proc_root.clone(),
+            proc_root.join("no-cgroup-file-system"),
+            Box::new(crate::weight::Memory::default()),
+            None,
+            dry_run,
+        );
         Daemon {
             names: config.process_names(),
             steam_ids: config.steam_ids(),
             config,
             tuner,
+            tasks,
+            weights,
             proc_root,
             status_file,
             dry_run,
@@ -389,6 +469,7 @@ impl Daemon {
             events: None,
             next_seq: 0,
             waiting_said: BTreeSet::new(),
+            overrides: BTreeMap::new(),
         }
     }
 
@@ -448,8 +529,9 @@ impl Daemon {
                 changed.then(|| Affected {
                     key: key.clone(),
                     name: game.label.clone(),
-                    before: describe(&game.profile, &self.tuner),
-                    after: after.map(|profile| describe(&profile, &self.tuner)),
+                    before: describe(&game.profile, &self.tuner, &self.tasks, &self.weights),
+                    after: after
+                        .map(|profile| describe(&profile, &self.tuner, &self.tasks, &self.weights)),
                 })
             })
             .collect()
@@ -467,12 +549,224 @@ impl Daemon {
     /// The settings that do nothing on this machine (`Hardware::without_effect`), as found at
     /// start or on reload. The next scan stops writing them, or starts to.
     pub fn leave_alone(&mut self, settings: BTreeSet<String>) {
+        self.tasks.leave_alone(&settings);
+        self.weights.leave_alone(&settings);
         self.tuner.leave_alone(settings);
+    }
+
+    /// Who looks after the settings of the games' threads: one with a state file, made and
+    /// recovered before the first scan.
+    pub fn set_tasks(&mut self, tasks: Tasks) {
+        self.tasks = tasks;
+    }
+
+    /// Who looks after the CPU weight of the games' units: one with a state file, made and
+    /// recovered before the first scan.
+    pub fn set_weights(&mut self, weights: Weights) {
+        self.weights = weights;
+    }
+
+    /// The CPU sets of this machine for `pin_cores` (`Hardware::core_sets`), as found at start
+    /// or on reload.
+    pub fn set_cores(&mut self, cores: CoreSets) {
+        self.tasks.set_cores(cores);
     }
 
     /// The settings `force_settings` names, by the name of the setting (`Tuner::force`).
     pub fn force(&mut self, settings: &BTreeSet<String>) {
         self.tuner.force(settings);
+    }
+
+    #[cfg(feature = "measure")]
+    /// Hold `layer` over the profile of the running game `key` (`overrides.set`) for the
+    /// connection `owner` of user `uid`, for at most `ttl`. The same connection may replace
+    /// its override at any time; another one has to wait until it ends. `settings` is the JSON
+    /// form of `layer`, for the status. Returns the game's name in messages and, per setting
+    /// the layer names, the value it gets now (None: none, the setting goes back to the value
+    /// it had before the games, as when no game wants it). The next scan writes them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_override(
+        &mut self,
+        key: &str,
+        layer: Layer,
+        settings: serde_json::Value,
+        owner: u64,
+        uid: u32,
+        ttl: Duration,
+        now: Instant,
+    ) -> Result<(String, BTreeMap<String, Option<String>>), OverrideRefused> {
+        let game = self
+            .active
+            .get(key)
+            .filter(|game| !game.profile.ignore)
+            .ok_or(OverrideRefused::NotRunning)?;
+        if self.gamemode.is_some() {
+            return Err(OverrideRefused::Busy(
+                "Feral GameMode is in use; GameCore changes no setting while it is".to_string(),
+            ));
+        }
+        if let Some(other) = self.overrides.get(key).filter(|o| o.owner != owner) {
+            return Err(OverrideRefused::Busy(format!(
+                "uid {} holds an override for {} already, until its connection closes or it \
+                 is cleared",
+                other.status.uid, game.label
+            )));
+        }
+        let touched = layer.settings();
+        let profile = game.profile.with(&layer);
+        let mut wishes = profile.wishes();
+        // the settings of the game's threads and of its unit: what the daemon will give them,
+        // so that whoever waits for the switch can compare (pin_cores as CPUs)
+        let mut refused = BTreeMap::new();
+        let mut own = profile.thread_wishes();
+        own.extend(
+            profile
+                .cpu_weight
+                .wish()
+                .map(|value| (CPU_WEIGHT.to_string(), value)),
+        );
+        own.retain(|name, _| touched.contains(name));
+        refused.extend(self.tasks.not_written(&own));
+        refused.extend(self.weights.not_written(&own));
+        for (name, value) in own {
+            match self.tasks.offers(&name, &value) {
+                Ok(set) => {
+                    wishes.insert(name, set);
+                }
+                Err(reason) => {
+                    refused
+                        .entry(name)
+                        .or_insert(format!("not set here: {reason}"));
+                }
+            }
+        }
+        let theirs = |name: &String| {
+            [
+                tasks::NICE,
+                tasks::IO_PRIORITY,
+                tasks::PIN_CORES,
+                CPU_WEIGHT,
+            ]
+            .contains(&name.as_str())
+        };
+        let named: BTreeMap<String, String> = wishes
+            .iter()
+            .filter(|(name, _)| touched.contains(*name) && !theirs(name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        // also finds a value the setting would take another one for (a sched_ext mode the
+        // scheduler does not have runs as auto): that is no value of its own to compare
+        self.tuner.probe(&named);
+        refused.extend(self.tuner.not_written(&named));
+        let known: BTreeSet<&str> = self.tuner.names().collect();
+        for name in touched
+            .iter()
+            .filter(|name| !known.contains(name.as_str()) && !theirs(name))
+        {
+            refused.insert(name.clone(), "not available here, not written".to_string());
+        }
+        if !refused.is_empty() {
+            return Err(OverrideRefused::NotWritten(refused));
+        }
+        let wants = touched
+            .iter()
+            .map(|name| (name.clone(), wishes.get(name).cloned()))
+            .collect();
+        let unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let label = game.label.clone();
+        let since = self
+            .overrides
+            .get(key)
+            .map_or(unix, |held| held.status.since);
+        let describe = layer.words();
+        log::info(format!(
+            "temporary override for {label} by uid {uid}: {describe} (for {} s at most)",
+            ttl.as_secs()
+        ));
+        self.overrides.insert(
+            key.to_string(),
+            Override {
+                layer,
+                status: OverrideStatus {
+                    settings,
+                    describe,
+                    uid,
+                    since,
+                    until: unix + ttl.as_secs(),
+                },
+                owner,
+                until: now + ttl,
+            },
+        );
+        self.note_override(key);
+        Ok((label, wants))
+    }
+
+    #[cfg(feature = "measure")]
+    /// End overrides (`overrides.clear`): the one of game `key`, whoever set it, or with None
+    /// those of connection `owner`. Returns the keys of the games whose override ended.
+    pub fn clear_override(&mut self, key: Option<&str>, owner: u64) -> Vec<String> {
+        let keys: Vec<String> = self
+            .overrides
+            .iter()
+            .filter(|(game, held)| match key {
+                Some(key) => *game == key,
+                None => held.owner == owner,
+            })
+            .map(|(game, _)| game.clone())
+            .collect();
+        for game in &keys {
+            self.end_override(game, "cleared");
+        }
+        keys
+    }
+
+    #[cfg(feature = "measure")]
+    /// The connection `owner` closed: its overrides end. True when there was one.
+    pub fn connection_closed(&mut self, owner: u64) -> bool {
+        let keys: Vec<String> = self
+            .overrides
+            .iter()
+            .filter(|(_, held)| held.owner == owner)
+            .map(|(game, _)| game.clone())
+            .collect();
+        for game in &keys {
+            self.end_override(game, "its connection closed");
+        }
+        !keys.is_empty()
+    }
+
+    #[cfg(feature = "measure")]
+    fn end_override(&mut self, key: &str, reason: &str) {
+        let Some(held) = self.overrides.remove(key) else {
+            return;
+        };
+        let name = self
+            .active
+            .get(key)
+            .map_or_else(|| key.to_string(), |game| game.label.clone());
+        log::info(format!(
+            "temporary override for {name} ended ({reason}): {}; its profile applies again",
+            held.status.describe
+        ));
+        self.note_override(key);
+    }
+
+    #[cfg(feature = "measure")]
+    /// Tell who follows that a game's override came, changed or went.
+    fn note_override(&mut self, key: &str) {
+        if let Some(game) = self.active.get(key) {
+            let changed = game_status(
+                game,
+                &self.tuner,
+                &self.tasks,
+                &self.weights,
+                self.overrides.get(key),
+            );
+            self.note(|| Event::Changed(changed));
+        }
     }
 
     /// Replace the configuration. A running game stays active and gets its new profile; the next
@@ -489,21 +783,27 @@ impl Daemon {
             .map(|(key, game)| self.config.resolve(key, self.regex_for(key, &game.pids)))
             .collect();
         let mut changed = Vec::new();
-        for (game, Resolved { profile, why }) in self.active.values_mut().zip(resolved) {
+        for ((key, game), Resolved { profile, why }) in self.active.iter_mut().zip(resolved) {
             game.why = why;
             if profile != game.profile {
                 game.label = label(&profile, game.uid);
                 if !profile.ignore {
-                    self.tuner.probe(profile.wishes().keys());
+                    self.tuner.probe(&profile.wishes());
                     log::info(format!(
                         "new profile for running game {}: {}",
                         game.label,
-                        describe(&profile, &self.tuner)
+                        describe(&profile, &self.tuner, &self.tasks, &self.weights)
                     ));
                 }
                 game.profile = profile;
                 if !game.profile.ignore {
-                    changed.push(game_status(game, &self.tuner));
+                    changed.push(game_status(
+                        game,
+                        &self.tuner,
+                        &self.tasks,
+                        &self.weights,
+                        self.overrides.get(key),
+                    ));
                 }
             }
         }
@@ -520,7 +820,7 @@ impl Daemon {
     /// A game that ended while no daemon was running is taken over like the others, is then
     /// missed by the scans, and gets its stop command once the grace period has passed, so that
     /// start and stop stay paired. One that was also started again meanwhile is two runs; the
-    /// first scan deals with that (see `tick`). README.md describes both under "Restarting or
+    /// first scan deals with that (see `tick`). docs/service.md describes both under "Restarting or
     /// stopping the service while a game runs".
     pub fn resume(&mut self, file: PathBuf, now: Instant) {
         if let Ok(text) = fs::read_to_string(&file) {
@@ -646,16 +946,23 @@ impl Daemon {
             };
             self.next_seq += 1;
             // what is said about it knows already which of its settings this machine lacks
-            self.tuner.probe(game.profile.wishes().keys());
+            self.tuner.probe(&game.profile.wishes());
+            // what another running game outdoes is said with the setting
+            self.active.insert(key.clone(), game);
+            let mut remarks = self.outdone(key);
+            let Some(game) = self.active.remove(key) else {
+                continue;
+            };
+            remarks.extend(self.tuner.not_written(&game.profile.wishes()));
             log::info(format!(
                 "game started: {} (pid {}): {}; profile: {}",
                 game.label,
                 game.pids[0],
-                describe(&game.profile, &self.tuner),
+                game.profile.describe_here(&remarks),
                 game.why.describe()
             ));
             self.run_script("start", &game);
-            let started = game_status(&game, &self.tuner);
+            let started = game_status(&game, &self.tuner, &self.tasks, &self.weights, None);
             self.note(|| Event::Started(started));
             self.active.insert(key.clone(), game);
         }
@@ -681,6 +988,26 @@ impl Daemon {
             }
         }
 
+        // an override ends with its game, and when its time has run out
+        #[cfg(feature = "measure")]
+        let over: Vec<(String, &'static str)> = self
+            .overrides
+            .iter()
+            .filter_map(|(key, held)| {
+                if !self.active.contains_key(key) {
+                    Some((key.clone(), "the game ended"))
+                } else if now >= held.until {
+                    Some((key.clone(), "its time ran out"))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        #[cfg(feature = "measure")]
+        for (key, reason) in over {
+            self.end_override(&key, reason);
+        }
+
         // While GameMode is in use nothing is wanted: what GameCore had set goes back (a value
         // GameMode or anyone else has changed since is left as it is, see `Tuner::restore`)
         // and nothing is remembered. Once GameMode is out of use the profiles apply again, and
@@ -692,8 +1019,15 @@ impl Daemon {
         // is out of use it takes a value GameMode wrote back for what it is (`Tuner::reclaim`).
         // GameMode may write a moment after it reports no game, hence the settling time.
         let wanted = self.wanted();
-        if self.watch_gamemode(gamemoded, !wanted.is_empty(), now) {
+        let threads = self.thread_wishes();
+        let weights = self.game_weights();
+        let wants_any = !wanted.is_empty()
+            || threads.iter().any(|game| !game.wishes.is_empty())
+            || weights.iter().any(|game| game.wish.is_some());
+        if self.watch_gamemode(gamemoded, wants_any, now) {
             self.tuner.step_aside();
+            self.tasks.restore_all();
+            self.weights.restore_all();
         } else {
             if self.tuner.has_handed_over() {
                 let settling = self
@@ -706,6 +1040,8 @@ impl Daemon {
                 }
             }
             self.tuner.apply(&wanted);
+            self.tasks.apply(&threads);
+            self.weights.apply(&weights);
             self.say_waiting();
         }
         self.collect_commands();
@@ -817,6 +1153,8 @@ impl Daemon {
     /// command runs; the list of active games stays behind for the daemon that starts next.
     pub fn shutdown(&mut self) {
         self.tuner.restore_all();
+        self.tasks.restore_all();
+        self.weights.restore_all();
         // A command handed to systemd a moment ago must have arrived there before we are gone
         let deadline = Instant::now() + Duration::from_secs(2);
         while self.children.iter().any(|running| running.handed_over) && Instant::now() < deadline {
@@ -982,8 +1320,57 @@ impl Daemon {
         self.waiting_said = now;
     }
 
-    /// What the running games ask for together: the cache wins over the clock, a switch is on
-    /// as soon as one game wants it, and of the power profiles the strongest wins
+    /// What each running game asks the settings of its own threads for, the game that started
+    /// first first: a thread both find belongs to that one.
+    fn thread_wishes(&self) -> Vec<GameWish> {
+        let mut by_age: Vec<(&String, &ActiveGame)> = self
+            .active
+            .iter()
+            .filter(|(_, game)| !game.profile.ignore)
+            .collect();
+        by_age.sort_by_key(|(_, game)| game.seq);
+        by_age
+            .into_iter()
+            .map(|(key, game)| GameWish {
+                key: key.clone(),
+                label: game.label.clone(),
+                pids: game.pids.clone(),
+                // an override has the last word on what it names
+                wishes: self.with_override(key, game).thread_wishes(),
+            })
+            .collect()
+    }
+
+    /// What each running game asks the CPU weight of its unit for, the game that started first
+    /// first: of several games in one unit, that one has its way.
+    fn game_weights(&self) -> Vec<GameWeight> {
+        let mut by_age: Vec<(&String, &ActiveGame)> = self
+            .active
+            .iter()
+            .filter(|(_, game)| !game.profile.ignore)
+            .collect();
+        by_age.sort_by_key(|(_, game)| game.seq);
+        by_age
+            .into_iter()
+            .map(|(key, game)| GameWeight {
+                key: key.clone(),
+                label: game.label.clone(),
+                pids: game.pids.clone(),
+                wish: self.with_override(key, game).cpu_weight.wish(),
+            })
+            .collect()
+    }
+
+    /// The profile of game `key` with its override, if one holds, laid on top.
+    fn with_override(&self, key: &str, game: &ActiveGame) -> Profile {
+        match self.overrides.get(key) {
+            Some(held) => game.profile.with(&held.layer),
+            None => game.profile.clone(),
+        }
+    }
+
+    /// What the running games ask for together: the cache wins over the clock, a switch (the
+    /// split-lock mitigation, the idle inhibitor) is on as soon as one game wants it, and of the power profiles the strongest wins
     /// ([`PowerProfile::strongest`]). A free setting and the sched_ext scheduler have no order
     /// of their values: the game that started first has them, until it ends and the next
     /// oldest one does ([`Daemon::scx_wishes`]).
@@ -1009,6 +1396,12 @@ impl Daemon {
         if let Some((_, wish)) = self.scx_wishes().into_iter().next() {
             wanted.insert(knobs::SCHED_EXT.to_string(), wish);
         }
+        if profiles().any(|p| p.inhibit_idle) {
+            wanted.insert(
+                knobs::IDLE_INHIBITOR.to_string(),
+                crate::idle::ON.to_string(),
+            );
+        }
         let mut by_age: Vec<&ActiveGame> = self.active.values().collect();
         by_age.sort_by_key(|game| game.seq);
         for game in by_age.into_iter().filter(|game| !game.profile.ignore) {
@@ -1016,7 +1409,51 @@ impl Daemon {
                 wanted.entry(name.clone()).or_insert_with(|| value.clone());
             }
         }
+        // An override has the last word on the settings it names, over every game: what the
+        // game's profile gets with it on top, or nothing, so that the setting goes back.
+        for (key, held) in &self.overrides {
+            let Some(game) = self.active.get(key).filter(|game| !game.profile.ignore) else {
+                continue;
+            };
+            let wishes = game.profile.with(&held.layer).wishes();
+            for name in held.layer.settings() {
+                match wishes.get(&name) {
+                    Some(value) => wanted.insert(name, value.clone()),
+                    None => wanted.remove(&name),
+                };
+            }
+        }
         wanted
+    }
+
+    /// The wishes of game `key` that another running game outdoes, with the value that has
+    /// its way and the game it is from: "performance of wow.exe wins". A wish for sched_ext
+    /// waits for its turn and is said so of its own (`say_waiting`).
+    fn outdone(&self, key: &str) -> BTreeMap<String, String> {
+        let Some(game) = self.active.get(key) else {
+            return BTreeMap::new();
+        };
+        let wanted = self.wanted();
+        let mut others: Vec<&ActiveGame> = self
+            .active
+            .iter()
+            .filter(|(other, _)| *other != key)
+            .map(|(_, game)| game)
+            .collect();
+        others.sort_by_key(|game| game.seq);
+        game.profile
+            .wishes()
+            .into_iter()
+            .filter(|(name, _)| name != knobs::SCHED_EXT)
+            .filter_map(|(name, value)| {
+                let winner = wanted.get(&name).filter(|winner| **winner != value)?;
+                let other = others
+                    .iter()
+                    .find(|other| other.profile.wishes().get(&name) == Some(winner))?;
+                let remark = format!("{winner} of {} wins", other.label);
+                Some((name, remark))
+            })
+            .collect()
     }
 
     /// Name and current value of each free setting the daemon looks after; None where the
@@ -1090,8 +1527,16 @@ impl Daemon {
     pub fn status(&self) -> Status {
         let games = self
             .active
-            .values()
-            .map(|game| game_status(game, &self.tuner))
+            .iter()
+            .map(|(key, game)| {
+                game_status(
+                    game,
+                    &self.tuner,
+                    &self.tasks,
+                    &self.weights,
+                    self.overrides.get(key),
+                )
+            })
             .collect();
         let changed = self.tuner.changed();
         let skipped = self.tuner.skipped();
@@ -1141,19 +1586,38 @@ impl Daemon {
 }
 
 /// A profile in words, a setting that is not written on this machine marked with why.
-fn describe(profile: &Profile, tuner: &Tuner) -> String {
-    profile.describe_here(&tuner.not_written(&profile.wishes()))
+fn describe(profile: &Profile, tuner: &Tuner, tasks: &Tasks, weights: &Weights) -> String {
+    let mut not_written = tuner.not_written(&profile.wishes());
+    not_written.extend(tasks.not_written(&profile.thread_wishes()));
+    let weight = profile
+        .cpu_weight
+        .wish()
+        .map(|value| (CPU_WEIGHT.to_string(), value));
+    not_written.extend(weights.not_written(&weight.into_iter().collect()));
+    profile.describe_here(&not_written)
 }
 
 /// A game as the status shows it.
-fn game_status(game: &ActiveGame, tuner: &Tuner) -> GameStatus {
+fn game_status(
+    game: &ActiveGame,
+    tuner: &Tuner,
+    tasks: &Tasks,
+    weights: &Weights,
+    temporary: Option<&Override>,
+) -> GameStatus {
+    let mut settings = tasks.status(&game.profile.key);
+    if let Some(weight) = weights.status(&game.profile.key) {
+        settings.insert(CPU_WEIGHT.to_string(), weight);
+    }
     GameStatus {
         key: game.profile.key.clone(),
         name: game.label.clone(),
         pids: game.pids.clone(),
         since: game.since,
-        profile: describe(&game.profile, tuner),
+        profile: describe(&game.profile, tuner, tasks, weights),
         why: game.why.clone(),
+        settings,
+        temporary: temporary.map(|held| held.status.clone()),
     }
 }
 
@@ -1234,6 +1698,8 @@ fn label(profile: &Profile, uid: u32) -> String {
 mod tests {
     use super::*;
     use crate::knobs::{FileKnob, Knob};
+    #[cfg(feature = "measure")]
+    use crate::profile::{ScxMode, ScxScheduler};
     use crate::testutil::{end_proc, fake_proc, TempDir};
     use std::io;
 
@@ -1312,7 +1778,16 @@ mod tests {
         // free settings below `free/sys` and `free/proc/sys`
         let free = dir.join("free");
         let tuner = Tuner::new(knobs, Some(dir.join("restore.json")), false);
+        // units through the stand-in for systemctl in `dir`, where a test puts one
+        let systemctl = dir.join("systemctl");
+        let cgroup = dir.join("cgroup");
         let mut tuner = tuner.with_free_knobs(Box::new(move |name| {
+            if crate::free::Kind::of(name) == Some(crate::free::Kind::Unit) {
+                let command = ["/bin/sh", systemctl.to_str()?];
+                let knob = crate::units::UnitKnob::with_command(name, &command, cgroup.clone())?
+                    .with_own_cgroup("/system.slice/gamecore.service");
+                return Some(Box::new(knob) as Box<dyn Knob>);
+            }
             let knob = crate::free::knob_under(name, &crate::hardware::Roots::under(&free))?;
             Some(Box::new(knob) as Box<dyn Knob>)
         }));
@@ -1382,6 +1857,393 @@ mod tests {
             };
             (read("x3d"), read("split"), read("power"))
         }
+    }
+
+    #[cfg(feature = "measure")]
+    fn x3d(mode: X3dMode) -> Layer {
+        Layer {
+            x3d_mode: Some(mode),
+            ..Layer::default()
+        }
+    }
+
+    #[cfg(feature = "measure")]
+    /// An override of connection `owner`, held for `ttl` seconds from second `at`.
+    fn hold(
+        f: &mut Fixture,
+        key: &str,
+        layer: Layer,
+        owner: u64,
+        at: u64,
+        ttl: u64,
+    ) -> Result<BTreeMap<String, Option<String>>, OverrideRefused> {
+        let now = f.start + Duration::from_secs(at);
+        f.daemon
+            .set_override(
+                key,
+                layer,
+                serde_json::json!({}),
+                owner,
+                1000,
+                Duration::from_secs(ttl),
+                now,
+            )
+            .map(|(_, wants)| wants)
+    }
+
+    #[cfg(feature = "measure")]
+    #[test]
+    fn an_override_has_its_way_until_it_is_cleared_then_the_profile_applies_again() {
+        let mut f = Fixture::new(CONFIG);
+        fake_proc(&f.proc(), 502, &[r"C:\WoW\Wow.exe"]);
+        f.tick_at(0);
+        assert_eq!(f.settings(), triple("cache", "0", "performance"));
+        // a game that does not run cannot be overridden
+        assert_eq!(
+            hold(&mut f, "427520", x3d(X3dMode::Frequency), 7, 0, 60),
+            Err(OverrideRefused::NotRunning)
+        );
+
+        let wants = hold(&mut f, "wow.exe", x3d(X3dMode::Frequency), 7, 1, 60).unwrap();
+        assert_eq!(
+            wants,
+            BTreeMap::from([(knobs::X3D_MODE.to_string(), Some("frequency".to_string()))])
+        );
+        f.tick_at(1);
+        assert_eq!(f.settings(), triple("frequency", "0", "performance"));
+        let status = f.daemon.status();
+        let held = status.games[0].temporary.as_ref().unwrap();
+        assert_eq!(held.describe, "x3d_mode=frequency");
+        assert_eq!(held.uid, 1000);
+        // the value to return to is still the one from before the game
+        assert_eq!(
+            status.settings[knobs::X3D_MODE].restore.as_deref(),
+            Some("frequency")
+        );
+        // the profile the game has is unchanged; the override is beside it
+        assert_eq!(
+            status.games[0].profile,
+            "x3d_mode=cache, split-lock mitigation off, performance profile"
+        );
+
+        // the same connection switches back and forth
+        hold(&mut f, "wow.exe", x3d(X3dMode::Cache), 7, 2, 60).unwrap();
+        f.tick_at(2);
+        assert_eq!(f.settings().0, "cache");
+        hold(&mut f, "wow.exe", x3d(X3dMode::Frequency), 7, 3, 60).unwrap();
+        f.tick_at(3);
+        assert_eq!(f.settings().0, "frequency");
+
+        assert_eq!(f.daemon.clear_override(None, 7), ["wow.exe"]);
+        f.tick_at(4);
+        assert_eq!(f.settings(), triple("cache", "0", "performance"));
+        assert!(f.daemon.status().games[0].temporary.is_none());
+        // and after the game everything is as before it
+        end_proc(&f.proc(), 502);
+        f.tick_at(10);
+        assert_eq!(f.settings(), triple("frequency", "1", "balanced"));
+    }
+
+    #[cfg(feature = "measure")]
+    #[test]
+    fn an_override_sets_the_priorities_cores_and_weight_of_its_game() {
+        use crate::tasks::{Memory, NICE, PIN_CORES};
+        use crate::weight::{Memory as Units, Weights, NOT_SET};
+        let mut f = Fixture::new(CONFIG);
+        let memory = Memory::default();
+        let mut tasks = Tasks::with_threads(f.proc(), Box::new(memory.clone()), None, false);
+        tasks.set_cores(CoreSets {
+            cache: Ok("0-7".parse().unwrap()),
+            performance: Err("no hybrid".to_string()),
+            online: Some("0-31".parse().unwrap()),
+        });
+        f.daemon.set_tasks(tasks);
+        let units = Units::default();
+        f.daemon.set_weights(Weights::with_systemd(
+            f.proc(),
+            f.dir.path().join("cgroup"),
+            Box::new(units.clone()),
+            None,
+            false,
+        ));
+        fake_proc(&f.proc(), 502, &[r"C:\WoW\Wow.exe"]);
+        fs::write(
+            f.proc().join("502/cgroup"),
+            "0::/system.slice/gc-wow.service\n",
+        )
+        .unwrap();
+        fs::create_dir_all(f.dir.path().join("cgroup/system.slice/gc-wow.service")).unwrap();
+        f.tick_at(0);
+        assert_eq!(memory.get(NICE, 502), "0");
+        let layer = Layer {
+            nice: Some(crate::profile::Nice::Value(-5)),
+            pin_cores: Some(crate::profile::PinCores::Cache),
+            cpu_weight: Some(crate::profile::CpuWeight::Value(500)),
+            ..Layer::default()
+        };
+        // what the daemon gives them, so that the measurement can wait for it: the CPUs
+        let wants = hold(&mut f, "wow.exe", layer, 7, 1, 60).unwrap();
+        assert_eq!(
+            wants,
+            BTreeMap::from([
+                (CPU_WEIGHT.to_string(), Some("500".to_string())),
+                (NICE.to_string(), Some("-5".to_string())),
+                (PIN_CORES.to_string(), Some("0-7".to_string())),
+            ])
+        );
+        f.tick_at(1);
+        assert_eq!(memory.get(NICE, 502), "-5");
+        assert_eq!(memory.get(PIN_CORES, 502), "0-7");
+        assert_eq!(units.get("gc-wow.service"), "500");
+        let status = f.daemon.status();
+        assert_eq!(
+            status.games[0].settings[PIN_CORES].set.as_deref(),
+            Some("0-7")
+        );
+        assert!(status.games[0]
+            .temporary
+            .as_ref()
+            .unwrap()
+            .describe
+            .contains("pin_cores=cache"));
+        // "keep" puts the value from before back; the override ends, the profile applies again
+        let keep = Layer {
+            nice: Some(crate::profile::Nice::Keep),
+            ..Layer::default()
+        };
+        assert_eq!(hold(&mut f, "wow.exe", keep, 7, 2, 60).unwrap()[NICE], None);
+        f.tick_at(2);
+        assert_eq!(memory.get(NICE, 502), "0");
+        f.daemon.clear_override(None, 7);
+        f.tick_at(3);
+        assert_eq!(memory.get(PIN_CORES, 502), "0-31");
+        assert_eq!(units.get("gc-wow.service"), NOT_SET);
+        // cores the machine lacks are refused before anything is switched
+        let p_cores = Layer {
+            pin_cores: Some(crate::profile::PinCores::PCores),
+            ..Layer::default()
+        };
+        match hold(&mut f, "wow.exe", p_cores, 7, 4, 60) {
+            Err(OverrideRefused::NotWritten(why)) => {
+                assert!(why[PIN_CORES].contains("no hybrid"), "{why:?}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[cfg(feature = "measure")]
+    #[test]
+    fn an_override_ends_with_its_connection_its_time_its_game_and_the_daemon() {
+        let mut f = Fixture::new(CONFIG);
+        fake_proc(&f.proc(), 502, &[r"C:\WoW\Wow.exe"]);
+        f.tick_at(0);
+
+        // the connection closes (the client was interrupted)
+        hold(&mut f, "wow.exe", x3d(X3dMode::Frequency), 7, 0, 60).unwrap();
+        f.tick_at(1);
+        assert_eq!(f.settings().0, "frequency");
+        assert!(!f.daemon.connection_closed(8));
+        assert!(f.daemon.connection_closed(7));
+        f.tick_at(2);
+        assert_eq!(f.settings().0, "cache");
+
+        // its time runs out
+        hold(&mut f, "wow.exe", x3d(X3dMode::Frequency), 7, 2, 10).unwrap();
+        f.tick_at(11);
+        assert_eq!(f.settings().0, "frequency");
+        f.tick_at(12);
+        assert_eq!(f.settings().0, "cache");
+        assert!(f.daemon.status().games[0].temporary.is_none());
+
+        // the daemon is restarted: the override is not taken over, the profile applies
+        hold(&mut f, "wow.exe", x3d(X3dMode::Frequency), 7, 12, 60).unwrap();
+        f.tick_at(13);
+        assert_eq!(f.settings().0, "frequency");
+        f.restart_at(14, CONFIG);
+        // the old daemon put everything back on its way out
+        assert_eq!(f.settings(), triple("frequency", "1", "balanced"));
+        f.tick_at(15);
+        assert_eq!(f.settings(), triple("cache", "0", "performance"));
+        assert!(f.daemon.status().games[0].temporary.is_none());
+
+        // the game ends: the override with it, and the next run of the game gets its profile
+        hold(&mut f, "wow.exe", x3d(X3dMode::Frequency), 9, 15, 60).unwrap();
+        f.tick_at(16);
+        end_proc(&f.proc(), 502);
+        f.tick_at(22);
+        assert_eq!(f.settings(), triple("frequency", "1", "balanced"));
+        fake_proc(&f.proc(), 503, &[r"C:\WoW\Wow.exe"]);
+        f.tick_at(23);
+        assert_eq!(f.settings(), triple("cache", "0", "performance"));
+        assert!(f.daemon.status().games[0].temporary.is_none());
+    }
+
+    #[cfg(feature = "measure")]
+    /// scx_loader as far as modes go: scx_bpfland has no gaming mode and runs in auto then.
+    struct NoGamingForBpfland(FileKnob);
+
+    #[cfg(feature = "measure")]
+    impl Knob for NoGamingForBpfland {
+        fn read(&mut self) -> Option<String> {
+            self.0.read()
+        }
+        fn write(&mut self, value: &str) -> io::Result<()> {
+            self.0.write(value)
+        }
+        fn instead(&mut self, value: &str) -> Option<(String, String)> {
+            (value == "scx_bpfland/gaming").then(|| {
+                (
+                    "scx_bpfland/auto".to_string(),
+                    "scx_bpfland has no gaming mode in scx_loader, so it runs in auto".to_string(),
+                )
+            })
+        }
+    }
+
+    #[cfg(feature = "measure")]
+    #[test]
+    fn a_sched_ext_mode_the_scheduler_lacks_is_no_value_to_measure() {
+        let dir = TempDir::new("daemon-scx-override");
+        let sys = dir.path().join("sys");
+        fs::create_dir_all(dir.path().join("proc")).unwrap();
+        fs::create_dir_all(&sys).unwrap();
+        fs::write(sys.join("sched"), "none").unwrap();
+        let knobs: Vec<(String, Box<dyn Knob>)> = vec![(
+            knobs::SCHED_EXT.to_string(),
+            Box::new(NoGamingForBpfland(FileKnob::file(sys.join("sched")))),
+        )];
+        let start = Instant::now();
+        let mut f = Fixture {
+            daemon: daemon_with(knobs, dir.path(), SCX, start),
+            dir,
+            start,
+        };
+        fake_proc(&f.proc(), 500, &[r"C:\lavd.exe"]);
+        f.tick_at(0);
+        let scheduler = |name: &str, mode: ScxMode| Layer {
+            scx_scheduler: Some(ScxScheduler::Named(name.to_string())),
+            scx_mode: Some(mode),
+            ..Layer::default()
+        };
+        // it would run as auto: refused, with scx_loader's reason
+        let refused = hold(
+            &mut f,
+            "lavd.exe",
+            scheduler("scx_bpfland", ScxMode::Gaming),
+            7,
+            1,
+            60,
+        );
+        assert_eq!(
+            refused,
+            Err(OverrideRefused::NotWritten(BTreeMap::from([(
+                knobs::SCHED_EXT.to_string(),
+                "scx_bpfland has no gaming mode in scx_loader, so it runs in auto".to_string()
+            )])))
+        );
+        // a mode the scheduler has is a value
+        let wants = hold(
+            &mut f,
+            "lavd.exe",
+            scheduler("scx_bpfland", ScxMode::Auto),
+            7,
+            1,
+            60,
+        );
+        assert_eq!(
+            wants.unwrap()[knobs::SCHED_EXT].as_deref(),
+            Some("scx_bpfland/auto")
+        );
+        f.tick_at(2);
+        let set = fs::read_to_string(f.dir.path().join("sys/sched")).unwrap();
+        assert_eq!(set.trim(), "scx_bpfland/auto");
+    }
+
+    #[cfg(feature = "measure")]
+    #[test]
+    fn another_connection_has_to_wait_and_gamemode_keeps_overrides_out() {
+        let mut f = Fixture::new(CONFIG);
+        fake_proc(&f.proc(), 502, &[r"C:\WoW\Wow.exe"]);
+        f.tick_at(0);
+        hold(&mut f, "wow.exe", x3d(X3dMode::Frequency), 7, 0, 60).unwrap();
+        let other = hold(&mut f, "wow.exe", x3d(X3dMode::Cache), 8, 0, 60);
+        assert!(
+            matches!(&other, Err(OverrideRefused::Busy(why)) if why.contains("uid 1000")),
+            "{other:?}"
+        );
+        // clearing by game is for anyone who may write, whoever set it
+        assert_eq!(f.daemon.clear_override(Some("wow.exe"), 8), ["wow.exe"]);
+        assert!(hold(&mut f, "wow.exe", x3d(X3dMode::Cache), 8, 0, 60).is_ok());
+        f.daemon.clear_override(None, 8);
+
+        gamemode_daemon_starts(&f);
+        gamemode_has_clients(&f, 1);
+        f.tick_at(1);
+        let refused = hold(&mut f, "wow.exe", x3d(X3dMode::Frequency), 7, 1, 60);
+        assert!(
+            matches!(&refused, Err(OverrideRefused::Busy(why)) if why.contains("GameMode")),
+            "{refused:?}"
+        );
+    }
+
+    #[cfg(feature = "measure")]
+    #[test]
+    fn keep_in_an_override_puts_the_value_from_before_the_games_back() {
+        let mut f = Fixture::new(CONFIG);
+        fake_proc(&f.proc(), 502, &[r"C:\WoW\Wow.exe"]);
+        f.tick_at(0);
+        hold(
+            &mut f,
+            "wow.exe",
+            Layer {
+                x3d_mode: Some(X3dMode::Keep),
+                disable_split_lock: Some(false),
+                ..Layer::default()
+            },
+            7,
+            0,
+            60,
+        )
+        .map(|wants| {
+            assert_eq!(wants[knobs::X3D_MODE], None);
+            assert_eq!(wants[knobs::SPLIT_LOCK], None);
+        })
+        .unwrap();
+        f.tick_at(1);
+        // as if no game wanted them; the power profile stays the game's
+        assert_eq!(f.settings(), triple("frequency", "1", "performance"));
+        f.daemon.clear_override(None, 7);
+        f.tick_at(2);
+        assert_eq!(f.settings(), triple("cache", "0", "performance"));
+    }
+
+    #[cfg(feature = "measure")]
+    #[test]
+    fn an_override_wins_over_another_game_and_free_settings_take_part() {
+        let mut f = Fixture::with_free(FREE);
+        fake_proc(&f.proc(), 500, &[r"C:\first.exe"]);
+        f.tick_at(0);
+        fake_proc(&f.proc(), 501, &[r"C:\second.exe"]);
+        f.tick_at(1);
+        // the first game decides transparent huge pages ...
+        assert_eq!(f.free(), pair("always", "0"));
+        // ... unless the second one is measured
+        let layer = Layer {
+            free: BTreeMap::from([
+                (THP.to_string(), Some("madvise".to_string())),
+                (COMPACTION.to_string(), None),
+            ]),
+            ..Layer::default()
+        };
+        let wants = hold(&mut f, "second.exe", layer, 7, 1, 60).unwrap();
+        assert_eq!(wants[THP].as_deref(), Some("madvise"));
+        // "keep" leaves the game's own wish out; the second game asks for none
+        assert_eq!(wants[COMPACTION], None);
+        f.tick_at(2);
+        assert_eq!(f.free(), pair("madvise", "20"));
+        f.daemon.connection_closed(7);
+        f.tick_at(3);
+        assert_eq!(f.free(), pair("always", "0"));
     }
 
     const THP: &str = "/sys/kernel/mm/transparent_hugepage/enabled";
@@ -1495,6 +2357,143 @@ mod tests {
         f.tick_at(4);
         assert_eq!(f.free(), pair("madvise", "20"));
         assert!(!f.dir.path().join("restore.json").exists());
+    }
+
+    const SCRUB: &str = "btrfs-scrub@-.service";
+    const NIX: &str = "nix-daemon.service";
+
+    /// Units only: the first game pauses a scrub and the package builds, the second the scrub.
+    const UNITS: &str = r#"
+        grace = 0
+        min_uid = 0
+        [default]
+        x3d_mode = "keep"
+        disable_split_lock = false
+        power_profile = "keep"
+        [games."first.exe".units]
+        "btrfs-scrub@-.service" = "frozen"
+        "nix-daemon.service" = "stopped"
+        [games."second.exe".units]
+        "btrfs-scrub@-.service" = "frozen"
+    "#;
+
+    impl Fixture {
+        /// A fixture with a stand-in for systemctl and two running units.
+        fn with_units(config: &str) -> Fixture {
+            let dir = TempDir::new("daemon-units");
+            crate::units::tests::fake_systemctl(dir.path());
+            crate::units::tests::fake_unit(dir.path(), SCRUB, "active");
+            crate::units::tests::fake_unit(dir.path(), NIX, "active");
+            let sys = dir.path().join("sys");
+            fs::create_dir_all(dir.path().join("proc")).unwrap();
+            fs::create_dir_all(&sys).unwrap();
+            for (file, value) in [("x3d", "frequency"), ("split", "1"), ("power", "balanced")] {
+                fs::write(sys.join(file), value).unwrap();
+            }
+            let start = Instant::now();
+            let daemon = start_daemon(dir.path(), config, start);
+            Fixture { dir, daemon, start }
+        }
+
+        /// The scrub's freezer state and whether the package builds run.
+        fn units(&self) -> (String, String) {
+            let value = |name, file| crate::units::tests::unit_value(self.dir.path(), name, file);
+            (value(SCRUB, "freezer"), value(NIX, "active"))
+        }
+    }
+
+    #[test]
+    fn a_unit_goes_on_only_once_the_last_game_that_wanted_it_has_ended() {
+        let mut f = Fixture::with_units(UNITS);
+        f.tick_at(0);
+        assert_eq!(f.units(), pair("running", "active"));
+        fake_proc(&f.proc(), 500, &[r"C:\first.exe"]);
+        f.tick_at(1);
+        assert_eq!(f.units(), pair("frozen", "inactive"));
+        let status = f.daemon.status();
+        assert_eq!(status.settings[SCRUB].set.as_deref(), Some("frozen"));
+        assert_eq!(status.settings[SCRUB].restore.as_deref(), Some("running"));
+        fake_proc(&f.proc(), 501, &[r"C:\second.exe"]);
+        f.tick_at(2);
+        end_proc(&f.proc(), 500);
+        f.tick_at(3);
+        // the builds go on, the scrub waits for the second game
+        assert_eq!(f.units(), pair("frozen", "active"));
+        end_proc(&f.proc(), 501);
+        f.tick_at(4);
+        assert_eq!(f.units(), pair("running", "active"));
+        assert!(!f.dir.path().join("restore.json").exists());
+    }
+
+    #[test]
+    fn paused_units_are_continued_by_a_restart_and_paused_again_for_the_game() {
+        let mut f = Fixture::with_units(UNITS);
+        fake_proc(&f.proc(), 500, &[r"C:\first.exe"]);
+        f.tick_at(0);
+        assert_eq!(f.units(), pair("frozen", "inactive"));
+        // systemctl restart gamecore: everything back, then paused again for the running game
+        f.daemon.shutdown();
+        assert_eq!(f.units(), pair("running", "active"));
+        f.daemon = start_daemon(f.dir.path(), UNITS, f.start + Duration::from_secs(5));
+        f.tick_at(6);
+        assert_eq!(f.units(), pair("frozen", "inactive"));
+
+        // kill -9: nothing is put back, the next daemon finds it in restore.json
+        let calls_before = crate::units::tests::calls(f.dir.path()).len();
+        f.daemon = start_daemon(f.dir.path(), UNITS, f.start + Duration::from_secs(10));
+        let calls = crate::units::tests::calls(f.dir.path());
+        assert!(
+            calls[calls_before..]
+                .iter()
+                .any(|call| call.starts_with("thaw")),
+            "{calls:?}"
+        );
+        assert_eq!(f.units(), pair("running", "active"));
+        f.tick_at(11);
+        assert_eq!(f.units(), pair("frozen", "inactive"));
+        end_proc(&f.proc(), 500);
+        f.tick_at(12);
+        assert_eq!(f.units(), pair("running", "active"));
+    }
+
+    #[test]
+    fn the_idle_inhibitor_is_held_while_one_game_wants_it() {
+        let config = r#"
+            grace = 0
+            min_uid = 0
+            [default]
+            x3d_mode = "keep"
+            disable_split_lock = false
+            power_profile = "keep"
+            [games."pad.exe"]
+            inhibit_idle = true
+            [games."mouse.exe"]
+        "#;
+        let mut f = Fixture::new(config);
+        let idle = f.dir.path().join("sys/idle");
+        fs::write(&idle, "off").unwrap();
+        let mut knobs = fake_knobs(f.dir.path(), true);
+        knobs.push((
+            knobs::IDLE_INHIBITOR.to_string(),
+            Box::new(FileKnob::file(&idle)),
+        ));
+        f.daemon = daemon_with(knobs, f.dir.path(), config, f.start);
+        let read = || fs::read_to_string(&idle).unwrap();
+        fake_proc(&f.proc(), 500, &[r"C:\mouse.exe"]);
+        f.tick_at(0);
+        assert_eq!(read(), "off");
+        fake_proc(&f.proc(), 501, &[r"C:\pad.exe"]);
+        f.tick_at(1);
+        assert_eq!(read(), "on");
+        assert!(f
+            .daemon
+            .status()
+            .games
+            .iter()
+            .any(|g| g.profile == "no screen blanking"));
+        end_proc(&f.proc(), 501);
+        f.tick_at(2);
+        assert_eq!(read(), "off");
     }
 
     #[test]
@@ -1641,6 +2640,44 @@ mod tests {
         assert!(f.daemon.active_keys().is_empty());
         assert_eq!(f.settings(), triple(IDLE.0, IDLE.1, IDLE.2));
         assert!(!f.dir.path().join("restore.json").exists());
+    }
+
+    #[test]
+    fn the_line_of_a_second_game_says_whose_value_wins() {
+        let mut f = Fixture::new(
+            r#"
+            grace = 5
+            min_uid = 0
+            [games."Wow.exe"]
+            name = "World of Warcraft"
+            x3d_mode = "cache"
+            power_profile = "performance"
+            [games."lol.exe"]
+            x3d_mode = "frequency"
+            power_profile = "balanced"
+            "#,
+        );
+        fake_proc(&f.proc(), 502, &[r"C:\WoW\Wow.exe"]);
+        f.tick_at(0);
+        fake_proc(&f.proc(), 503, &[r"C:\LoL\lol.exe"]);
+        let ((), lines) = crate::log::kept(|| f.tick_at(1));
+        let started = lines
+            .iter()
+            .find(|line| line.starts_with("game started: lol.exe"))
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(
+            started.contains(
+                "lol.exe (pid 503): x3d_mode=frequency (cache of World of Warcraft (wow.exe) \
+                 wins), split-lock mitigation off, balanced profile (performance of World of \
+                 Warcraft (wow.exe) wins); profile:"
+            ),
+            "{started}"
+        );
+        // and nothing was switched for it
+        assert_eq!(f.settings().0, "cache");
+        assert_eq!(f.settings().2, "performance");
+        // the first game's line had nobody to give way to
+        assert!(!f.daemon.status().games[0].profile.contains("wins"));
     }
 
     #[test]
@@ -1944,6 +2981,76 @@ mod tests {
         end_proc(&proc, 11);
         next.tick(at(4));
         assert_eq!(sched(), "scx_rusty/auto");
+    }
+
+    /// The sched_ext scheduler in the file `sys/sched`, where scx_pandemonium has no mode but
+    /// auto (as in scx_loader).
+    struct NoModes(SetOnce);
+
+    impl Knob for NoModes {
+        fn read(&mut self) -> Option<String> {
+            self.0.read()
+        }
+        fn write(&mut self, value: &str) -> io::Result<()> {
+            self.0.write(value)
+        }
+        fn enforce(&self) -> bool {
+            false
+        }
+        fn instead(&mut self, value: &str) -> Option<(String, String)> {
+            let mode = value.strip_prefix("scx_pandemonium/")?;
+            (mode != "auto").then(|| {
+                (
+                    "scx_pandemonium/auto".to_string(),
+                    format!("scx_pandemonium has no {mode} mode in scx_loader, so it runs in auto"),
+                )
+            })
+        }
+    }
+
+    #[test]
+    fn an_inherited_mode_the_scheduler_does_not_have_is_set_as_auto_and_said() {
+        let dir = TempDir::new("daemon-scx-modes");
+        let sys = dir.path().join("sys");
+        fs::create_dir_all(dir.path().join("proc")).unwrap();
+        fs::create_dir_all(&sys).unwrap();
+        fs::write(sys.join("sched"), "scx_lavd/server").unwrap();
+        let knobs: Vec<(String, Box<dyn Knob>)> = vec![(
+            knobs::SCHED_EXT.to_string(),
+            Box::new(NoModes(SetOnce(FileKnob::file(sys.join("sched"))))),
+        )];
+        // [default] wants scx_lavd in gaming; the game names a scheduler only
+        let config = r#"
+            grace = 0
+            min_uid = 0
+            [default]
+            x3d_mode = "keep"
+            disable_split_lock = false
+            power_profile = "keep"
+            scx_scheduler = "scx_lavd"
+            scx_mode = "gaming"
+            [games."pan.exe"]
+            scx_scheduler = "scx_pandemonium"
+        "#;
+        let start = Instant::now();
+        let mut daemon = daemon_with(knobs, dir.path(), config, start);
+        let sched = || fs::read_to_string(sys.join("sched")).unwrap();
+        fake_proc(&dir.path().join("proc"), 11, &[r"C:\pan.exe"]);
+        daemon.tick(start);
+        assert_eq!(sched(), "scx_pandemonium/auto");
+        let status = daemon.status();
+        let setting = &status.settings["sched_ext"];
+        assert_eq!(setting.set.as_deref(), Some("scx_pandemonium/auto"));
+        assert_eq!(setting.restore.as_deref(), Some("scx_lavd/server"));
+        assert_eq!(
+            status.games[0].profile,
+            "scx_pandemonium scheduler (gaming mode) (scx_pandemonium has no gaming mode in \
+             scx_loader, so it runs in auto)"
+        );
+        // what was there before comes back as it was
+        end_proc(&dir.path().join("proc"), 11);
+        daemon.tick(start + Duration::from_secs(1));
+        assert_eq!(sched(), "scx_lavd/server");
     }
 
     /// Like `scx_daemon`, over the files a previous daemon left in `dir`.
@@ -3498,5 +4605,187 @@ mod tests {
             wait_for(&out.with_extension("stop")),
             "stop Seven (Steam 7)\n"
         );
+    }
+
+    #[test]
+    fn the_threads_of_each_game_get_their_own_priority_and_cores_and_go_back() {
+        use crate::tasks::{Memory, IO_PRIORITY, NICE, PIN_CORES};
+        let config = r#"
+            grace = 0
+            min_uid = 0
+            [default]
+            x3d_mode = "keep"
+            disable_split_lock = false
+            power_profile = "keep"
+            io_priority = "best-effort/0"
+            [games."a.exe"]
+            nice = -5
+            pin_cores = "0-3"
+            [games."b.exe"]
+            nice = -10
+            pin_cores = "cache"
+        "#;
+        let mut f = Fixture::new(config);
+        let memory = Memory::default();
+        let proc = f.proc();
+        let tasks = |memory: &Memory| {
+            let mut tasks =
+                Tasks::with_threads(proc.clone(), Box::new(memory.clone()), None, false);
+            tasks.set_cores(CoreSets {
+                cache: Err("every L3 cache of this processor has the same size".to_string()),
+                performance: Err("no hybrid".to_string()),
+                online: Some("0-31".parse().unwrap()),
+            });
+            tasks
+        };
+        f.daemon.set_tasks(tasks(&memory));
+        fake_proc(&f.proc(), 10, &["C:\\a.exe"]);
+        f.tick_at(1);
+        assert_eq!(memory.get(NICE, 10), "-5");
+        assert_eq!(memory.get(PIN_CORES, 10), "0-3");
+        assert_eq!(memory.get(IO_PRIORITY, 10), "best-effort/0");
+        // the second game: its own values, and its cores are not on this machine
+        fake_proc(&f.proc(), 11, &["C:\\b.exe"]);
+        f.tick_at(2);
+        assert_eq!(memory.get(NICE, 11), "-10");
+        assert_eq!(memory.get(PIN_CORES, 11), "0-31");
+        assert_eq!(memory.get(NICE, 10), "-5");
+        let status = f.daemon.status();
+        let b = status
+            .games
+            .iter()
+            .find(|game| game.key == "b.exe")
+            .unwrap();
+        assert_eq!(b.settings[NICE].set.as_deref(), Some("-10"));
+        assert_eq!(b.settings[NICE].restore, ["0"]);
+        assert_eq!(
+            b.settings[PIN_CORES].skipped.as_ref().unwrap().value,
+            "cache"
+        );
+        assert!(
+            b.profile.contains(
+                "pinned to the cores with the larger L3 cache (not set here: every L3 cache"
+            ),
+            "{}",
+            b.profile
+        );
+        // what the status file says, too
+        let text = fs::read_to_string(f.dir.path().join("status.json")).unwrap();
+        assert!(text.contains("\"nice\""), "{text}");
+
+        // a new configuration without nice for a.exe: it goes back, the rest stays
+        let changed = config.replace("nice = -5\n", "");
+        f.daemon.set_config(Config::parse(&changed).unwrap());
+        f.tick_at(3);
+        assert_eq!(memory.get(NICE, 10), "0");
+        assert_eq!(memory.get(PIN_CORES, 10), "0-3");
+
+        // GameMode in use: nothing of it stays
+        fs::write(f.dir.path().join("gamemode-clients"), "1").unwrap();
+        fake_proc(&f.proc(), 50, &["gamemoded"]);
+        f.tick_at(4);
+        assert_eq!(memory.get(PIN_CORES, 10), "0-31");
+        assert_eq!(memory.get(NICE, 11), "0");
+        fs::write(f.dir.path().join("gamemode-clients"), "0").unwrap();
+        f.tick_at(5);
+        assert_eq!(memory.get(NICE, 11), "-10");
+
+        // the daemon stops: everything goes back; the next one sets it again
+        f.daemon.shutdown();
+        assert_eq!(memory.get(NICE, 11), "0");
+        assert_eq!(memory.get(IO_PRIORITY, 10), "none");
+        f.restart_at(6, &changed);
+        f.daemon.set_tasks(tasks(&memory));
+        f.tick_at(6);
+        assert_eq!(memory.get(NICE, 11), "-10");
+        assert_eq!(memory.get(PIN_CORES, 10), "0-3");
+
+        // a game that ends takes its values with it
+        crate::testutil::end_proc(&f.proc(), 10);
+        f.tick_at(7);
+        assert!(f
+            .daemon
+            .status()
+            .games
+            .iter()
+            .all(|game| game.key != "a.exe"));
+    }
+
+    #[test]
+    fn the_unit_of_a_game_gets_its_cpu_weight_and_its_own_back() {
+        use crate::weight::{Memory, Weights, NOT_SET};
+        let config = "grace = 0\nmin_uid = 0\n[default]\nx3d_mode = \"keep\"\n\
+                      disable_split_lock = false\npower_profile = \"keep\"\n\
+                      [games.\"a.exe\"]\ncpu_weight = 1000\n";
+        let mut f = Fixture::new(config);
+        let memory = Memory::default();
+        let weights = |memory: &Memory, f: &Fixture| {
+            Weights::with_systemd(
+                f.proc(),
+                f.dir.path().join("cgroup"),
+                Box::new(memory.clone()),
+                Some(f.dir.path().join("weights.json")),
+                false,
+            )
+        };
+        f.daemon.set_weights(weights(&memory, &f));
+        fake_proc(&f.proc(), 10, &["C:\\a.exe"]);
+        fs::write(
+            f.proc().join("10/cgroup"),
+            "0::/system.slice/gc-a.service\n",
+        )
+        .unwrap();
+        let unit = f.dir.path().join("cgroup/system.slice/gc-a.service");
+        fs::create_dir_all(&unit).unwrap();
+        f.tick_at(1);
+        assert_eq!(memory.get("gc-a.service"), "1000");
+        let status = f.daemon.status();
+        let weight = &status.games[0].settings[CPU_WEIGHT];
+        assert_eq!(weight.set.as_deref(), Some("1000"));
+        assert_eq!(weight.unit.as_deref(), Some("gc-a.service"));
+        assert!(status.games[0].profile.contains("CPU weight 1000"));
+        // a restart puts it back and sets it again; the state file holds it meanwhile
+        f.restart_at(2, config);
+        assert_eq!(memory.get("gc-a.service"), NOT_SET);
+        f.daemon.set_weights(weights(&memory, &f));
+        f.tick_at(2);
+        assert_eq!(memory.get("gc-a.service"), "1000");
+        assert!(f.dir.path().join("weights.json").exists());
+        // the game ends
+        crate::testutil::end_proc(&f.proc(), 10);
+        f.tick_at(3);
+        assert_eq!(memory.get("gc-a.service"), NOT_SET);
+        assert!(!f.dir.path().join("weights.json").exists());
+
+        // A game whose unit goes with it (a scope of its own): during the grace time after its
+        // last process, and when it is over, there is nothing to say and nothing to put back
+        let graced = config.replace("grace = 0", "grace = 5");
+        f.restart_at(10, &graced);
+        f.daemon.set_weights(weights(&memory, &f));
+        fake_proc(&f.proc(), 11, &["C:\\a.exe"]);
+        fs::write(
+            f.proc().join("11/cgroup"),
+            "0::/system.slice/gc-a.service\n",
+        )
+        .unwrap();
+        f.tick_at(10);
+        assert_eq!(memory.get("gc-a.service"), "1000");
+        crate::testutil::end_proc(&f.proc(), 11);
+        fs::remove_dir_all(&unit).unwrap();
+        f.tick_at(11);
+        // still the game for a while: it keeps its unit, and no wish is passed over
+        let status = f.daemon.status();
+        let weight = &status.games[0].settings[CPU_WEIGHT];
+        assert_eq!(weight.skipped, None, "{weight:?}");
+        assert_eq!(weight.unit.as_deref(), Some("gc-a.service"));
+        f.tick_at(20);
+        assert!(f.daemon.status().games.is_empty());
+        // the unit is gone: nothing was asked of systemd, the state file is empty
+        assert_eq!(
+            memory.get("gc-a.service"),
+            "1000",
+            "no write to a unit that is gone"
+        );
+        assert!(!f.dir.path().join("weights.json").exists());
     }
 }

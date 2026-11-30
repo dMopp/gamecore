@@ -35,6 +35,44 @@ pub struct Game {
     /// The effective profile in words, as the daemon describes it.
     pub profile: String,
     pub why: Why,
+    /// What the game's own threads got (`nice`, `io_priority`, `pin_cores`), by setting.
+    pub settings: BTreeMap<String, GameSetting>,
+    /// Settings laid over the profile for a while through the socket (`overrides.set`, what
+    /// `gamecore measure` switches with). Daemons from before it never send it. Read only with
+    /// the build feature `measure`; without it the key is passed over.
+    #[cfg(feature = "measure")]
+    #[serde(rename = "override")]
+    pub temporary: Option<Override>,
+}
+
+/// A setting of a game's threads as the daemon reports it.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct GameSetting {
+    /// The value the threads have from GameCore (for `pin_cores` the CPUs).
+    pub set: Option<String>,
+    /// The values they had before, each once.
+    pub restore: Vec<String>,
+    /// How many threads GameCore has set.
+    pub threads: usize,
+    /// The value the game wants and this machine does not offer.
+    pub skipped: Option<Skipped>,
+    /// `cpu_weight`: the systemd unit that got it, and how many processes that holds.
+    pub unit: Option<String>,
+    pub processes: Option<usize>,
+}
+
+/// A temporary override of a running game's settings.
+#[cfg(feature = "measure")]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Override {
+    /// What it sets, in words: `x3d_mode=frequency`.
+    pub describe: String,
+    /// Who set it.
+    pub uid: u32,
+    /// Unix time it runs out at the latest.
+    pub until: u64,
 }
 
 /// Why a game has the profile it has.
@@ -57,6 +95,11 @@ pub struct FieldOrigins {
     pub power_profile: Origin,
     pub scx_scheduler: Origin,
     pub scx_mode: Origin,
+    pub inhibit_idle: Origin,
+    pub nice: Origin,
+    pub cpu_weight: Origin,
+    pub io_priority: Origin,
+    pub pin_cores: Origin,
     pub start: Origin,
     pub stop: Origin,
     /// The layer that decided each free setting the game gets. Daemons from before free
@@ -146,6 +189,8 @@ pub struct Support {
     /// The sched_ext scheduler: per scheduler the modes scx_loader has arguments of its own
     /// for. In the others the scheduler runs with its defaults, as in auto.
     pub modes: Option<BTreeMap<String, Vec<String>>>,
+    /// `pin_cores`: the CPUs each named choice stands for here (`cache`: `0-7,16-23`).
+    pub sets: Option<BTreeMap<String, String>>,
     /// The sched_ext scheduler: the schedulers scx_loader lists whose program it would not
     /// find. Not offered, unless the setting is forced.
     pub not_installed: Option<Vec<String>>,
@@ -204,6 +249,24 @@ pub struct Hardware {
     pub cpu: Cpu,
     /// By the name of the setting, as in the status.
     pub settings: BTreeMap<String, Support>,
+    /// Mains or battery; only on a machine with a battery.
+    pub power: Option<Power>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Power {
+    pub on_battery: bool,
+    pub batteries: Vec<Battery>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Battery {
+    /// As the kernel names it, e.g. "BAT0".
+    pub name: String,
+    /// Charge in percent, where the battery says.
+    pub capacity: Option<u8>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]

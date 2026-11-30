@@ -253,7 +253,7 @@ pub fn open(app: &adw::Application, source: Source, trace: bool) {
                 .license_type(gtk::License::MitX11)
                 .website("https://github.com/dMopp/gamecore")
                 .issue_url("https://github.com/dMopp/gamecore/issues")
-                .comments("Per-game system tuning: X3D mode, split-lock mitigation, power profile.")
+                .comments("Per-game system tuning: X3D mode, power profile, sched_ext scheduler, priorities, core pinning and more.")
                 .build()
                 .present(Some(&window));
         }

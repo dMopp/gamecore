@@ -1,6 +1,6 @@
 //! Configuration: TOML files turned into a validated `Config`.
 //!
-//! There are two layers (README.md, "Profiles made while the daemon runs"): the declarative
+//! There are two layers (docs/configuration.md, "Profiles made while the daemon runs"): the declarative
 //! file and the file the daemon writes. Each is a [`Document`] with a [`ProfileSet`]; [`Config`] is what the two
 //! amount to together.
 
@@ -11,7 +11,9 @@ use serde::Deserialize;
 
 use crate::free;
 use crate::profile::{self, Layer, Origin, RegexProfile, RegexProfiles, Resolved, Source, Target};
-pub use crate::profile::{PowerProfile, Profile, ScxMode, ScxScheduler, X3dMode};
+pub use crate::profile::{
+    CpuWeight, IoPriority, Nice, PinCores, PowerProfile, Profile, ScxMode, ScxScheduler, X3dMode,
+};
 
 /// Version of the configuration format this program understands. A file without `version` is
 /// version 1.
@@ -48,7 +50,8 @@ pub struct ProfileSet {
     pub games: BTreeMap<String, GameProfile>,
 }
 
-/// Why a free setting (`sysfs`, `sysctl`) outside the declarative file is limited to a choice.
+/// Why a free setting (`sysfs`, `sysctl`, `units`) outside the declarative file is limited to a
+/// choice.
 pub const CHOICES_ONLY: &str = "the socket, the window and the daemon's own file can only \
      choose among the free settings of the declarative configuration (/etc/gamecore/config.toml, \
      on NixOS services.gamecore.settings): \"keep\", or a value the declarative configuration \
@@ -121,11 +124,17 @@ struct RawProfile {
     performance: Option<bool>,
     scx_scheduler: Option<ScxScheduler>,
     scx_mode: Option<ScxMode>,
+    inhibit_idle: Option<bool>,
+    nice: Option<Nice>,
+    cpu_weight: Option<CpuWeight>,
+    io_priority: Option<IoPriority>,
+    pin_cores: Option<PinCores>,
     start: Option<String>,
     stop: Option<String>,
     /// Free settings, see [`free_settings`].
     sysfs: Option<BTreeMap<String, RawValue>>,
     sysctl: Option<BTreeMap<String, RawValue>>,
+    units: Option<BTreeMap<String, RawValue>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,11 +152,17 @@ struct RawRegex {
     performance: Option<bool>,
     scx_scheduler: Option<ScxScheduler>,
     scx_mode: Option<ScxMode>,
+    inhibit_idle: Option<bool>,
+    nice: Option<Nice>,
+    cpu_weight: Option<CpuWeight>,
+    io_priority: Option<IoPriority>,
+    pin_cores: Option<PinCores>,
     start: Option<String>,
     stop: Option<String>,
     /// Free settings, see [`free_settings`].
     sysfs: Option<BTreeMap<String, RawValue>>,
     sysctl: Option<BTreeMap<String, RawValue>>,
+    units: Option<BTreeMap<String, RawValue>>,
 }
 
 /// The value of a free setting as a file takes it: text, or a whole number for convenience.
@@ -180,13 +195,18 @@ impl<'de> Deserialize<'de> for RawValue {
 fn free_settings(
     sysfs: Option<BTreeMap<String, RawValue>>,
     sysctl: Option<BTreeMap<String, RawValue>>,
+    units: Option<BTreeMap<String, RawValue>>,
 ) -> Result<BTreeMap<String, Option<String>>, String> {
     let mut settings = BTreeMap::new();
-    let tables = [(free::Kind::Sysfs, sysfs), (free::Kind::Sysctl, sysctl)];
+    let tables = [
+        (free::Kind::Sysfs, sysfs),
+        (free::Kind::Sysctl, sysctl),
+        (free::Kind::Unit, units),
+    ];
     for (kind, table) in tables {
         for (key, raw) in table.into_iter().flatten() {
             let name = free::name(kind, &key)?;
-            let value = free::value(&raw.0)
+            let value = free::value_of(kind, &raw.0)
                 .map_err(|error| format!("{} \"{key}\": {error}", kind.table()))?;
             settings.insert(name, value);
         }
@@ -205,6 +225,9 @@ enum SettingName {
     /// The older name of `power_profile`.
     Performance,
     ScxScheduler,
+    InhibitIdle,
+    Nice,
+    IoPriority,
 }
 
 impl SettingName {
@@ -214,6 +237,9 @@ impl SettingName {
             SettingName::DisableSplitLock => "disable_split_lock",
             SettingName::PowerProfile | SettingName::Performance => "power_profile",
             SettingName::ScxScheduler => "scx_scheduler",
+            SettingName::InhibitIdle => "inhibit_idle",
+            SettingName::Nice => "nice",
+            SettingName::IoPriority => "io_priority",
         }
     }
 }
@@ -256,7 +282,27 @@ fn power_profile(
     }
 }
 
+/// Why `pin_cores` is only taken in a game's own profile.
+pub const PIN_GAMES_ONLY: &str = "pin_cores: only a game's own profile ([games.<key>]) may pin \
+     it to cores; in [default] or a regex profile it would pin every game the profile covers, \
+     and a game that keeps more threads busy than the pinned cores offer loses the rest \
+     (docs/priorities.md)";
+
+/// `pin_cores` of a general or regex profile: nothing but "keep" is taken.
+fn only_for_games(cores: Option<PinCores>) -> Result<Option<PinCores>, String> {
+    match cores {
+        Some(PinCores::Keep) | None => Ok(cores),
+        Some(_) => Err(PIN_GAMES_ONLY.to_string()),
+    }
+}
+
 impl RawProfile {
+    /// The settings of a general profile: what only a game's own profile may set is refused.
+    fn general(&mut self) -> Result<Layer, String> {
+        self.pin_cores = only_for_games(self.pin_cores.take())?;
+        self.layer()
+    }
+
     fn layer(&mut self) -> Result<Layer, String> {
         Ok(Layer {
             x3d_mode: self.x3d_mode,
@@ -264,9 +310,14 @@ impl RawProfile {
             power_profile: power_profile(self.power_profile, self.performance)?,
             scx_scheduler: self.scx_scheduler.take(),
             scx_mode: self.scx_mode,
+            inhibit_idle: self.inhibit_idle,
+            nice: self.nice,
+            cpu_weight: self.cpu_weight,
+            io_priority: self.io_priority,
+            pin_cores: self.pin_cores.take(),
             start: self.start.take(),
             stop: self.stop.take(),
-            free: free_settings(self.sysfs.take(), self.sysctl.take())?,
+            free: free_settings(self.sysfs.take(), self.sysctl.take(), self.units.take())?,
         })
     }
 
@@ -292,9 +343,15 @@ impl RawRegex {
                 .map_err(|error| format!("regex \"{}\": {error}", self.name))?,
             scx_scheduler: self.scx_scheduler.take(),
             scx_mode: self.scx_mode,
+            inhibit_idle: self.inhibit_idle,
+            nice: self.nice,
+            cpu_weight: self.cpu_weight,
+            io_priority: self.io_priority,
+            pin_cores: only_for_games(self.pin_cores.take())
+                .map_err(|error| format!("regex \"{}\": {error}", self.name))?,
             start: self.start.take(),
             stop: self.stop.take(),
-            free: free_settings(self.sysfs.take(), self.sysctl.take())
+            free: free_settings(self.sysfs.take(), self.sysctl.take(), self.units.take())
                 .map_err(|error| format!("regex \"{}\": {error}", self.name))?,
         })
     }
@@ -404,11 +461,11 @@ impl Document {
         .collect();
         let poll_interval = raw.poll_interval.unwrap_or(3.0);
         if !(poll_interval > 0.0 && poll_interval <= 3600.0) {
-            return Err("poll_interval: must be between 0 and 3600 seconds".to_string());
+            return Err("poll_interval: must be more than 0 and at most 3600 seconds".to_string());
         }
         let grace = raw.grace.unwrap_or(5.0);
         if !(0.0..=3600.0).contains(&grace) {
-            return Err("grace: must be between 0 and 3600 seconds".to_string());
+            return Err("grace: must be from 0 to 3600 seconds".to_string());
         }
         let write_group = raw
             .write_group
@@ -423,8 +480,8 @@ impl Document {
         for (key, text) in raw.descriptions.unwrap_or_default() {
             let kind = free::Kind::of(&key).ok_or_else(|| {
                 format!(
-                    "descriptions: \"{key}\" is no free setting; name a sysfs file by its path \
-                     or a sysctl by its dotted name"
+                    "descriptions: \"{key}\" is no free setting; name a sysfs file by its path, \
+                     a sysctl by its dotted name or a unit by its name"
                 )
             })?;
             let name = free::name(kind, &key).map_err(|error| format!("descriptions: {error}"))?;
@@ -440,7 +497,11 @@ impl Document {
                     "default: 'name' and 'ignore' only make sense for a single game".to_string(),
                 )
             }
-            Some(mut table) => Some(table.layer().map_err(|error| format!("default: {error}"))?),
+            Some(mut table) => Some(
+                table
+                    .general()
+                    .map_err(|error| format!("default: {error}"))?,
+            ),
             None => None,
         };
 
@@ -520,7 +581,7 @@ impl ProfileSet {
     }
 
     /// Every profile table with the place a message names it by.
-    fn tables(&self) -> impl Iterator<Item = (String, &Layer)> {
+    pub fn tables(&self) -> impl Iterator<Item = (String, &Layer)> {
         let general = self
             .general
             .iter()
@@ -610,13 +671,40 @@ impl ProfileSet {
             if let Some(mode) = layer.scx_mode {
                 table.insert("scx_mode".to_string(), mode.key().into());
             }
+            if let Some(on) = layer.inhibit_idle {
+                table.insert("inhibit_idle".to_string(), on.into());
+            }
+            match layer.nice {
+                Some(Nice::Value(nice)) => {
+                    table.insert("nice".to_string(), i64::from(nice).into());
+                }
+                Some(Nice::Keep) => {
+                    table.insert("nice".to_string(), "keep".into());
+                }
+                None => {}
+            }
+            match layer.cpu_weight {
+                Some(CpuWeight::Value(weight)) => {
+                    table.insert("cpu_weight".to_string(), i64::from(weight).into());
+                }
+                Some(CpuWeight::Keep) => {
+                    table.insert("cpu_weight".to_string(), "keep".into());
+                }
+                None => {}
+            }
+            if let Some(priority) = layer.io_priority {
+                table.insert("io_priority".to_string(), priority.key().into());
+            }
+            if let Some(cores) = &layer.pin_cores {
+                table.insert("pin_cores".to_string(), cores.key().into());
+            }
             if let Some(start) = &layer.start {
                 table.insert("start".to_string(), start.as_str().into());
             }
             if let Some(stop) = &layer.stop {
                 table.insert("stop".to_string(), stop.as_str().into());
             }
-            for kind in [free::Kind::Sysfs, free::Kind::Sysctl] {
+            for kind in free::Kind::ALL {
                 let entries: toml::Table = layer
                     .free
                     .iter()
@@ -749,7 +837,7 @@ impl Entry {
                             .to_string(),
                     ));
                 }
-                raw.layer()
+                raw.general()
                     .map(Entry::General)
                     .map_err(|error| invalid(format!("general profile: {error}")))
             }
@@ -1438,6 +1526,105 @@ mod tests {
     }
 
     #[test]
+    fn units_are_free_settings_that_are_frozen_or_stopped() {
+        let config = Config::parse(
+            r#"
+            [default.units]
+            "nix-daemon.service" = "stopped"
+            [games."wow.exe"]
+            inhibit_idle = true
+            units = { "btrfs-scrub@-.service" = "frozen", "nix-daemon.service" = "keep" }
+            "#,
+        )
+        .unwrap();
+        let wow = config.resolve("wow.exe", None).profile;
+        assert!(wow.inhibit_idle);
+        assert!(!config.resolve("other", None).profile.inhibit_idle);
+        assert_eq!(
+            wow.free,
+            BTreeMap::from([("btrfs-scrub@-.service".to_string(), "frozen".to_string())])
+        );
+        assert_eq!(
+            config.free_names(),
+            BTreeSet::from([
+                "btrfs-scrub@-.service".to_string(),
+                "nix-daemon.service".to_string()
+            ])
+        );
+        // written and read back the same
+        let again = ProfileSet::parse(&config.declared.to_toml()).unwrap();
+        assert_eq!(
+            again.games["wow.exe"].layer,
+            config.declared.games["wow.exe"].layer
+        );
+        for (text, wanted) in [
+            (
+                "[default.units]\n\"nix-daemon.service\" = \"running\"",
+                "default: units \"nix-daemon.service\": \"running\" is no state",
+            ),
+            (
+                "[default.units]\n\"nix-daemon.service\" = 1",
+                "default: units \"nix-daemon.service\": \"1\" is no state",
+            ),
+            (
+                "[default.units]\n\"fstrim.timer\" = \"stopped\"",
+                "default: units \"fstrim.timer\": a .timer cannot be paused",
+            ),
+            (
+                "[games.1.units]\n\"gamecore.service\" = \"frozen\"",
+                "games.1: units \"gamecore.service\": refused",
+            ),
+            (
+                "[default.sysctl]\n\"nix-daemon.service\" = 1",
+                "units go into the table `units`",
+            ),
+            ("[default]\ninhibit_idle = \"yes\"", "inhibit_idle"),
+        ] {
+            let error = Config::parse(text).unwrap_err();
+            assert!(error.contains(wanted), "{text}: {error}");
+        }
+        // forcing: the inhibitor can be, a unit is a free setting
+        let forced = Config::parse("force_settings = [\"inhibit_idle\"]").unwrap();
+        assert!(forced.force_settings.contains("inhibit_idle"));
+        let error = Config::parse("force_settings = [\"nix-daemon.service\"]").unwrap_err();
+        assert!(error.contains("is a free setting"), "{error}");
+    }
+
+    #[test]
+    fn outside_the_declarative_file_a_unit_is_a_choice_among_its_states() {
+        let declared =
+            Document::parse("[games.\"wow.exe\".units]\n\"nix-daemon.service\" = \"stopped\"")
+                .unwrap();
+        let choices = declared.profiles.free_choices();
+        for ok in [
+            "[default.units]\n\"nix-daemon.service\" = \"stopped\"",
+            "[games.1.units]\n\"nix-daemon.service\" = \"keep\"",
+        ] {
+            assert_eq!(
+                ProfileSet::parse(ok).unwrap().only_choices(&choices),
+                Ok(()),
+                "{ok}"
+            );
+        }
+        for (text, wanted) in [
+            (
+                "[default.units]\n\"nix-daemon.service\" = \"frozen\"",
+                "offers \"stopped\" for this setting",
+            ),
+            (
+                "[default.units]\n\"sshd.service\" = \"stopped\"",
+                "units \"sshd.service\": the declarative configuration does not name",
+            ),
+        ] {
+            let error = ProfileSet::parse(text)
+                .unwrap()
+                .only_choices(&choices)
+                .unwrap_err();
+            assert!(error.contains(wanted), "{text}: {error}");
+        }
+    }
+
+    #[test]
     fn a_profile_from_the_socket_carries_free_settings_as_a_profile_of_the_file_does() {
         let object = |json: serde_json::Value| match json {
             serde_json::Value::Object(object) => object,
@@ -1667,8 +1854,30 @@ mod tests {
             mode.contains("turbo") || mode.contains("x3d_mode"),
             "{mode}"
         );
-        assert!(Config::parse("poll_interval = 0").is_err());
+        // a value of the wrong type names the values there are, as a wrong word does
+        for (setting, words) in [
+            (
+                "power_profile",
+                "`performance`, `balanced`, `power-saver`, `keep`",
+            ),
+            ("x3d_mode", "`cache`, `frequency`, `keep`"),
+        ] {
+            for value in ["3", "\"turbo\""] {
+                let error = Config::parse(&format!("[default]\n{setting} = {value}")).unwrap_err();
+                assert!(
+                    error.contains(&format!("expected one of {words}")),
+                    "{error}"
+                );
+            }
+        }
+        // 0 is no interval, and the message does not say it would be one
+        assert_eq!(
+            Config::parse("poll_interval = 0").unwrap_err(),
+            "poll_interval: must be more than 0 and at most 3600 seconds"
+        );
+        assert!(Config::parse("poll_interval = 3600").is_ok());
         assert!(Config::parse("grace = -1").unwrap_err().contains("grace"));
+        assert!(Config::parse("grace = 0").is_ok());
         assert!(Config::parse("[default]\nignore = true").is_err());
         assert!(Config::parse("[games.\"A.exe\"]\n[games.\"a.exe\"]").is_err());
         let empty = Config::parse("[games.\"\"]").unwrap_err();
@@ -2273,5 +2482,152 @@ mod tests {
         let back = ProfileSet::parse(&empty.to_toml()).unwrap();
         assert_eq!(back.general, Some(Layer::default()));
         assert_eq!(ProfileSet::default().to_toml(), "version = 1\n");
+    }
+
+    #[test]
+    fn priorities_and_cores_are_read_inherited_and_written_back() {
+        let text = r#"
+            [default]
+            nice = -5
+            io_priority = "best-effort/0"
+            [[regex]]
+            name = "wine"
+            pattern = '\.exe$'
+            io_priority = "realtime"
+            [games."wow.exe"]
+            pin_cores = "cache"
+            [games."other.exe"]
+            nice = "keep"
+            pin_cores = "0-7, 16-23"
+            [games."hybrid.exe"]
+            pin_cores = "p-cores"
+        "#;
+        let config = Config::parse(text).unwrap();
+        let wine = config.regex.winner("wow.exe", &["wow.exe".to_string()]);
+        let wow = config.resolve("wow.exe", wine);
+        assert_eq!(wow.profile.nice, Nice::Value(-5));
+        assert_eq!(wow.profile.io_priority.key(), "realtime/4");
+        assert_eq!(wow.profile.pin_cores, PinCores::Cache);
+        assert_eq!(wow.why.fields.nice, Origin::General);
+        assert_eq!(wow.why.fields.io_priority, regex_origin("wine"));
+        assert_eq!(wow.why.fields.pin_cores, game_origin("wow.exe"));
+        assert_eq!(
+            wow.profile.thread_wishes(),
+            BTreeMap::from([
+                ("io_priority".to_string(), "realtime/4".to_string()),
+                ("nice".to_string(), "-5".to_string()),
+                ("pin_cores".to_string(), "cache".to_string()),
+            ])
+        );
+        assert_eq!(
+            wow.profile.describe(),
+            "x3d_mode=cache, split-lock mitigation off, performance profile, nice -5, I/O \
+             priority realtime/4, pinned to the cores with the larger L3 cache"
+        );
+        let other = config.resolve("other.exe", None).profile;
+        assert_eq!(other.nice, Nice::Keep);
+        assert_eq!(other.pin_cores.key(), "0-7,16-23");
+        assert_eq!(other.thread_wishes().get("nice"), None);
+        // the built-in values change nothing
+        let plain = Config::parse("").unwrap().default;
+        assert!(plain.thread_wishes().is_empty());
+
+        // written back as it was read
+        let written = config.declared.to_toml();
+        assert!(written.contains("nice = -5"), "{written}");
+        assert!(written.contains("nice = \"keep\""), "{written}");
+        assert!(written.contains("pin_cores = \"0-7,16-23\""), "{written}");
+        assert!(
+            written.contains("io_priority = \"realtime/4\""),
+            "{written}"
+        );
+        let back = ProfileSet::parse(&written).unwrap();
+        assert_eq!(back.to_toml(), written);
+
+        let weighted =
+            Config::parse("[default]\ncpu_weight = 1000\n[games.\"a.exe\"]\ncpu_weight = \"keep\"")
+                .unwrap();
+        assert_eq!(weighted.default.cpu_weight, CpuWeight::Value(1000));
+        assert_eq!(
+            weighted.resolve("a.exe", None).profile.cpu_weight,
+            CpuWeight::Keep
+        );
+        assert!(weighted.default.describe().contains("CPU weight 1000"));
+        let text = weighted.declared.to_toml();
+        assert!(
+            text.contains("cpu_weight = 1000") && text.contains("cpu_weight = \"keep\""),
+            "{text}"
+        );
+        for wrong in [
+            "cpu_weight = 0",
+            "cpu_weight = 10001",
+            "cpu_weight = \"idle\"",
+            "cpu_weight = -1",
+        ] {
+            let error = Config::parse(&format!("[default]\n{wrong}")).unwrap_err();
+            assert!(error.contains("cpu_weight"), "{wrong}: {error}");
+        }
+        let forced = Config::parse("force_settings = [\"nice\", \"io_priority\"]").unwrap();
+        assert_eq!(
+            forced.force_settings.iter().collect::<Vec<_>>(),
+            ["io_priority", "nice"]
+        );
+    }
+
+    #[test]
+    fn wrong_priorities_and_cores_are_errors_with_the_key_named() {
+        for (line, key) in [
+            ("nice = -21", "nice"),
+            ("nice = 20", "nice"),
+            ("nice = \"high\"", "nice"),
+            ("nice = 1.5", "nice"),
+            ("io_priority = \"best-effort/8\"", "io_priority"),
+            ("io_priority = \"none\"", "io_priority"),
+            ("io_priority = \"idle/2\"", "io_priority"),
+            ("io_priority = 2", "io_priority"),
+            ("pin_cores = \"7-3\"", "pin_cores"),
+            ("pin_cores = \"\"", "pin_cores"),
+            ("pin_cores = \"e-cores\"", "pin_cores"),
+        ] {
+            let error = Config::parse(&format!("[games.\"a.exe\"]\n{line}")).unwrap_err();
+            assert!(error.contains(key), "{line}: {error}");
+        }
+    }
+
+    #[test]
+    fn only_a_games_own_profile_may_pin_it_to_cores() {
+        let error = Config::parse("[default]\npin_cores = \"cache\"").unwrap_err();
+        assert!(
+            error.starts_with("default: pin_cores: only a game's own profile"),
+            "{error}"
+        );
+        let error =
+            Config::parse("[[regex]]\nname = \"wine\"\npattern = 'exe$'\npin_cores = \"0-3\"")
+                .unwrap_err();
+        assert!(
+            error.starts_with("regex \"wine\": pin_cores: only a game's own profile"),
+            "{error}"
+        );
+        // "keep" pins nothing and is taken everywhere
+        assert!(Config::parse("[default]\npin_cores = \"keep\"").is_ok());
+        assert!(Config::parse("[games.\"a.exe\"]\npin_cores = \"cache\"").is_ok());
+        // the same for the daemon's own file and the socket
+        assert!(ProfileSet::parse("[default]\npin_cores = \"p-cores\"").is_err());
+        let json = |value: serde_json::Value| Entry::from_json(value.as_object().unwrap().clone());
+        for refused in [
+            serde_json::json!({"kind": "general", "pin_cores": "cache"}),
+            serde_json::json!({"kind": "regex", "name": "w", "pattern": "x", "pin_cores": "0-1"}),
+        ] {
+            match json(refused) {
+                Err(EntryError::Profile(message)) => {
+                    assert!(message.contains(PIN_GAMES_ONLY), "{message}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(json(
+            serde_json::json!({"kind": "game", "key": "a.exe", "pin_cores": "cache", "nice": -3})
+        )
+        .is_ok());
     }
 }

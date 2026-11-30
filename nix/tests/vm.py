@@ -5,8 +5,8 @@
 # does not abort the run; at the end there is a table, and the test fails if at least one
 # scenario is red.
 #
-# What is expected is written down in the README. The note on a scenario names the section
-# there that it checks.
+# What is expected is written down in docs/. The note on a scenario names the page and the
+# section there that it checks.
 
 import json
 import re
@@ -376,7 +376,7 @@ def boot(s: Scenario) -> None:
     s.check(restart_policy == "on-failure", f"Restart={restart_policy} instead of on-failure")
     s.check(games() == {}, f"'gamecore status' does not report 'running, no game': {status()}")
 
-@scenario("a2", "The service reports its readiness to systemd (Type=notify)", "README: The service and systemd", fresh=False)
+@scenario("a2", "The service reports its readiness to systemd (Type=notify)", "docs/service.md", fresh=False)
 def readiness(s: Scenario) -> None:
     kind = machine.succeed(f"systemctl show -p Type --value {SERVICE}").strip()
     s.require(kind == "notify", f"Type={kind} instead of notify")
@@ -499,7 +499,7 @@ def restart(s: Scenario) -> None:
     time.sleep(2)
     counted["d_stops_after_end"] = len(traces("stop", "game.exe"))
 
-@scenario("d3", "What the service remembers about running games can only be read by root", "README: games.json")
+@scenario("d3", "What the service remembers about running games can only be read by root", "docs/service.md: games.json")
 def remembered_games(s: Scenario) -> None:
     unit, _ = start_game("exe", EXE)
     wait_applied("game.exe")
@@ -510,7 +510,7 @@ def remembered_games(s: Scenario) -> None:
     end_game(unit)
     wait_restored()
 
-@scenario("d2", "restart while a game is running: start/stop commands do not run for it", "README: Restarting or stopping the service while a game runs", fresh=False)
+@scenario("d2", "restart while a game is running: start/stop commands do not run for it", "docs/service.md: Restarting or stopping the service while a game runs", fresh=False)
 def restart_commands(s: Scenario) -> None:
     s.require("d_stops_after_end" in counted, "cannot be checked, scenario d aborted before")
     s.check(counted["d_starts"] == 1, f"start command ran {counted['d_starts']} time(s) (game start + restart) instead of once")
@@ -550,7 +550,7 @@ def crash(s: Scenario) -> None:
     time.sleep(2)
     counted["e_stops_after_end"] = len(traces("stop", "game.exe"))
 
-@scenario("e2", "kill -9 while a game is running: start/stop commands do not run for it", "README: Restarting or stopping the service while a game runs", fresh=False)
+@scenario("e2", "kill -9 while a game is running: start/stop commands do not run for it", "docs/service.md: Restarting or stopping the service while a game runs", fresh=False)
 def crash_commands(s: Scenario) -> None:
     s.require("e_stops_after_end" in counted, "cannot be checked, scenario e aborted before")
     s.check(counted["e_starts"] == 1, f"start command ran {counted['e_starts']} time(s) (game start + restart) instead of once")
@@ -586,13 +586,13 @@ def crash_game_ends(s: Scenario) -> None:
     counted["e3_starts"] = len(traces("start", "game.exe"))
     counted["e3_stops"] = len(traces("stop", "game.exe"))
 
-@scenario("e4", "A game ends while no daemon is running: the next one makes up for the stop command", "README: Restarting or stopping the service while a game runs", fresh=False)
+@scenario("e4", "A game ends while no daemon is running: the next one makes up for the stop command", "docs/service.md: Restarting or stopping the service while a game runs", fresh=False)
 def crash_stop_made_up(s: Scenario) -> None:
     s.require("e3_stops" in counted, "cannot be checked, scenario e3 aborted before")
     s.check(counted["e3_stops"] == 1, f"stop command ran {counted['e3_stops']} time(s) instead of once")
     s.check(counted["e3_starts"] == 1, f"start command ran {counted['e3_starts']} time(s) instead of once")
 
-@scenario("e5", "kill -9: until systemd restarts, 'gamecore status' shows no game of the dead daemon", "README: Commands")
+@scenario("e5", "kill -9: until systemd restarts, 'gamecore status' shows no game of the dead daemon", "docs/commands.md: gamecore status")
 def crash_status(s: Scenario) -> None:
     unit, _ = start_game("exe", EXE)
     wait_applied("game.exe")
@@ -638,12 +638,12 @@ def stop(s: Scenario) -> None:
     s.check(knobs() == BASE, f"3 s after stop the knobs are at {knobs()} instead of {BASE}")
     counted["f_stops"] = len(traces("stop", "game.exe"))
 
-@scenario("f2", "systemctl stop while a game is running: no stop command", "README: Restarting or stopping the service while a game runs", fresh=False)
+@scenario("f2", "systemctl stop while a game is running: no stop command", "docs/service.md: Restarting or stopping the service while a game runs", fresh=False)
 def stop_commands(s: Scenario) -> None:
     s.require("f_stops" in counted, "cannot be checked, scenario f aborted before")
     s.check(counted["f_stops"] == 0, f"the stop command ran when the service was stopped ({counted['f_stops']} trace(s))")
 
-@scenario("f3", "systemctl stop and a later start while a game is running: taken over as after a restart", "README: Restarting or stopping the service while a game runs")
+@scenario("f3", "systemctl stop and a later start while a game is running: taken over as after a restart", "docs/service.md: Restarting or stopping the service while a game runs")
 def stop_and_start(s: Scenario) -> None:
     unit, pid = start_game("exe", EXE)
     wait_applied("game.exe")
@@ -758,7 +758,7 @@ def command_unchanged(s: Scenario) -> None:
     end_game(unit)
     wait_restored()
 
-@scenario("i", "Commands run outside the service and survive its restart", "README: Where start and stop commands run")
+@scenario("i", "Commands run outside the service and survive its restart", "docs/service.md: Where start and stop commands run")
 def commands_outside(s: Scenario) -> None:
     unit, pid = start_game("exe", EXE_LONGRUN)
     wait_for("start command of longrun.exe is running", lambda: machine.execute(f"test -s {TRACES}/longrun-start.pid")[0] == 0)
@@ -792,7 +792,7 @@ def commands_outside(s: Scenario) -> None:
 
 # --- Regex profiles and the Wine template -------------------------------------------------------
 
-@scenario("j", "A game only a regex profile recognises: profile from [default] and the regex, the status says why", "README: Regex profiles")
+@scenario("j", "A game only a regex profile recognises: profile from [default] and the regex, the status says why", "docs/configuration.md: Regex profiles")
 def regex_profile(s: Scenario) -> None:
     # No entry in [games]. Two regex profiles match: regex-games (priority 10,
     # performance = false) and the template's catch-all wine-games (priority 0).
@@ -827,7 +827,7 @@ def regex_profile(s: Scenario) -> None:
     wait_restored()
     count_traces(s, "stop", key, 1, "after the game ended")
 
-@scenario("k1", "Wine template: a Windows program without an entry is a game and gets [default]", "README: Wine and Proton games outside Steam")
+@scenario("k1", "Wine template: a Windows program without an entry is a game and gets [default]", "docs/games.md: Wine and Proton games outside Steam")
 def wine_game(s: Scenario) -> None:
     unit, pid = start_game("exe", r"C:\Program Files\Adventure\Adventure.exe")
     wait_applied("adventure.exe")
@@ -840,7 +840,7 @@ def wine_game(s: Scenario) -> None:
     end_game(unit)
     wait_restored()
 
-@scenario("k2", "Wine template: launchers, Wine's own programs and the .exe of a Steam game (also from a drive's root) are no games", "README: Wine and Proton games outside Steam")
+@scenario("k2", "Wine template: launchers, Wine's own programs and the .exe of a Steam game (also from a drive's root) are no games", "docs/games.md: Wine and Proton games outside Steam")
 def wine_exceptions(s: Scenario) -> None:
     cases = [
         ("battle.net.exe", "wine-launchers", r"C:\Program Files (x86)\Battle.net\Battle.net.exe"),
@@ -911,7 +911,7 @@ def after_the_change(s: Scenario, unit: str) -> None:
         )
 
 
-@scenario("l1", "Reloading the configuration while a game is running: only what changed, no commands, no restart", "README: Commands (reload)")
+@scenario("l1", "Reloading the configuration while a game is running: only what changed, no commands, no restart", "docs/service.md: Reloading the configuration")
 def reload(s: Scenario) -> None:
     unit, _ = start_game("exe", EXE)
     wait_applied("game.exe")
@@ -925,7 +925,7 @@ def reload(s: Scenario) -> None:
     s.check(touched == [], f"split_lock_mitigate was written although it did not change: {touched}")
     after_the_change(s, unit)
 
-@scenario("l2", "NixOS switch (switch-to-configuration) while a game is running: the new profile applies, no commands", "README: Commands (reload)")
+@scenario("l2", "NixOS switch (switch-to-configuration) while a game is running: the new profile applies, no commands", "docs/service.md: Reloading the configuration")
 def nixos_switch(s: Scenario) -> None:
     unit, _ = start_game("exe", EXE)
     wait_applied("game.exe")
@@ -944,7 +944,7 @@ def nixos_switch(s: Scenario) -> None:
     counted["l2_split_written"] = len(written(journal_since(cursor), "split_lock_mitigate"))
     after_the_change(s, unit)
 
-@scenario("l3", "NixOS switch while a game is running: the daemon reloads instead of restarting, what did not change stays", "README: Commands (reload)", fresh=False)
+@scenario("l3", "NixOS switch while a game is running: the daemon reloads instead of restarting, what did not change stays", "docs/service.md: Reloading the configuration", fresh=False)
 def nixos_switch_without_restart(s: Scenario) -> None:
     s.require("l2_split_written" in counted, "cannot be checked, scenario l2 aborted before")
     s.check(counted["l2_restarted"] == 0, "the switch restarted the daemon (restartTriggers) instead of having it reload")
@@ -953,7 +953,7 @@ def nixos_switch_without_restart(s: Scenario) -> None:
         f"split_lock_mitigate was written {counted['l2_split_written']} time(s) although it did not change",
     )
 
-@scenario("l4", "Reload: a program becomes a game (start command runs), a game is none any more (no stop command)", "README: Commands (reload)")
+@scenario("l4", "Reload: a program becomes a game (start command runs), a game is none any more (no stop command)", "docs/service.md: Reloading the configuration")
 def reload_other_games(s: Scenario) -> None:
     steam, _ = start_game("steam", "777")
     wait_applied("777")
@@ -981,7 +981,7 @@ def reload_other_games(s: Scenario) -> None:
 
 # --- Two games at once --------------------------------------------------------------------------
 
-@scenario("m", "Two games at once: merged, and each setting goes back with the last game that wanted it", "README: Three kinds of profile, one rule")
+@scenario("m", "Two games at once: merged, and each setting goes back with the last game that wanted it", "docs/configuration.md: Three kinds of profile, one rule")
 def two_games(s: Scenario) -> None:
     # frugal.exe only wants the split-lock mitigation off, game.exe the power profile as well
     frugal, _ = start_game("exe", r"C:\Game\Frugal.exe")
@@ -1041,7 +1041,7 @@ def names_forced(text: str) -> bool:
     return "forc" in text.lower()
 
 
-@scenario("n", "Without force_settings: a setting without effect here is not written, status, hardware and check name the reason", "README: What fits your CPU", configuration="unforced")
+@scenario("n", "Without force_settings: a setting without effect here is not written, status, hardware and check name the reason", "docs/hardware.md", configuration="unforced")
 def without_effect(s: Scenario) -> None:
     info = split_lock_according_to_detection(s)
     reason = info["reason"]
@@ -1089,7 +1089,12 @@ def without_effect(s: Scenario) -> None:
     )
     notes = [z for z in machine.succeed("gamecore check 2>&1").splitlines() if "disable_split_lock" in z]
     s.check(
-        any("has no effect on this machine and is not written here" in z for z in notes),
+        # set by the built-in default alone it shares one note with the other such defaults
+        any(
+            "has no effect on this machine and is not written here" in z
+            or ("built-in default" in z and "nothing on this machine" in z and "not written here" in z)
+            for z in notes
+        ),
         f"'gamecore check' does not give the note on the setting without effect: {notes}",
     )
 
@@ -1100,7 +1105,7 @@ def without_effect(s: Scenario) -> None:
         "split_lock_mitigate was written when the game ended",
     )
 
-@scenario("o", "force_settings: the forced setting is written, and status, hardware and check say that it is forced", "README: force_settings")
+@scenario("o", "force_settings: the forced setting is written, and status, hardware and check say that it is forced", "docs/hardware.md: Forcing a setting")
 def forced(s: Scenario) -> None:
     info = split_lock_according_to_detection(s)
     s.check(info.get("forced") is True, f"'gamecore hardware --json' does not call split_lock_mitigate forced: {info}")
@@ -1127,7 +1132,7 @@ def forced(s: Scenario) -> None:
     end_game(unit)
     wait_restored()
 
-@scenario("p", "force_settings is dropped on reload while a game is running: the setting goes back, nothing else changes", "README: Commands (reload), force_settings")
+@scenario("p", "force_settings is dropped on reload while a game is running: the setting goes back, nothing else changes", "docs/service.md: Reloading the configuration; docs/hardware.md: Forcing a setting")
 def forcing_dropped(s: Scenario) -> None:
     split_lock_according_to_detection(s)
     unit, _ = start_game("exe", EXE)
@@ -1154,7 +1159,7 @@ def forcing_dropped(s: Scenario) -> None:
 # --- Advice -------------------------------------------------------------------------------------
 
 
-@scenario("q", "Advice: read-only checks as the user who asks, a NixOS remedy, hiding per user; the service is untouched", "README: Optimisation advice", fresh=False)
+@scenario("q", "Advice: read-only checks as the user who asks, a NixOS remedy, hiding per user; the service is untouched", "docs/advice.md", fresh=False)
 def advice(s: Scenario) -> None:
     before, pid = knobs(), main_pid()
     cursor = journal_cursor()
@@ -1163,7 +1168,9 @@ def advice(s: Scenario) -> None:
     tips = {tip["id"]: tip for tip in found["tips"]}
     machine.log(f"q: outcomes in the VM: { {id: tip['outcome'] for id, tip in tips.items()} }")
     expected = ["ntsync", "fd-limit", "max-map-count", "cpufreq-driver", "nvidia-modeset",
-                "resizable-bar", "competitors", "background-load"]
+                "resizable-bar", "competitors", "background-load", "battery"]
+    # the package is built without the feature measure: no tips about measuring (the system
+    # test measure has them)
     s.require(list(tips) == expected, f"tips {list(tips)} instead of {expected}")
     for id, tip in tips.items():
         s.check(tip["sources"] and all(source["url"].startswith("https://") for source in tip["sources"]),
@@ -1175,6 +1182,8 @@ def advice(s: Scenario) -> None:
             s.check("sudo" not in copy and "/etc/" not in copy, f"{id}: a command on NixOS: {copy!r}")
     # NixOS sets vm.max_map_count to 1048576 by default
     s.check(tips["max-map-count"]["outcome"] == "fine", f"max-map-count: {tips['max-map-count']}")
+    # the VM has no battery
+    s.check(tips["battery"]["outcome"] == "not-applicable", f"battery: {tips['battery']}")
 
     # hiding is the user's own: a file in their home, nothing anywhere else
     machine.succeed("su alice -c 'gamecore advice hide max-map-count'")

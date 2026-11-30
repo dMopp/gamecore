@@ -229,6 +229,7 @@ mod tests {
             gid: 100,
             home: PathBuf::from("/home/ada"),
             groups: vec![100],
+            shell: PathBuf::from("/bin/bash"),
         }
     }
 

@@ -1,0 +1,4 @@
+NAME=NixOS
+ID=nixos
+PRETTY_NAME="NixOS 27.05 (Axolotl)"
+VERSION_ID="27.05"

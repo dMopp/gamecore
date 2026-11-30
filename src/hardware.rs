@@ -16,9 +16,16 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::knobs::{
-    Knob, PowerProfileKnob, ScxKnob, GOVERNOR_ONLY, POWER_PROFILE, SCHED_EXT, SPLIT_LOCK, X3D_MODE,
+    Knob, PowerProfileKnob, ScxKnob, GOVERNOR_ONLY, IDLE_INHIBITOR, POWER_PROFILE, SCHED_EXT,
+    SPLIT_LOCK, X3D_MODE,
 };
-use crate::profile::PowerProfile;
+use crate::profile::{PowerProfile, ScxMode};
+use crate::tasks::{CoreSets, CpuList, IO_PRIORITY, NICE, PIN_CORES};
+use crate::weight::CPU_WEIGHT;
+
+/// Pausing systemd units (the free settings of the table `units`): whether systemd can freeze
+/// and stop them here. Not a knob of its own; every unit is one.
+pub const UNITS: &str = "units";
 
 /// The kernel release that brought the driver `amd_x3d_vcache`
 /// (Documentation/ABI/testing/sysfs-bus-platform-drivers-amd_x3d_vcache: "KernelVersion: 6.13").
@@ -51,6 +58,84 @@ pub struct Hardware {
     pub cpu: Cpu,
     /// By the name of the setting, as in `gamecore status`.
     pub settings: BTreeMap<String, Setting>,
+    /// Mains or battery, on a machine with a battery; None on one without.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power: Option<Power>,
+}
+
+/// Where a machine with a battery takes its power from (`/sys/class/power_supply`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Power {
+    pub on_battery: bool,
+    pub batteries: Vec<Battery>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Battery {
+    /// As the kernel names it, e.g. "BAT0".
+    pub name: String,
+    /// Charge in percent, where the battery says.
+    pub capacity: Option<u8>,
+    /// "Charging", "Discharging", "Not charging", "Full" or "Unknown".
+    pub status: Option<String>,
+}
+
+impl Power {
+    /// "on battery (BAT0 47 %)".
+    pub fn describe(&self) -> String {
+        let batteries: Vec<String> = self
+            .batteries
+            .iter()
+            .map(|battery| match battery.capacity {
+                Some(capacity) => format!("{} {capacity} %", battery.name),
+                None => battery.name.clone(),
+            })
+            .collect();
+        let source = if self.on_battery {
+            "on battery"
+        } else {
+            "on AC"
+        };
+        format!("{source} ({})", batteries.join(", "))
+    }
+}
+
+/// The power supplies below `sys` (kernel ABI: sysfs-class-power). None without a battery of
+/// the machine itself; a battery with `scope` "Device" belongs to a mouse or a headset. On
+/// battery: no mains or USB supply is online, and where none is listed, a battery discharges.
+pub fn power_supply(sys: &Path) -> Option<Power> {
+    let class = sys.join("class/power_supply");
+    let read = |name: &str, file: &str| read_trimmed(class.join(name).join(file));
+    let mut batteries = Vec::new();
+    let mut supplies = Vec::new();
+    for name in entries(&class) {
+        match read(&name, "type").as_deref() {
+            Some("Battery") if read(&name, "scope").as_deref() != Some("Device") => {
+                batteries.push(Battery {
+                    capacity: read(&name, "capacity").and_then(|c| c.parse().ok()),
+                    status: read(&name, "status"),
+                    name,
+                });
+            }
+            Some("Mains" | "USB") => supplies.push(read(&name, "online").as_deref() == Some("1")),
+            _ => {}
+        }
+    }
+    if batteries.is_empty() {
+        return None;
+    }
+    batteries.sort_by(|a, b| a.name.cmp(&b.name));
+    let on_battery = if supplies.is_empty() {
+        batteries
+            .iter()
+            .any(|battery| battery.status.as_deref() == Some("Discharging"))
+    } else {
+        !supplies.contains(&true)
+    };
+    Some(Power {
+        on_battery,
+        batteries,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -72,6 +157,8 @@ pub struct Cpu {
     pub split_lock_detect: bool,
     /// CPU flag `bus_lock_detect`: bus locks raise #DB, which the kernel only warns about.
     pub bus_lock_detect: bool,
+    /// The CPUs that are online, as the kernel lists them; empty where that cannot be read.
+    pub online: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -151,6 +238,10 @@ pub struct Setting {
     /// find (not in the PATH of its unit). They are not offered. None: no such list.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub not_installed: Option<Vec<String>>,
+    /// For `pin_cores`: the CPUs each named choice of `values` stands for on this machine
+    /// (`"cache"`: `"0-7,16-23"`). None: no such list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sets: Option<BTreeMap<String, String>>,
 }
 
 /// What scx_loader offers: the schedulers it lists (`SupportedSchedulers`) whose program it
@@ -174,6 +265,7 @@ impl Setting {
             values: None,
             modes: None,
             not_installed: None,
+            sets: None,
         }
     }
 
@@ -227,8 +319,21 @@ pub fn detect_system() -> Hardware {
             .profiles()
             .unwrap_or_else(|| PowerProfile::NAMES.map(String::from).to_vec())
     });
+    let roots = Roots::system();
+    let mut found = detect_with(&roots, profiles, scx_offer());
+    let logind = crate::idle::logind_idle_action(&["busctl", "--system"]);
+    found.settings.insert(
+        IDLE_INHIBITOR.to_string(),
+        idle_setting(&roots, Some(logind), true),
+    );
+    found
+}
+
+/// What scx_loader offers on this machine right now, read from it and from the PATH of its
+/// unit; None: it does not answer on the system bus.
+pub fn scx_offer() -> Option<ScxOffer> {
     let mut scx = ScxKnob::default();
-    let offer = scx.loader().ok().map(|loader| {
+    scx.loader().ok().map(|loader| {
         let installed = scx.installed(&loader.schedulers);
         let not_installed = loader
             .schedulers
@@ -251,8 +356,126 @@ pub fn detect_system() -> Hardware {
             modes,
             not_installed,
         }
-    });
-    detect_with(&Roots::system(), profiles, offer)
+    })
+}
+
+/// Reads what scx_loader offers (`scx_offer` on this machine).
+pub type LookScx = Box<dyn FnMut() -> Option<ScxOffer>>;
+
+/// The sched_ext setting of a [`Hardware`] read again where it is older than [`ScxFresh::MAX_AGE`]:
+/// what scx_loader offers changes without the daemon being told (scx_loader restarted with
+/// another configuration, schedulers installed), and the socket answers with the offer of now.
+/// A few seconds old is fresh enough, so that a window that asks again and again does not
+/// ask scx_loader each time.
+pub struct ScxFresh {
+    /// When the offer at hand was read; None: never, read it at the next look.
+    read: Option<std::time::Instant>,
+    /// How it is read, and where /sys is; None: never again (the offer stays as it is).
+    look: Option<(LookScx, Roots)>,
+}
+
+impl ScxFresh {
+    pub const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// This machine's scx_loader; the hardware at hand was just read.
+    pub fn system(now: std::time::Instant) -> ScxFresh {
+        ScxFresh {
+            read: Some(now),
+            look: Some((Box::new(scx_offer), Roots::system())),
+        }
+    }
+
+    /// An offer that never changes (tests).
+    #[cfg(test)]
+    pub fn never() -> ScxFresh {
+        ScxFresh {
+            read: None,
+            look: None,
+        }
+    }
+
+    /// Read by `look`, below `roots` (tests); the first look reads.
+    #[cfg(test)]
+    pub fn with(look: LookScx, roots: Roots) -> ScxFresh {
+        ScxFresh {
+            read: None,
+            look: Some((look, roots)),
+        }
+    }
+
+    /// Read again at the next look (tests).
+    #[cfg(test)]
+    pub fn expire(&mut self) {
+        self.read = None;
+    }
+
+    /// The whole hardware was just read.
+    pub fn seen(&mut self, now: std::time::Instant) {
+        self.read = Some(now);
+    }
+
+    /// `hardware` with the offer of now: read again where the one at hand is older than
+    /// `MAX_AGE`. What the configuration forces stays. Returns what changed, for the log.
+    pub fn refresh(&mut self, hardware: &mut Hardware, now: std::time::Instant) -> Vec<String> {
+        let Some((look, roots)) = &mut self.look else {
+            return Vec::new();
+        };
+        if self
+            .read
+            .is_some_and(|read| now.saturating_duration_since(read) < Self::MAX_AGE)
+        {
+            return Vec::new();
+        }
+        self.read = Some(now);
+        let mut setting = scx_setting(roots, look());
+        let before = hardware.clone();
+        if let Some(old) = hardware.settings.get(SCHED_EXT) {
+            setting.forced = old.forced;
+        }
+        let offer = |setting: Option<&Setting>| {
+            setting.map(|setting| (setting.values.clone(), setting.modes.clone()))
+        };
+        let changed = offer(before.settings.get(SCHED_EXT)) != offer(Some(&setting));
+        hardware.settings.insert(SCHED_EXT.to_string(), setting);
+        let mut changes = hardware.changes_since(&before);
+        if changed && changes.is_empty() {
+            changes.push(format!(
+                "{SCHED_EXT}: scx_loader offers now {}",
+                scx_offered(&hardware.settings[SCHED_EXT])
+            ));
+        }
+        changes
+    }
+}
+
+/// The schedulers of the sched_ext setting with their modes besides auto, for the log:
+/// `scx_lavd (gaming, powersave), scx_rusty`.
+fn scx_offered(setting: &Setting) -> String {
+    let modes = setting.modes.clone().unwrap_or_default();
+    let names: Vec<String> = setting
+        .values
+        .iter()
+        .flatten()
+        .map(|name| {
+            let own: Vec<&str> = modes
+                .get(name)
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .filter(|mode| *mode != "auto")
+                .collect();
+            if own.is_empty() {
+                name.clone()
+            } else {
+                format!("{name} ({})", own.join(", "))
+            }
+        })
+        .collect();
+    if names.is_empty() {
+        "nothing".to_string()
+    } else {
+        names.join(", ")
+    }
 }
 
 /// The machine below `roots`. `power_profiles`: the profiles power-profiles-daemon offers
@@ -268,19 +491,154 @@ pub fn detect_with(
     power_profiles: Option<Vec<String>>,
     scx: Option<ScxOffer>,
 ) -> Hardware {
+    detect_asking(roots, power_profiles, scx, true)
+}
+
+/// A captured tree (`--root`): its files, and nothing from the bus, which belongs to the
+/// machine this runs on. What depends on a service there says that it was not asked.
+pub fn detect_tree(roots: &Roots) -> Hardware {
+    detect_asking(roots, None, None, false)
+}
+
+fn detect_asking(
+    roots: &Roots,
+    power_profiles: Option<Vec<String>>,
+    scx: Option<ScxOffer>,
+    asked: bool,
+) -> Hardware {
     let cpu = read_cpu(roots);
     let mut settings = BTreeMap::new();
     settings.insert(X3D_MODE.to_string(), x3d_setting(roots, &cpu));
     settings.insert(SPLIT_LOCK.to_string(), split_lock_setting(roots, &cpu));
-    settings.insert(
-        POWER_PROFILE.to_string(),
-        power_setting(roots, power_profiles),
-    );
-    settings.insert(SCHED_EXT.to_string(), scx_setting(roots, scx));
-    Hardware { cpu, settings }
+    let mut power = power_setting(roots, power_profiles);
+    let mut scx = scx_setting(roots, scx);
+    if !asked {
+        not_asked(&mut power, "power-profiles-daemon");
+        not_asked(&mut scx, "scx_loader");
+    }
+    settings.insert(POWER_PROFILE.to_string(), power);
+    settings.insert(SCHED_EXT.to_string(), scx);
+    settings.insert(IDLE_INHIBITOR.to_string(), idle_setting(roots, None, asked));
+    settings.insert(UNITS.to_string(), units_setting(roots));
+    settings.insert(NICE.to_string(), nice_setting(roots));
+    settings.insert(IO_PRIORITY.to_string(), io_setting(roots));
+    settings.insert(CPU_WEIGHT.to_string(), weight_setting(roots));
+    let mut hardware = Hardware {
+        cpu,
+        settings,
+        power: power_supply(&roots.sys),
+    };
+    let pin = pin_setting(&hardware.core_sets());
+    hardware.settings.insert(PIN_CORES.to_string(), pin);
+    hardware
 }
 
+/// The reason of a setting found without asking `service` on the bus: where it says that the
+/// service is not there, it says instead that nobody asked.
+fn not_asked(setting: &mut Setting, service: &str) {
+    let unasked = format!("{service} is not asked for a captured tree");
+    let reason = &setting.reason;
+    setting.reason = if reason == GOVERNOR_ONLY {
+        format!(
+            "{unasked}; without it the CPU governor is switched, and that can only do \
+             \"performance\""
+        )
+    } else if reason == &format!("{service} does not answer on the system bus") {
+        unasked
+    } else if let Some(rest) = reason.strip_prefix(&format!("no {service}, and ")) {
+        format!("{unasked}, and {rest}")
+    } else if reason == &format!("neither {service} nor a CPU frequency driver is there") {
+        format!("{unasked}, and there is no CPU frequency driver")
+    } else {
+        return;
+    };
+}
+
+/// logind's idle inhibitor: whether the idle services running now honour it
+/// (`idle::judge`). `logind`: None where the bus was not asked; Some(None) where logind does
+/// not answer, which leaves nobody to hold the lock. `live`: false for a captured tree, whose
+/// users are not this machine's.
+fn idle_setting(roots: &Roots, logind: Option<Option<String>>, live: bool) -> Setting {
+    let setting = |state, reason: &str| Setting::new("inhibit_idle", state, reason);
+    if let Some(None) = logind {
+        return setting(
+            State::NotApplicable,
+            "systemd-logind does not answer on the system bus; it is what holds the inhibitor",
+        );
+    }
+    let home = |uid| {
+        live.then(|| crate::user::lookup(uid).map(|user| user.home))
+            .flatten()
+    };
+    let found = crate::idle::services(&roots.proc, &home);
+    let (state, reason, hint) = crate::idle::judge(&found, logind.flatten().as_deref());
+    if !live && found.is_empty() {
+        let reason = "the idle services of the sessions and systemd-logind are not asked for a \
+                      captured tree";
+        return setting(state, reason);
+    }
+    let mut setting = setting(state, &reason);
+    setting.hint = hint;
+    setting
+}
+
+/// Pausing units: systemd has to be the service manager, and freezing needs cgroup v2.
+fn units_setting(roots: &Roots) -> Setting {
+    // a captured tree without process 1 cannot tell; the service runs under systemd
+    let systemd = read_trimmed(roots.proc.join("1/comm")).is_none_or(|comm| comm == "systemd");
+    let (freezes, reason) = crate::units::freezing(&roots.sys, systemd);
+    let state = if systemd {
+        State::Applicable
+    } else {
+        State::NotApplicable
+    };
+    let setting = Setting::new(UNITS, state, reason);
+    if systemd && !freezes {
+        setting.hint(
+            "use \"stopped\" for units, or boot with the unified hierarchy \
+             (systemd.unified_cgroup_hierarchy=1)",
+        )
+    } else {
+        setting
+    }
+}
+
+/// Who asks for a setting when no profile does, as `gamecore check` names it.
+pub const BUILT_IN: &str = "the built-in default";
+
 impl Hardware {
+    /// The CPU sets `pin_cores` can name on this machine: the cores with the larger L3 cache
+    /// where the caches differ in size (whoever made the processor), the performance cores of
+    /// a hybrid processor, and the CPUs that are online.
+    pub fn core_sets(&self) -> CoreSets {
+        let caches = &self.cpu.l3_caches;
+        let cache = match caches.iter().map(|cache| cache.size_kb).max() {
+            None => Err("the L3 caches of this machine cannot be read".to_string()),
+            Some(_) if caches.iter().all(|c| c.size_kb == caches[0].size_kb) => Err(
+                "every L3 cache of this processor has the same size, so no core has a larger one"
+                    .to_string(),
+            ),
+            Some(largest) => Ok(CpuList::union(
+                caches
+                    .iter()
+                    .filter(|cache| cache.size_kb == largest)
+                    .filter_map(|cache| cache.cpus.parse().ok()),
+            )),
+        };
+        let performance = match &self.cpu.hybrid {
+            Some(hybrid) => hybrid
+                .performance_cpus
+                .parse()
+                .map_err(|error| format!("the list of performance cores cannot be read: {error}")),
+            None => Err("this processor has no performance and efficiency cores".to_string()),
+        };
+        CoreSets {
+            cache,
+            performance,
+            online: self.cpu.online.parse().ok(),
+        }
+    }
+
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
@@ -288,9 +646,13 @@ impl Hardware {
     /// The settings that are there but do nothing on this machine. The daemon does not write
     /// them. (A setting that is not applicable needs no such list: it cannot be read, and what
     /// cannot be read is skipped anyway - and picked up as soon as it appears.)
+    ///
+    /// The idle inhibitor is not among them: whether it does anything depends on the idle
+    /// service of the user's session, which its knob looks at when a game starts to want it.
     pub fn without_effect(&self) -> BTreeSet<String> {
         self.settings
             .iter()
+            .filter(|(name, _)| name.as_str() != IDLE_INHIBITOR)
             .filter(|(_, setting)| setting.state == State::NoEffect && !setting.written())
             .map(|(name, _)| name.clone())
             .collect()
@@ -384,6 +746,9 @@ impl Hardware {
                 out.push('\n');
             }
         }
+        if let Some(power) = &self.power {
+            out.push_str(&format!("Power:    {}\n", power.describe()));
+        }
         out.push_str("\nSettings:\n");
         for (name, setting) in &self.settings {
             out.push_str(&format!(
@@ -401,6 +766,9 @@ impl Hardware {
                     "",
                     values.join(", ")
                 ));
+            }
+            for (name, cpus) in setting.sets.iter().flatten() {
+                out.push_str(&format!("  {:<22} {:<15} -> {name}: CPUs {cpus}\n", "", ""));
             }
             let own: Vec<String> = setting
                 .modes
@@ -452,6 +820,8 @@ impl Hardware {
     /// that set it. Notes, never errors: one configuration is shared between machines.
     pub fn notes(&self, used: &BTreeMap<&str, Vec<String>>) -> Vec<String> {
         let mut notes = Vec::new();
+        // settings only the built-in default asks for: one note for them all, as nobody wrote them
+        let mut built_in = Vec::new();
         for (name, setting) in &self.settings {
             // what force_settings does here, whether or not a profile uses the setting
             match (setting.forced, setting.state) {
@@ -475,6 +845,10 @@ impl Hardware {
                 State::NoEffect => "has no effect on this machine and is not written here",
                 State::NotApplicable => "is not applicable on this machine and is skipped here",
             };
+            if profiles.len() == 1 && profiles[0] == BUILT_IN {
+                built_in.push(setting.profile_key.as_str());
+                continue;
+            }
             let mut who = profiles
                 .iter()
                 .take(4)
@@ -488,6 +862,19 @@ impl Hardware {
                 "note: {} (set by {who}) {what}: {}",
                 setting.profile_key,
                 setting.explain()
+            ));
+        }
+        if !built_in.is_empty() {
+            let (them, they) = if built_in.len() == 1 {
+                ("default", "does")
+            } else {
+                ("defaults", "do")
+            };
+            notes.push(format!(
+                "note: the built-in {them} {} {they} nothing on this machine and {} not written \
+                 here; 'gamecore hardware' says why",
+                built_in.join(" and "),
+                if built_in.len() == 1 { "is" } else { "are" }
             ));
         }
         notes
@@ -540,10 +927,50 @@ impl Hardware {
 }
 
 impl Hardware {
-    /// What `gamecore check` says about modes profiles ask for that scx_loader has no
-    /// arguments of its own for with the scheduler they go with. The value is set all the same:
-    /// scx_loader then runs the scheduler with its own defaults. `wanted`: per (scheduler,
-    /// mode), the profiles that ask for it.
+    /// What `gamecore check` says about `pin_cores` values this machine cannot take: a named
+    /// choice it lacks, or CPUs that are not online. `wanted`: per value, the profiles that ask
+    /// for it. Notes like those of [`Hardware::notes`].
+    pub fn pin_notes(&self, wanted: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+        let cores = self.core_sets();
+        wanted
+            .iter()
+            .filter(|(_, profiles)| !profiles.is_empty())
+            .filter_map(|(value, profiles)| {
+                let reason = cores.resolve(value).err()?;
+                Some(format!(
+                    "note: pin_cores = \"{value}\" (set by {}) is skipped on this machine: {reason}",
+                    who(profiles)
+                ))
+            })
+            .collect()
+    }
+}
+
+impl Hardware {
+    /// Why `mode` is no mode of `scheduler` here: scx_loader has no arguments of its own for
+    /// it with that scheduler, which would run as in auto. None: it is one, or nothing is
+    /// known about the scheduler's modes (not offered here, scx_loader not answering).
+    pub fn scx_mode_unfit(&self, scheduler: &str, mode: ScxMode) -> Option<String> {
+        let modes = self
+            .settings
+            .get(SCHED_EXT)?
+            .modes
+            .as_ref()?
+            .get(scheduler)?;
+        (mode != ScxMode::Auto && !modes.iter().any(|own| own == mode.key())).then(|| {
+            format!(
+                "scx_mode = \"{}\" is not a mode of {scheduler}: scx_loader has only {} for it \
+                 on this machine",
+                mode.key(),
+                modes.join(", ")
+            )
+        })
+    }
+
+    /// What `gamecore check` says about modes profiles ask for that are no mode of the
+    /// scheduler they go with: scx_loader has no arguments of its own for them. The daemon
+    /// runs the scheduler in auto then; the file stays valid, as it may serve several machines.
+    /// `wanted`: per (scheduler, mode), the profiles that ask for it.
     pub fn mode_notes(&self, wanted: &BTreeMap<(String, String), Vec<String>>) -> Vec<String> {
         let Some(setting) = self.settings.get(SCHED_EXT).filter(|s| s.written()) else {
             return Vec::new();
@@ -561,8 +988,8 @@ impl Hardware {
             .map(|((scheduler, mode), profiles)| {
                 format!(
                     "note: scx_mode = \"{mode}\" with scx_scheduler = \"{scheduler}\" (set by {}) \
-                     is set, but scx_loader has no arguments of its own for that mode: \
-                     {scheduler} runs with its own defaults, as in auto",
+                     is not a mode of {scheduler} in scx_loader on this machine: {scheduler} \
+                     runs in auto here",
                     who(profiles)
                 )
             })
@@ -704,6 +1131,7 @@ fn read_cpu(roots: &Roots) -> Cpu {
         hybrid: read_hybrid(roots),
         split_lock_detect: has_flag("split_lock_detect"),
         bus_lock_detect: has_flag("bus_lock_detect"),
+        online: read_trimmed(roots.sys.join("devices/system/cpu/online")).unwrap_or_default(),
     }
 }
 
@@ -872,6 +1300,189 @@ fn split_lock_setting(roots: &Roots, cpu: &Cpu) -> Setting {
     }
 }
 
+/// The CPU priority (`nice`) of a game's threads. It always orders them against what shares
+/// their group; how far that reaches depends on how the kernel groups processes
+/// (docs/hardware.md, "nice"):
+///
+/// * the cgroup `cpu` controller is on (systemd turns it on for the user sessions): processes
+///   share the CPU by cgroup first, by nice only within one;
+/// * else, with `kernel.sched_autogroup_enabled = 1`, by session (autogroup) first - a group
+///   GameCore does not set, so nice does little and counts as no effect;
+/// * else nice orders the game against every other program.
+fn nice_setting(roots: &Roots) -> Setting {
+    let setting = |state, reason: &str| Setting::new("nice", state, reason);
+    // kernel/sched/autogroup.c, task_wants_autogroup: only a task of the root task group
+    // goes into an autogroup, and with the cpu controller on, every user process is in another
+    let cpu_controller = read_trimmed(roots.sys.join("fs/cgroup/cgroup.subtree_control"))
+        .is_some_and(|controllers| controllers.split_whitespace().any(|c| c == "cpu"));
+    let autogroup =
+        read_trimmed(roots.proc.join("sys/kernel/sched_autogroup_enabled")).as_deref() == Some("1");
+    if cpu_controller {
+        setting(
+            State::Applicable,
+            "nice orders the game's threads against the other processes of its cgroup (for a \
+             Steam game: Steam and what Steam starts, such as shader compilation); against \
+             programs in other cgroups the cgroups' CPU weight decides, which cpu_weight sets",
+        )
+    } else if autogroup {
+        setting(
+            State::NoEffect,
+            "the kernel shares the CPU by session first (kernel.sched_autogroup_enabled = 1), \
+             so nice orders the game only against processes of its own session",
+        )
+        .hint(
+            "turn autogroups off (sysctl kernel.sched_autogroup_enabled = 0, or noautogroup on \
+             the kernel command line); GameCore does not set the session's own priority \
+             (/proc/PID/autogroup), and force_settings = [\"nice\"] writes nice anyway",
+        )
+    } else {
+        setting(
+            State::Applicable,
+            "nice orders the game's threads against every other program",
+        )
+    }
+}
+
+/// The CPU weight of the game's systemd unit (`cpu_weight`): systemd has to run the machine
+/// (`/proc/1/comm`), and the cgroup `cpu` controller has to be there (cgroup v2,
+/// `/sys/fs/cgroup/cgroup.controllers`); systemd turns it on where a unit has a weight.
+fn weight_setting(roots: &Roots) -> Setting {
+    let setting = |state, reason: &str| Setting::new("cpu_weight", state, reason);
+    if read_trimmed(roots.proc.join("1/comm")).as_deref() != Some("systemd") {
+        return setting(
+            State::NotApplicable,
+            "the machine does not run systemd, which owns the CPU weight of a unit",
+        );
+    }
+    let controllers = read_trimmed(roots.sys.join("fs/cgroup/cgroup.controllers"));
+    if !controllers.is_some_and(|list| list.split_whitespace().any(|c| c == "cpu")) {
+        return setting(
+            State::NotApplicable,
+            "the kernel offers no cgroup cpu controller in the unified hierarchy (cgroup v2)",
+        )
+        .hint("boot with the unified cgroup hierarchy (systemd's default since version 247)");
+    }
+    setting(
+        State::Applicable,
+        "systemd sets the CPU weight of the unit the game runs in (CPUWeight=); that unit is \
+         often more than the game - for a Steam game Steam's scope, with Steam and all its \
+         games - and all of it gets the weight",
+    )
+}
+
+/// Block devices that are no disks of their own: they have no I/O scheduler that matters.
+const NO_DISK: [&str; 7] = ["loop", "ram", "zram", "dm-", "md", "nbd", "sr"];
+
+/// The I/O priority (`io_priority`) of a game's threads: only an I/O scheduler that honours
+/// it does anything with it - bfq (class and level) and mq-deadline (the class only), not
+/// none or kyber (block/bfq-iosched.c, block/mq-deadline.c `ioprio_class_to_prio`).
+fn io_setting(roots: &Roots) -> Setting {
+    let setting = |state, reason: String| Setting::new("io_priority", state, reason);
+    let block = roots.sys.join("block");
+    let mut by_scheduler: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for disk in entries(&block) {
+        if NO_DISK.iter().any(|prefix| disk.starts_with(prefix)) {
+            continue;
+        }
+        let Some(line) = read_trimmed(block.join(&disk).join("queue/scheduler")) else {
+            continue;
+        };
+        // "[none] mq-deadline kyber": the one in brackets is in use
+        let chosen = line
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix('[')?.strip_suffix(']'))
+            .unwrap_or(line.as_str());
+        by_scheduler
+            .entry(chosen.to_string())
+            .or_default()
+            .push(disk);
+    }
+    for disks in by_scheduler.values_mut() {
+        disks.sort();
+    }
+    let on = |scheduler: &str| by_scheduler.get(scheduler).map(|disks| disks.join(", "));
+    let others = |except: &[&str]| -> String {
+        let rest: Vec<String> = by_scheduler
+            .iter()
+            .filter(|(scheduler, _)| !except.contains(&scheduler.as_str()))
+            .map(|(scheduler, disks)| format!("{} ({scheduler})", disks.join(", ")))
+            .collect();
+        if rest.is_empty() {
+            String::new()
+        } else {
+            format!("; not on {}, whose scheduler ignores it", rest.join(", "))
+        }
+    };
+    let hint = "switch the disk the games are on to the bfq scheduler (kernel option \
+                CONFIG_IOSCHED_BFQ), for example with a udev rule: ACTION==\"add|change\", \
+                KERNEL==\"nvme[0-9]*n[0-9]*\", ATTR{queue/scheduler}=\"bfq\"; GameCore looks \
+                again when it is reloaded";
+    if let Some(disks) = on("bfq") {
+        let mut found = setting(
+            State::Applicable,
+            format!(
+                "the I/O scheduler bfq on {disks} honours class and level{}",
+                others(&["bfq", "mq-deadline"])
+            ),
+        );
+        if let Some(deadline) = on("mq-deadline") {
+            found.reason.push_str(&format!(
+                "; mq-deadline on {deadline} honours the class but not the level"
+            ));
+        }
+        return found;
+    }
+    if let Some(disks) = on("mq-deadline") {
+        return setting(
+            State::Applicable,
+            format!(
+                "the I/O scheduler mq-deadline on {disks} honours the class (realtime, \
+                 best-effort, idle) but not the level{}",
+                others(&["mq-deadline"])
+            ),
+        )
+        .hint(hint);
+    }
+    let reason = if by_scheduler.is_empty() {
+        "no disk with an I/O scheduler was found".to_string()
+    } else {
+        let disks: Vec<String> = by_scheduler
+            .iter()
+            .map(|(scheduler, disks)| format!("{} ({scheduler})", disks.join(", ")))
+            .collect();
+        format!(
+            "no disk has an I/O scheduler that honours I/O priorities: {}",
+            disks.join(", ")
+        )
+    };
+    setting(State::NoEffect, reason).hint(hint)
+}
+
+/// Pinning a game to cores (`pin_cores`) works wherever there is more than one core; which
+/// named choices there are depends on the processor.
+fn pin_setting(cores: &CoreSets) -> Setting {
+    let mut named = Vec::new();
+    let mut sets = BTreeMap::new();
+    if let Ok(cpus) = &cores.cache {
+        named.push("cache");
+        sets.insert("cache".to_string(), cpus.to_string());
+    }
+    if let Ok(cpus) = &cores.performance {
+        named.push("p-cores");
+        sets.insert("p-cores".to_string(), cpus.to_string());
+    }
+    let mut setting = Setting::new(
+        "pin_cores",
+        State::Applicable,
+        "the game's threads can be restricted to a set of cores; unlike the cache mode of \
+         x3d_mode, which only ranks the cores, a game pinned to too few cores loses what does \
+         not fit",
+    )
+    .values(&named);
+    setting.sets = Some(sets);
+    setting
+}
+
 fn power_setting(roots: &Roots, power_profiles: Option<Vec<String>>) -> Setting {
     let setting = |state, reason: &str| Setting::new("power_profile", state, reason).values(&[]);
     if let Some(offered) = power_profiles {
@@ -1014,6 +1625,76 @@ mod tests {
     }
 
     #[test]
+    fn the_captured_5800x3d_offers_the_power_profile_only() {
+        let hw = fixture("5800x3d");
+        assert_eq!(hw.cpu.model_name, "AMD Ryzen 7 5800X3D 8-Core Processor");
+        assert_eq!((hw.cpu.family, hw.cpu.model), (Some(25), Some(33)));
+        assert_eq!((hw.cpu.logical_cpus, hw.cpu.kernel.as_str()), (16, "7.3.6"));
+        assert_eq!(
+            hw.cpu.l3_caches,
+            [L3Cache {
+                cpus: "0-15".to_string(),
+                size_kb: 98304
+            }]
+        );
+        assert_eq!((hw.cpu.x3d, &hw.cpu.hybrid), (X3d::AllCores, &None));
+        assert_eq!(state(&hw, X3D_MODE), State::NotApplicable);
+        assert!(hw.settings[X3D_MODE].reason.contains("every core"));
+        // Zen 3 has neither split-lock nor bus-lock detection
+        assert!(!hw.cpu.split_lock_detect && !hw.cpu.bus_lock_detect);
+        assert_eq!(state(&hw, SPLIT_LOCK), State::NoEffect);
+        // amd-pstate-epp offers performance and powersave, so the governor can be switched
+        assert_eq!(state(&hw, POWER_PROFILE), State::Applicable);
+        assert_eq!(
+            hw.settings[POWER_PROFILE].values.as_deref(),
+            Some(&["performance".to_string()][..])
+        );
+        // the kernel has sched_ext; scx_loader is not asked in a test
+        let scx = &hw.settings[SCHED_EXT];
+        assert_eq!(scx.state, State::NotApplicable);
+        assert!(scx.reason.contains("scx_loader"), "{}", scx.reason);
+
+        // as on that machine, with power-profiles-daemon running
+        let names = PowerProfile::NAMES.map(String::from).to_vec();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hardware/5800x3d");
+        let with_daemon = detect(&Roots::under(&root), Some(names.clone()));
+        assert!(with_daemon.settings[POWER_PROFILE]
+            .reason
+            .contains("power-profiles-daemon"));
+        assert_eq!(with_daemon.settings[POWER_PROFILE].values, Some(names));
+
+        // read as a captured tree, neither service is said to be missing: nobody asked them
+        let tree = detect_tree(&Roots::under(&root));
+        assert_eq!(state(&tree, POWER_PROFILE), State::Applicable);
+        assert!(tree.settings[POWER_PROFILE]
+            .reason
+            .starts_with("power-profiles-daemon is not asked for a captured tree; "));
+        assert_eq!(
+            tree.settings[SCHED_EXT].reason,
+            "scx_loader is not asked for a captured tree"
+        );
+        // nor the sessions of the machine this runs on, for the idle inhibitor
+        assert_eq!(
+            tree.settings[IDLE_INHIBITOR].reason,
+            "the idle services of the sessions and systemd-logind are not asked for a captured tree"
+        );
+        // and a tree without a frequency driver says that much
+        let dir = TempDir::new("tree-no-cpufreq");
+        fs::create_dir_all(dir.path().join("proc")).unwrap();
+        fs::write(
+            dir.path().join("proc/cpuinfo"),
+            "vendor_id\t: AuthenticAMD\n",
+        )
+        .unwrap();
+        let bare = detect_tree(&Roots::under(dir.path()));
+        assert_eq!(
+            bare.settings[POWER_PROFILE].reason,
+            "power-profiles-daemon is not asked for a captured tree, and there is no CPU \
+             frequency driver"
+        );
+    }
+
+    #[test]
     fn a_two_ccd_x3d_on_an_old_kernel_names_the_kernel() {
         let hw = fixture("7950x3d-no-driver");
         assert_eq!(hw.cpu.x3d, X3d::SomeCores);
@@ -1138,6 +1819,114 @@ mod tests {
             .reason
             .contains("no split-lock detection"));
         assert_eq!(state(&hw, POWER_PROFILE), State::Applicable);
+    }
+
+    #[test]
+    fn a_laptop_says_whether_it_runs_on_mains_or_battery() {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hardware/i5-8350u-laptop");
+        let laptop = detect_tree(&Roots::under(&root));
+        let power = laptop.power.as_ref().unwrap();
+        assert!(!power.on_battery);
+        assert_eq!(power.describe(), "on AC (BAT0 81 %, BAT1 96 %)");
+        assert!(laptop
+            .describe()
+            .contains("\nPower:    on AC (BAT0 81 %, BAT1 96 %)\n"));
+        let json: serde_json::Value = serde_json::from_str(&laptop.to_json()).unwrap();
+        assert_eq!(json["power"]["on_battery"], false);
+        assert_eq!(json["power"]["batteries"][0]["status"], "Not charging");
+
+        // the adapter pulled
+        let dir = TempDir::new("on-battery");
+        let class = dir.path().join("sys/class/power_supply");
+        for (supply, files) in [
+            ("AC", &[("type", "Mains"), ("online", "0")][..]),
+            (
+                "BAT0",
+                &[
+                    ("type", "Battery"),
+                    ("status", "Discharging"),
+                    ("capacity", "47"),
+                ],
+            ),
+            // a mouse's battery is not the machine's
+            (
+                "hidpp_battery_0",
+                &[("type", "Battery"), ("scope", "Device"), ("capacity", "5")],
+            ),
+        ] {
+            fs::create_dir_all(class.join(supply)).unwrap();
+            for (file, value) in files {
+                fs::write(class.join(supply).join(file), format!("{value}\n")).unwrap();
+            }
+        }
+        let power = power_supply(&dir.path().join("sys")).unwrap();
+        assert!(power.on_battery);
+        assert_eq!(power.describe(), "on battery (BAT0 47 %)");
+        // without an adapter listed, a discharging battery tells
+        fs::remove_dir_all(class.join("AC")).unwrap();
+        assert!(power_supply(&dir.path().join("sys")).unwrap().on_battery);
+
+        // a desktop has no battery: no line, no key
+        let desktop = fixture("5800x3d");
+        assert_eq!(desktop.power, None);
+        assert!(!desktop.describe().contains("Power:"));
+        assert!(!desktop.to_json().contains("\"power\""));
+    }
+
+    #[test]
+    fn an_older_intel_laptop_has_the_split_lock_switch_but_no_detection() {
+        // captured from a ThinkPad T480: Core i5-8350U (Kaby Lake R), 4 cores with HT,
+        // intel_pstate, a kernel with sched_ext but no scheduler loaded
+        let hw = fixture("i5-8350u-laptop");
+        assert_eq!(hw.cpu.vendor, "GenuineIntel");
+        assert_eq!(
+            hw.cpu.model_name,
+            "Intel(R) Core(TM) i5-8350U CPU @ 1.70GHz"
+        );
+        assert_eq!((hw.cpu.family, hw.cpu.model), (Some(6), Some(142)));
+        assert_eq!(hw.cpu.logical_cpus, 8);
+        assert_eq!(hw.cpu.kernel, "6.18.64");
+        assert_eq!(
+            hw.cpu.l3_caches,
+            [L3Cache {
+                cpus: "0-7".to_string(),
+                size_kb: 6144
+            }]
+        );
+        assert_eq!((hw.cpu.x3d, &hw.cpu.hybrid), (X3d::None, &None));
+        assert_eq!(state(&hw, X3D_MODE), State::NotApplicable);
+        // kernel.split_lock_mitigate exists, but the processor has neither split-lock nor
+        // bus-lock detection, so the switch has nothing to act on
+        assert!(!hw.cpu.split_lock_detect && !hw.cpu.bus_lock_detect);
+        assert_eq!(state(&hw, SPLIT_LOCK), State::NoEffect);
+        assert!(
+            hw.settings[SPLIT_LOCK]
+                .reason
+                .contains("no split-lock detection"),
+            "{}",
+            hw.settings[SPLIT_LOCK].reason
+        );
+        // no power-profiles-daemon in the test: intel_pstate's performance governor stands in
+        let power = &hw.settings[POWER_PROFILE];
+        assert_eq!(power.state, State::Applicable);
+        assert_eq!(
+            power.values.as_deref(),
+            Some(&["performance".to_string()][..])
+        );
+        // the kernel has sched_ext; what is missing is scx_loader
+        let scx = &hw.settings["sched_ext"];
+        assert_eq!(scx.state, State::NotApplicable);
+        assert!(
+            scx.reason.contains("scx_loader does not answer"),
+            "{}",
+            scx.reason
+        );
+        // captured before capture.sh copied the disks' I/O schedulers: no disk is known
+        assert_eq!(
+            hw.without_effect().into_iter().collect::<Vec<_>>(),
+            [IO_PRIORITY, SPLIT_LOCK]
+        );
     }
 
     #[test]
@@ -1415,11 +2204,13 @@ mod tests {
                 .into_iter()
                 .collect::<Vec<_>>()
         };
-        // bus-lock detection only: the split-lock switch does nothing
-        assert_eq!(names("9950x3d"), [SPLIT_LOCK]);
-        // x3d_mode is not applicable there, which is a different thing: it cannot be read
-        assert_eq!(names("plain"), [SPLIT_LOCK]);
-        assert!(names("intel-hybrid").is_empty());
+        // bus-lock detection only: the split-lock switch does nothing; both disks run the
+        // I/O scheduler none, which ignores I/O priorities
+        assert_eq!(names("9950x3d"), [IO_PRIORITY, SPLIT_LOCK]);
+        // x3d_mode is not applicable there, which is a different thing: it cannot be read; the
+        // hand-made trees have no disks, so no I/O scheduler could honour a priority
+        assert_eq!(names("plain"), [IO_PRIORITY, SPLIT_LOCK]);
+        assert_eq!(names("intel-hybrid"), [IO_PRIORITY]);
     }
 
     #[test]
@@ -1452,6 +2243,15 @@ mod tests {
     /// The start-up remark on a machine whose kernel has no sched_ext.
     const SCX_KERNEL_MISSING: &str = "sched_ext: not applicable on this machine: the kernel has no sched_ext, so no scheduler of scx_loader can run; use a kernel with sched_ext (Linux 6.12 or later, CONFIG_SCHED_CLASS_EXT)";
 
+    /// The start-up remark of the development machine, whose disks run the scheduler none.
+    const NONE_SCHEDULER: &str = "io_priority: no effect on this machine: no disk has an I/O scheduler that honours I/O priorities: nvme0n1, nvme1n1 (none); switch the disk the games are on to the bfq scheduler (kernel option CONFIG_IOSCHED_BFQ), for example with a udev rule: ACTION==\"add|change\", KERNEL==\"nvme[0-9]*n[0-9]*\", ATTR{queue/scheduler}=\"bfq\"; GameCore looks again when it is reloaded";
+
+    /// The start-up remark of a hand-made tree, which has no process 1.
+    const NO_SYSTEMD: &str = "cpu_weight: not applicable on this machine: the machine does not run systemd, which owns the CPU weight of a unit";
+
+    /// The start-up remark of a hand-made tree, which has no disks.
+    const NO_DISKS: &str = "io_priority: no effect on this machine: no disk with an I/O scheduler was found; switch the disk the games are on to the bfq scheduler (kernel option CONFIG_IOSCHED_BFQ), for example with a udev rule: ACTION==\"add|change\", KERNEL==\"nvme[0-9]*n[0-9]*\", ATTR{queue/scheduler}=\"bfq\"; GameCore looks again when it is reloaded";
+
     const BUS_LOCK_ONLY: &str = "this processor reports bus-lock detection only, for which the kernel warns but never slows a program down";
 
     #[test]
@@ -1462,10 +2262,14 @@ mod tests {
         assert_eq!(split.state, State::NoEffect);
         assert!(split.forced);
         assert!(!hw.settings[X3D_MODE].forced);
-        assert!(hw.without_effect().is_empty());
+        assert_eq!(
+            hw.without_effect().into_iter().collect::<Vec<_>>(),
+            [IO_PRIORITY]
+        );
         assert_eq!(
             hw.remarks(),
             [
+                (false, NONE_SCHEDULER.to_string()),
                 (false, SCX_KERNEL_MISSING.to_string()),
                 (
                     false,
@@ -1484,7 +2288,7 @@ mod tests {
         assert!(!hw.settings[SPLIT_LOCK].forced);
         assert_eq!(
             hw.without_effect().into_iter().collect::<Vec<_>>(),
-            [SPLIT_LOCK]
+            [IO_PRIORITY, SPLIT_LOCK]
         );
         assert_eq!(
             hw.changes_since(&before),
@@ -1508,7 +2312,7 @@ mod tests {
         // the split-lock switch is not on the list: left alone as before
         assert_eq!(
             hw.without_effect().into_iter().collect::<Vec<_>>(),
-            [SPLIT_LOCK]
+            [IO_PRIORITY, SPLIT_LOCK]
         );
     }
 
@@ -1577,15 +2381,19 @@ mod tests {
         assert_eq!(
             fixture("7950x3d-no-driver").remarks(),
             [
+                (false, NO_SYSTEMD.to_string()),
+                (false, NO_DISKS.to_string()),
                 (false, SCX_KERNEL_MISSING.to_string()),
                 (false, "split_lock_mitigate: no effect on this machine: this processor reports no split-lock detection, so the kernel never slows a program down for it".to_string()),
                 (false, "x3d_mode: not applicable on this machine: kernel 6.12.10 is older than 6.13, which brought the driver amd_x3d_vcache; use kernel 6.13 or newer".to_string()),
             ]
         );
-        // the hybrid machine lacks the X3D switch and, in its captured tree, sched_ext
+        // the hybrid machine lacks the X3D switch and, in its hand-made tree, sched_ext and disks
         let hybrid = fixture("intel-hybrid").remarks();
-        assert_eq!(hybrid.len(), 2, "{hybrid:?}");
-        assert_eq!(hybrid[0].1, SCX_KERNEL_MISSING);
+        assert_eq!(hybrid.len(), 4, "{hybrid:?}");
+        assert_eq!(hybrid[0].1, NO_SYSTEMD);
+        assert_eq!(hybrid[1].1, NO_DISKS);
+        assert_eq!(hybrid[2].1, SCX_KERNEL_MISSING);
     }
 
     #[test]
@@ -1751,7 +2559,10 @@ mod tests {
             assert!(setting.hint.as_deref().unwrap().contains("6.12"));
         }
         // the other settings are not touched by it
-        assert_eq!(detect(&Roots::under(kernel.path()), None).settings.len(), 4);
+        assert_eq!(
+            detect(&Roots::under(kernel.path()), None).settings.len(),
+            10
+        );
 
         let text = detect_with(&Roots::under(kernel.path()), None, Some(scx_offer())).describe();
         assert!(
@@ -1803,13 +2614,213 @@ mod tests {
         assert_eq!(
             hw.mode_notes(&modes),
             ["note: scx_mode = \"gaming\" with scx_scheduler = \"scx_rusty\" (set by game \"b\") \
-              is set, but scx_loader has no arguments of its own for that mode: scx_rusty runs \
-              with its own defaults, as in auto"]
+              is not a mode of scx_rusty in scx_loader on this machine: scx_rusty runs in auto \
+              here"]
         );
         // where the setting is not there, `notes` says so; nothing about modes
         let bare = tree("scx-notes-bare", &[]);
         assert!(detect(&Roots::under(bare.path()), None)
             .mode_notes(&modes)
             .is_empty());
+    }
+
+    #[test]
+    fn the_sched_ext_offer_is_read_again_once_it_is_a_few_seconds_old() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::time::{Duration, Instant};
+        let kernel = tree("scx-fresh", &[("sys/kernel/sched_ext/state", "disabled\n")]);
+        let roots = || Roots::under(kernel.path());
+        let mut hw = detect_with(&roots(), None, Some(scx_offer()));
+        hw.force(&["scx_scheduler".to_string()].into());
+        // scx_loader restarted with gaming arguments for scx_rusty
+        let offer = Rc::new(RefCell::new(Some(scx_offer())));
+        offer.borrow_mut().as_mut().unwrap().modes.insert(
+            "scx_rusty".to_string(),
+            vec!["auto".to_string(), "gaming".to_string()],
+        );
+        let asked = Rc::new(RefCell::new(0));
+        let look = {
+            let (offer, asked) = (offer.clone(), asked.clone());
+            Box::new(move || {
+                *asked.borrow_mut() += 1;
+                offer.borrow().clone()
+            })
+        };
+        let mut fresh = ScxFresh::with(look, roots());
+        let start = Instant::now();
+        fresh.seen(start);
+        // just read: nothing asked
+        assert!(fresh
+            .refresh(&mut hw, start + Duration::from_secs(4))
+            .is_empty());
+        assert_eq!(*asked.borrow(), 0);
+        let rusty =
+            |hw: &Hardware| hw.settings[SCHED_EXT].modes.as_ref().unwrap()["scx_rusty"].clone();
+        assert_eq!(rusty(&hw), ["auto"]);
+        let later = start + ScxFresh::MAX_AGE;
+        assert_eq!(
+            fresh.refresh(&mut hw, later),
+            [
+                "sched_ext: scx_loader offers now scx_bpfland (gaming, powersave, lowlatency, \
+              server), scx_lavd (gaming), scx_rusty (gaming)"
+            ]
+        );
+        assert_eq!(rusty(&hw), ["auto", "gaming"]);
+        assert!(hw.settings[SCHED_EXT].forced, "what is forced stays");
+        // the same offer again: nothing to say
+        assert!(fresh.refresh(&mut hw, later + ScxFresh::MAX_AGE).is_empty());
+        assert_eq!(*asked.borrow(), 2);
+        // scx_loader gone: not applicable, with the reason
+        *offer.borrow_mut() = None;
+        let gone = fresh.refresh(&mut hw, later + ScxFresh::MAX_AGE * 2);
+        assert_eq!(gone.len(), 1);
+        assert!(
+            gone[0].starts_with("sched_ext: now not applicable"),
+            "{gone:?}"
+        );
+        // one that never changes is never read
+        let mut never = ScxFresh::never();
+        let before = hw.clone();
+        assert!(never.refresh(&mut hw, later).is_empty());
+        assert_eq!(hw, before);
+    }
+
+    #[test]
+    fn nice_counts_where_the_kernel_shares_the_cpu_by_nice() {
+        let nice = |files: &[(&str, &str)]| {
+            let mut all = vec![("proc/cpuinfo", AMD)];
+            all.extend_from_slice(files);
+            let dir = tree("nice", &all);
+            detect(&Roots::under(dir.path()), None).settings[NICE].clone()
+        };
+        // the development machine: systemd has the cpu controller on, autogroups do nothing
+        let hw = fixture("9950x3d");
+        assert_eq!(state(&hw, NICE), State::Applicable);
+        assert!(
+            hw.settings[NICE].reason.contains("its cgroup"),
+            "{}",
+            hw.settings[NICE].reason
+        );
+        let cgroup = nice(&[
+            ("proc/sys/kernel/sched_autogroup_enabled", "1\n"),
+            (
+                "sys/fs/cgroup/cgroup.subtree_control",
+                "cpuset cpu io memory pids\n",
+            ),
+        ]);
+        assert_eq!(cgroup.state, State::Applicable);
+        // no cpu controller: the session decides first, and GameCore does not set it
+        let autogroup = nice(&[
+            ("proc/sys/kernel/sched_autogroup_enabled", "1\n"),
+            ("sys/fs/cgroup/cgroup.subtree_control", "memory pids\n"),
+        ]);
+        assert_eq!(autogroup.state, State::NoEffect);
+        assert!(autogroup.reason.contains("sched_autogroup_enabled = 1"));
+        assert!(autogroup.hint.as_deref().unwrap().contains("noautogroup"));
+        let neither = nice(&[("proc/sys/kernel/sched_autogroup_enabled", "0\n")]);
+        assert_eq!(neither.state, State::Applicable);
+        assert!(neither.reason.contains("every other program"));
+    }
+
+    #[test]
+    fn the_io_priority_needs_a_scheduler_that_honours_it() {
+        let io = |disks: &[(&str, &str)]| {
+            let mut files = vec![("proc/cpuinfo".to_string(), AMD.to_string())];
+            for (disk, scheduler) in disks {
+                files.push((
+                    format!("sys/block/{disk}/queue/scheduler"),
+                    format!("{scheduler}\n"),
+                ));
+            }
+            let files: Vec<(&str, &str)> = files
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect();
+            let dir = tree("io", &files);
+            detect(&Roots::under(dir.path()), None).settings[IO_PRIORITY].clone()
+        };
+        let hw = fixture("9950x3d");
+        assert_eq!(state(&hw, IO_PRIORITY), State::NoEffect);
+        assert!(hw.settings[IO_PRIORITY]
+            .reason
+            .contains("nvme0n1, nvme1n1 (none)"));
+        let bfq = io(&[
+            ("sda", "mq-deadline kyber [bfq] none"),
+            ("nvme0n1", "[none] mq-deadline kyber bfq"),
+            ("zram0", ""),
+            ("loop0", "[none] mq-deadline"),
+        ]);
+        assert_eq!(bfq.state, State::Applicable);
+        assert_eq!(
+            bfq.reason,
+            "the I/O scheduler bfq on sda honours class and level; not on nvme0n1 (none), whose \
+             scheduler ignores it"
+        );
+        let deadline = io(&[("vda", "[mq-deadline] kyber none")]);
+        assert_eq!(deadline.state, State::Applicable);
+        assert!(deadline
+            .reason
+            .contains("the class (realtime, best-effort, idle) but not the level"));
+        let kyber = io(&[("sda", "mq-deadline [kyber] bfq none")]);
+        assert_eq!(kyber.state, State::NoEffect);
+        assert!(kyber.hint.as_deref().unwrap().contains("bfq"));
+    }
+
+    #[test]
+    fn the_cores_to_pin_to_are_named_by_what_the_processor_has() {
+        let x3d = fixture("9950x3d");
+        let pin = &x3d.settings[PIN_CORES];
+        assert_eq!(pin.state, State::Applicable);
+        assert_eq!(pin.values.as_deref(), Some(&["cache".to_string()][..]));
+        assert_eq!(pin.sets.as_ref().unwrap()["cache"], "0-7,16-23");
+        assert!(pin.reason.contains("only ranks the cores"));
+        assert_eq!(x3d.core_sets().online.unwrap().to_string(), "0-31");
+        assert!(
+            x3d.describe().contains("-> cache: CPUs 0-7,16-23"),
+            "{}",
+            x3d.describe()
+        );
+        // Intel hybrid: the performance cores, from the cpu_core PMU
+        let hybrid = fixture("intel-hybrid");
+        let sets = hybrid.settings[PIN_CORES].sets.clone().unwrap();
+        assert_eq!(sets.keys().collect::<Vec<_>>(), ["p-cores"]);
+        assert_eq!(
+            sets["p-cores"],
+            hybrid.cpu.hybrid.as_ref().unwrap().performance_cpus
+        );
+        // whoever made it: unequal L3 caches are enough for "cache"
+        let intel = tree(
+            "bllc",
+            &[
+                ("proc/cpuinfo", "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Core(TM) Ultra 9\n"),
+                (CCD0.0, "3\n"),
+                (CCD0.1, "147456K\n"),
+                (CCD0.2, "0-11\n"),
+                (CCD1.0, "3\n"),
+                (CCD1.1, "36864K\n"),
+                (CCD1.2, "12-23\n"),
+            ],
+        );
+        let intel = detect(&Roots::under(intel.path()), None);
+        assert_eq!(intel.cpu.x3d, X3d::None);
+        assert_eq!(intel.core_sets().cache.unwrap().to_string(), "0-11");
+        // nothing to choose on a plain processor; a list still works
+        let plain = fixture("plain");
+        assert_eq!(plain.settings[PIN_CORES].values.as_deref(), Some(&[][..]));
+        let mut wanted = BTreeMap::new();
+        wanted.insert("cache".to_string(), vec!["game \"a.exe\"".to_string()]);
+        wanted.insert("0-3".to_string(), vec!["game \"b.exe\"".to_string()]);
+        wanted.insert("p-cores".to_string(), vec!["game \"c.exe\"".to_string()]);
+        let notes = plain.pin_notes(&wanted);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].starts_with("note: pin_cores = \"cache\" (set by game \"a.exe\") is skipped on this machine: every L3 cache"), "{notes:?}");
+        assert!(
+            notes[1].contains("no performance and efficiency cores"),
+            "{notes:?}"
+        );
+        // CPUs that are not online
+        let wanted = BTreeMap::from([("30-40".to_string(), vec!["game \"d.exe\"".to_string()])]);
+        assert!(x3d.pin_notes(&wanted)[0].contains("CPU 32-40 is not online"));
     }
 }

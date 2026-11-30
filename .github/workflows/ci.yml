@@ -24,5 +24,5 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Compiler, GTK4, libadwaita, Rust (trixie-backports)
         run: sh packaging/ci/setup-debian.sh test
-      - name: fmt, clippy, tests of the daemon and the window, versions
+      - name: fmt, clippy, tests of the daemon and the window (without and with the feature measure), versions
         run: sh packaging/ci/test-unprivileged.sh

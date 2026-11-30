@@ -20,7 +20,7 @@
 # MangoHud src/blacklist.cpp (MIT), falcond-profiles system.conf (MIT), Faugus Launcher
 # faugus/launcher.py (MIT), Lutris lutris/util/process_watcher.py, Heroic itchio/games.ts and
 # CachyOS ananicy-rules 00-default/Games (all three GPL-3.0). No such list is ever complete;
-# the README says how to report a missing launcher.
+# docs/games.md says how to report a missing launcher.
 #
 # Not covered: a program that Steam starts from outside a Steam library (a non-Steam shortcut
 # that runs through Proton, e.g. Battle.net added to Steam). It counts twice, as the Steam

@@ -11,7 +11,8 @@ version=$2
 
 grep -E '^(NAME|VERSION_ID)=' /etc/os-release
 arch=$(uname -m)
-dnf -y install "$dir"/gamecore-[0-9]*."$arch".rpm "$dir"/gamecore-ui-[0-9]*."$arch".rpm
+# Fedora's container images install no documentation (tsflags=nodocs); a system does
+dnf -y --setopt=tsflags= install "$dir"/gamecore-[0-9]*."$arch".rpm "$dir"/gamecore-ui-[0-9]*."$arch".rpm
 echo "== dependencies"
 rpm -q --requires gamecore | grep -v '^rpmlib'
 rpm -q --recommends gamecore
@@ -20,6 +21,7 @@ echo "== configuration files"
 rpm -qc gamecore
 
 verify_installed "$version"
+verify_docs /usr/share/doc/gamecore
 echo "== licence files"
 ls -l /usr/share/licenses/gamecore /usr/share/licenses/gamecore-ui
 for package in gamecore gamecore-ui; do

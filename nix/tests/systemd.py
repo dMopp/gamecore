@@ -1,6 +1,6 @@
 # System test: what the GameCore service and systemd agree on (set-up: systemd.nix).
 #
-# Expected: README, "The service and systemd" (Type=notify, Restart=on-failure, least
+# Expected: docs/service.md (Type=notify, Restart=on-failure, least
 # privilege, hardening) and "Commands" (reload without restart; while a game is running, apply
 # only what changed). Unlike vm.py this test aborts at the first failure: the steps build on each
 # other.
@@ -102,8 +102,20 @@ with subtest("Hardening: the daemon still reads in the player's home and environ
 with subtest("Hardening: what the sandbox allows and what it does not"):
     # the same restrictions as the service, through systemd-run (gc-like-service)
     capabilities = machine.succeed("gc-like-service grep CapBnd /proc/self/status").split()[1]
-    # bit 2 CAP_DAC_READ_SEARCH, bit 19 CAP_SYS_PTRACE
-    assert int(capabilities, 16) == (1 << 2) | (1 << 19), capabilities
+    # bit 2 CAP_DAC_READ_SEARCH, bit 19 CAP_SYS_PTRACE, bit 23 CAP_SYS_NICE
+    assert int(capabilities, 16) == (1 << 2) | (1 << 19) | (1 << 23), capabilities
+    # priorities and cores of another user's process: the three calls given back from
+    # @resources, with CAP_SYS_NICE; the rest of the group stays refused
+    machine.succeed("systemd-run --quiet --unit=gc-sleeper --uid=alice sleep 1000")
+    sleeper = machine.succeed("systemctl show --property=MainPID --value gc-sleeper").strip()
+    machine.succeed(f"gc-like-service renice -n -5 -p {sleeper}")
+    machine.succeed(f"gc-like-service ionice -c 2 -n 0 -p {sleeper}")
+    machine.succeed(f"gc-like-service taskset -p 1 {sleeper}")
+    assert machine.succeed(f"ps -o ni= -p {sleeper}").strip() == "-5"
+    # sched_setscheduler (here SCHED_BATCH, which RestrictRealtime= does not cover)
+    status, output = machine.execute(f"gc-like-service chrt --batch -p 0 {sleeper} 2>&1")
+    assert status != 0 and "not permitted" in output, output
+    machine.succeed("systemctl stop gc-sleeper")
     # sysfs and sysctl: files owned by root, writable without any capability. The X3D switch
     # and the governor are in /sys as well; the VM has neither.
     machine.succeed("gc-like-service sh -c 'echo 1 > /sys/devices/system/cpu/cpu1/online'")

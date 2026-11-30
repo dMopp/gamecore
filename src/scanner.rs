@@ -85,6 +85,15 @@ fn basename(arg: &str) -> &str {
     arg.rsplit(['/', '\\']).next().unwrap_or(arg)
 }
 
+/// The program of a process that has rewritten its title as `name: what it does`
+/// (`sshd-session: alice@pts/0`, `postgres: checkpointer`): the name. A path holds no ": "
+/// before its last part, so only a plain word counts.
+fn retitled(arg: &str) -> Option<&str> {
+    let (name, _) = arg.split_once(": ")?;
+    (!name.is_empty() && !name.contains(['/', '\\']) && !name.contains(char::is_whitespace))
+        .then_some(name)
+}
+
 /// Wine sometimes puts the whole Windows command line into argv[0]: `C:\Games\Foo.exe -arg`.
 fn exe_inside(arg: &str) -> Option<String> {
     let lower = arg.to_lowercase();
@@ -120,6 +129,7 @@ const WINE_LOADERS: [&str; 5] = [
 /// `ls` that merely mentions `Wow.exe` is not Wow.
 pub fn process_name(argv: &[String]) -> String {
     let first = argv.first().map(String::as_str).unwrap_or("");
+    let first = retitled(first).unwrap_or(first);
     let program = basename(first).to_lowercase();
     if program.ends_with(".exe") {
         return program;
@@ -217,7 +227,7 @@ const GAMEMODE_DAEMON: &str = "gamemoded";
 
 /// The `gamemoded` processes among `procs`, each as (uid, pid).
 ///
-/// They are whom GameCore asks whether GameMode is in use (README.md, "GameMode"): the
+/// They are whom GameCore asks whether GameMode is in use (docs/gamemode.md): the
 /// process alone does not tell, because GameMode starts its daemon on the first request (D-Bus
 /// activation) and the daemon then stays until it is stopped or the user's session ends,
 /// whether a game is registered with it or not. `procs` holds the processes of regular users
@@ -322,6 +332,26 @@ mod tests {
             uid: 1000,
             argv: argv(parts),
         }
+    }
+
+    #[test]
+    fn a_rewritten_process_title_is_named_by_its_program() {
+        for (title, name) in [
+            ("sshd-session: alice@pts/0", "sshd-session"),
+            ("sshd-session: alice@notty", "sshd-session"),
+            ("postgres: checkpointer", "postgres"),
+        ] {
+            assert_eq!(process_name(&argv(&[title])), name, "{title}");
+        }
+        // a path or a Windows path is no title, even with a colon in it
+        assert_eq!(
+            process_name(&argv(&[r"C:\Games\Foo: The Game\foo.exe"])),
+            "foo.exe"
+        );
+        assert_eq!(
+            process_name(&argv(&["/home/alice/My Games: old/run"])),
+            "run"
+        );
     }
 
     #[test]

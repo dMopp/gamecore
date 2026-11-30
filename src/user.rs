@@ -9,6 +9,19 @@ pub struct User {
     pub home: PathBuf,
     /// Primary and supplementary groups.
     pub groups: Vec<libc::gid_t>,
+    /// The login shell.
+    pub shell: PathBuf,
+}
+
+impl User {
+    /// Can the user log in at all? A user for a service or for building (Nix's `nixbld*`)
+    /// has `nologin` or `false` for a shell; nobody plays as one.
+    pub fn logs_in(&self) -> bool {
+        !matches!(
+            self.shell.file_name().and_then(|name| name.to_str()),
+            Some("nologin" | "false")
+        )
+    }
 }
 
 pub fn lookup(uid: u32) -> Option<User> {
@@ -33,12 +46,16 @@ pub fn lookup(uid: u32) -> Option<User> {
     let home = unsafe { CStr::from_ptr(entry.pw_dir) }
         .to_string_lossy()
         .into_owned();
+    let shell = unsafe { CStr::from_ptr(entry.pw_shell) }
+        .to_string_lossy()
+        .into_owned();
 
     Some(User {
         groups: group_list(&name, entry.pw_gid),
         name: name.to_string_lossy().into_owned(),
         gid: entry.pw_gid,
         home: PathBuf::from(home),
+        shell: PathBuf::from(shell),
     })
 }
 
@@ -99,6 +116,22 @@ mod tests {
             assert!(user.groups.contains(&user.gid));
         }
         assert!(lookup(u32::MAX - 7).is_none());
+    }
+
+    #[test]
+    fn a_user_with_nologin_or_false_for_a_shell_cannot_log_in() {
+        let with = |shell: &str| User {
+            name: "nixbld1".to_string(),
+            gid: 30000,
+            home: PathBuf::from("/var/empty"),
+            groups: vec![30000],
+            shell: PathBuf::from(shell),
+        };
+        assert!(!with("/run/current-system/sw/bin/nologin").logs_in());
+        assert!(!with("/usr/sbin/nologin").logs_in());
+        assert!(!with("/bin/false").logs_in());
+        assert!(with("/bin/bash").logs_in());
+        assert!(with("/run/current-system/sw/bin/fish").logs_in());
     }
 
     #[test]

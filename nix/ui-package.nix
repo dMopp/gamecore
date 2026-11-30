@@ -19,6 +19,7 @@ rustPlatform.buildRustPackage {
       ../src/free
       # a test checks that every section the window links to is there
       ../docs/troubleshooting.md
+      ../docs/games.md
       ../data/io.github.dmopp.GameCore.desktop
       ../data/icons
     ];

@@ -5,8 +5,7 @@
 # After editing /etc/gamecore/config.toml: systemctl reload gamecore
 #
 # This file says the same as nix/module.nix; a test compares the two. The reason for every
-# line, and for every hardening option that is deliberately not set, is in README.md, section
-# "The service and systemd". An older systemd warns about a line it does not know and ignores
+# line, and for every hardening option that is deliberately not set, is in docs/service.md. An older systemd warns about a line it does not know and ignores
 # it; the most recent option used here is ProtectClock= (systemd 245).
 
 [Unit]
@@ -31,9 +30,10 @@ RuntimeDirectoryPreserve=yes
 StateDirectory=gamecore
 ExecStopPost=/bin/rm -f %t/gamecore/status.json %t/gamecore/gamecore.sock
 
-# Least privilege: root, with two capabilities left
+# Least privilege: root, with three capabilities left
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 CapabilityBoundingSet=CAP_SYS_PTRACE
+CapabilityBoundingSet=CAP_SYS_NICE
 NoNewPrivileges=true
 
 # File system: read-only except /run/gamecore, /var/lib/gamecore, /sys and /proc
@@ -57,6 +57,8 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources @debug
 SystemCallFilter=~process_vm_readv process_vm_writev
+# of @resources only the three calls that set a game's priorities and cores
+SystemCallFilter=setpriority ioprio_set sched_setaffinity
 SystemCallErrorNumber=EPERM
 RestrictNamespaces=true
 RestrictRealtime=true

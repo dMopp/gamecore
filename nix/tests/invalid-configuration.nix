@@ -54,7 +54,7 @@ let
     };
     poll-interval-zero = {
       settings.poll_interval = 0;
-      message = [ "gamecore:" "poll_interval: must be between 0 and 3600 seconds" ];
+      message = [ "gamecore:" "poll_interval: must be more than 0 and at most 3600 seconds" ];
     };
     name-in-default-profile = {
       settings.default.name = "All";

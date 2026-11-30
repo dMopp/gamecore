@@ -27,13 +27,17 @@ Recommends:
  power-profiles-daemon | tuned-ppd,
 Suggests:
  gamecore-ui,
-Description: per-game system tuning: X3D cache mode, split lock, power profile
+Description: per-game system tuning: X3D mode, power profile, sched_ext, priorities
  GameCore is a small system service that recognises running games (everything
  Steam starts, and what the configuration names or matches) and tunes the
  system for as long as they run: the AMD X3D cache or frequency mode, the
- kernel's split-lock mitigation, the power profile, and start and stop
- commands run as the playing user. Everything is put back when the last game
- ends.
+ kernel's split-lock mitigation, the power profile, a sched_ext scheduler
+ through scx_loader, the CPU and I/O priority of the game and the CPU weight
+ of its systemd unit, pinning it to cores, any sysfs file or sysctl, pausing
+ systemd units, keeping the screen from blanking, and start and stop commands
+ run as the playing user. Everything is put back when the last game ends.
+ .
+ It also checks the system for common problems (gamecore advice).
  .
  This package holds the daemon and the command line program.
 
@@ -45,5 +49,6 @@ Depends:
  ${shlibs:Depends},
 Description: window for GameCore: what the daemon does, and its profiles
  A GTK4/libadwaita window for the GameCore daemon: its status, the profile of
- each running game and why it applies, and an editor for profiles including
- regex profiles with a live preview of the processes they match.
+ each running game and why it applies, an editor for profiles including regex
+ profiles with a live preview of the processes they match, what the hardware
+ offers, and the optimisation advice.

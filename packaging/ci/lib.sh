@@ -74,3 +74,22 @@ verify_removed() {
     fi
     echo "nothing"
 }
+
+# The documentation lies as in the source tree: the README and what it links to beside it,
+# the pages of docs/ with their images, but not docs/releases.
+# $1: the directory it was installed to.
+verify_docs() {
+    echo "== documentation in $1"
+    for file in README.md CHANGELOG.md SECURITY.md config.example.toml docs/README.md \
+        docs/configuration.md docs/protocol.md docs/images/overview.png; do
+        if [ ! -s "$1/$file" ]; then
+            echo "missing: $1/$file" >&2
+            return 1
+        fi
+    done
+    if [ -e "$1/docs/releases" ]; then
+        echo "must not be installed: $1/docs/releases" >&2
+        return 1
+    fi
+    echo "README.md and $(find "$1/docs" -name '*.md' | wc -l) pages in docs/"
+}

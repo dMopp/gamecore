@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write src/free/kernel-docs.tsv: where the kernel documentation describes each sysctl.
 
-GameCore links every free sysctl to its section on docs.kernel.org (README, "Free settings").
+GameCore links every free sysctl to its section on docs.kernel.org (docs/free-settings.md).
 The anchors are taken from the pages themselves, so that a link only names a section that
 exists: every heading and every entry of a definition list is split into words, and each word
 points to the section it stands in, the first time it appears. A sysctl is looked up by the

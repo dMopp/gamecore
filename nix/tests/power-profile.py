@@ -1,6 +1,6 @@
 # System test: the setting power_profile (set-up: power-profile.nix).
 #
-# Expected: docs/protocol.md ("What version 2 changed") and README ("power_profile"). The test
+# Expected: docs/protocol.md ("What version 2 changed") and docs/hardware.md ("Power profile"). The test
 # aborts at the first failure: the steps build on each other.
 #
 # alice is a member of wheel and may change profiles, the games belong to bob.

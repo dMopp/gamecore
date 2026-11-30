@@ -2,7 +2,7 @@
 
 Thanks for helping! Bug reports, hardware reports and pull requests are welcome. GameCore is an
 early alpha that has run on one kind of machine so far (see the status section of the
-[README](README.md)), so a report from another CPU or distribution is a real contribution.
+[README](README.md#status-beta)), so a report from another CPU or distribution is a real contribution.
 
 ## Reports that help most
 
@@ -29,6 +29,7 @@ nix develop          # the daemon: cargo, rustc, clippy, rustfmt
 cargo test
 nix develop .#ui     # the window: adds GTK 4, libadwaita, a headless compositor for its tests
 cd ui && cargo test
+cargo test --features measure   # the A/B measurement, built in only with this feature
 ```
 
 Without Nix you need a Rust toolchain, and for the window (`ui/`, a program of its own with its
@@ -45,7 +46,8 @@ The system tests boot NixOS virtual machines and play through start, end, restar
 stop of the service with stand-in games. They need Nix and KVM:
 
 ```bash
-nix build .#checks.x86_64-linux.vm -L        # also: systemd, gamemode, socket, power-profile
+nix build .#checks.x86_64-linux.vm -L        # also: systemd, gamemode, socket, power-profile,
+                                             # sched-ext, free-settings, quiet, measure
 ```
 
 ## Pull requests
@@ -54,12 +56,13 @@ nix build .#checks.x86_64-linux.vm -L        # also: systemd, gamemode, socket, 
 - One commit per fix, with a test that fails before and passes after.
 - `cargo fmt`, `cargo clippy --all-targets` without warnings and `cargo test` green – in `ui/`
   as well when you touch it.
-- Every statement about behaviour, in the README included, is backed by a test or a command
+- Every statement about behaviour, in the README and [`docs/`](docs/README.md) included, is backed by a test or a command
   someone can repeat. What was not tried is said to be untried, or left out.
 - Commit messages are in English: a subject line, a blank line and the reason for the change.
 - Add a line to the **Unreleased** section of [CHANGELOG.md](CHANGELOG.md)
   (`Added`, `Changed`, `Fixed`, `Removed` or `Security`).
-- The [README](README.md) and [`docs/protocol.md`](docs/protocol.md) say what GameCore does.
+- The [README](README.md), the pages in [`docs/`](docs/README.md) and
+  [`docs/protocol.md`](docs/protocol.md) say what GameCore does.
   A change of behaviour changes them in the same pull request; if it goes against what they
   say on purpose – who may do what, when commands run, what is restored – open an issue first.
 - Nothing may tie the program to one distribution: no Nix store paths or NixOS-only paths in
@@ -69,7 +72,27 @@ nix build .#checks.x86_64-linux.vm -L        # also: systemd, gamemode, socket, 
   module [`nix/module.nix`](nix/module.nix); a test compares them, so change both.
 - A new setting is one `Knob` in [`src/knobs.rs`](src/knobs.rs) plus its detection in
   [`src/hardware.rs`](src/hardware.rs) with the kernel source it relies on in
-  [`docs/hardware.md`](docs/hardware.md).
+  [`docs/hardware.md`](docs/hardware.md). A setting of a game's own threads rather than of
+  the machine (like `nice` or `pin_cores`) is one more name and system call in
+  [`src/tasks.rs`](src/tasks.rs) instead of a `Knob`; the detection is the same. If it needs a
+  capability or a system call the unit does not allow, that is a decision of its own: add it
+  to `data/gamecore.service` and `nix/module.nix` alike and give the reason in
+  [docs/service.md](docs/service.md), "What the service is allowed to do".
+- The A/B measurement (`gamecore measure`, the socket's temporary overrides, the advice tips
+  `measuring` and `measured`, the window's *Measuring* pill) is built only with the Cargo
+  feature `measure`, which is off: it is planned for 0.1.0-beta.2, and no package builds it
+  before then. Build and test it with `cargo build --features measure` and `cargo test
+  --features measure`, in `ui/` too; CI (`packaging/ci/test.sh`) runs clippy and the tests
+  without and with it. The system test `measure` builds the package with it
+  (`nix/package.nix` takes `features`); every other system test runs without.
+- A new setting of a profile can be measured (`gamecore measure`) once it is named in
+  `Layer::settings` and `Profile::with` ([`src/profile.rs`](src/profile.rs)), which the daemon's
+  temporary overrides use, and in `settings_for` and `setting_names` of
+  [`src/measure/run.rs`](src/measure/run.rs), which turn the command line into it. A setting
+  of the game rather than of the machine (`nice`, `cpu_weight`, `io_priority`, `pin_cores`)
+  also goes into `PER_GAME` there: its value is read from `games[].settings` of the status.
+- The socket protocol only grows within a version: a new method, key or error code goes into
+  [`docs/protocol.md`](docs/protocol.md), under *Added within version 2* too.
 
 ## Releases (maintainers)
 

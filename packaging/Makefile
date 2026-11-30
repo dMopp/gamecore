@@ -4,8 +4,9 @@
 #   cargo build --release && (cd ui && cargo build --release)
 #   sudo make -f packaging/Makefile install-daemon install-ui PREFIX=/usr/local
 #
-# Run from the top of the source tree. RPM and DEB place the documentation and the licence
-# files the way their format wants it; Arch uses install-doc and install-licenses-* here.
+# Run from the top of the source tree. All three formats install the documentation with
+# install-doc; RPM and DEB place the licence files the way their format wants it, Arch uses
+# install-licenses-* here.
 
 PREFIX ?= /usr
 BINDIR ?= $(PREFIX)/bin
@@ -42,8 +43,8 @@ install-daemon:
 	install -Dm755 $(TARGET)/gamecore $(DESTDIR)$(BINDIR)/gamecore
 	install -d $(DESTDIR)$(UNITDIR)
 	{ echo '# GameCore as a system service, installed by the package. Do not edit: use'; \
-	  echo '# "systemctl edit gamecore" for changes. README.md, section "The service and'; \
-	  echo '# systemd", gives the reason for every line.'; \
+	  echo '# "systemctl edit gamecore" for changes. docs/service.md gives the reason'; \
+	  echo '# for every line.'; \
 	  echo; \
 	  sed -e '1,/^$$/d' -e 's|^ExecStart=/usr/local/bin/gamecore |ExecStart=$(BINDIR)/gamecore |' \
 	      data/gamecore.service; } > $(unit)
@@ -63,9 +64,13 @@ install-ui:
 	install -Dm644 data/icons/hicolor/symbolic/apps/$(APP_ID)-symbolic.svg \
 	    -t $(DESTDIR)$(DATADIR)/icons/hicolor/symbolic/apps
 
+# The documentation as it lies in the source tree, so that its relative links work: the README
+# and what it links to beside it, the topic pages of docs/ and their images. docs/releases (the
+# texts of the GitHub releases) stays out.
 install-doc:
-	install -Dm644 README.md config.example.toml docs/protocol.md docs/hardware.md \
-	    -t $(DESTDIR)$(DOCDIR)
+	install -Dm644 README.md CHANGELOG.md SECURITY.md config.example.toml -t $(DESTDIR)$(DOCDIR)
+	install -Dm644 $(wildcard docs/*.md) -t $(DESTDIR)$(DOCDIR)/docs
+	install -Dm644 $(wildcard docs/images/*.png) -t $(DESTDIR)$(DOCDIR)/docs/images
 
 # LICENSE, and next to it the licence texts of the crates linked into the program
 install-licenses-daemon:

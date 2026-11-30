@@ -1,5 +1,5 @@
 {
-  description = "GameCore – per-game system tuning for Linux: AMD X3D cache mode, split-lock mitigation, power profile";
+  description = "GameCore – per-game system tuning for Linux: X3D cache mode, power profile, sched_ext scheduler, priorities, core pinning and more";
 
   inputs.nixpkgs.url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.zst";
 

@@ -10,11 +10,16 @@
 //! What decides whether a GameCore setting works (the X3D driver, split-lock detection, the
 //! power profile) is `gamecore hardware`, not a tip.
 
+#[cfg(feature = "measure")]
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "measure")]
+use crate::measure::{self, Record};
 
 /// Where the checks read the machine. A test points them at a tree in `tests/fixtures/advice`.
 pub struct Roots {
@@ -56,6 +61,16 @@ pub struct User {
     pub nofile_hard: Option<u64>,
     /// The process runs in a Wayland session.
     pub wayland: bool,
+    /// Where MangoHud was found for this user: its program or its Vulkan layer.
+    #[cfg(feature = "measure")]
+    pub mangohud: Option<String>,
+    /// The user's results of `gamecore measure`, or why they cannot be read.
+    #[cfg(feature = "measure")]
+    pub measurements: Result<Vec<Record>, String>,
+    /// The effective profile of every game measured, as the running daemon has it
+    /// (`profiles.effective`), by game key; empty without a daemon.
+    #[cfg(feature = "measure")]
+    pub effective: BTreeMap<String, serde_json::Value>,
 }
 
 impl User {
@@ -70,11 +85,80 @@ impl User {
         let nofile_hard = read.then_some(limit.rlim_max);
         let wayland = std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind == "wayland")
             || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty());
+        #[cfg(feature = "measure")]
+        let measurements = match crate::measure::records_path() {
+            Some(path) => crate::measure::read_records(&path),
+            None => Ok(Vec::new()),
+        };
         User {
             nofile_hard,
             wayland,
+            #[cfg(feature = "measure")]
+            mangohud: find_mangohud(),
+            #[cfg(feature = "measure")]
+            measurements,
+            #[cfg(feature = "measure")]
+            effective: BTreeMap::new(),
         }
     }
+}
+
+#[cfg(feature = "measure")]
+/// MangoHud for the user who asks: the `mangohud` program in their `PATH`, or the manifest of
+/// its Vulkan layer where the Vulkan loader looks for implicit layers (`XDG_DATA_HOME`,
+/// `XDG_DATA_DIRS`, `/etc`, NixOS's system profile), or its Flatpak extension for Steam.
+fn find_mangohud() -> Option<String> {
+    let env = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let home = env("HOME").map(PathBuf::from);
+    let program = env("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .map(|dir| dir.join("mangohud"))
+        .find(|path| path.is_file());
+    if let Some(program) = program {
+        return Some(program.display().to_string());
+    }
+    let data_home = env("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|home| home.join(".local/share")));
+    let data_dirs: Vec<PathBuf> = env("XDG_DATA_DIRS")
+        .map(|dirs| std::env::split_paths(&dirs).collect())
+        .unwrap_or_else(|| {
+            vec![
+                PathBuf::from("/usr/local/share"),
+                PathBuf::from("/usr/share"),
+            ]
+        });
+    let layers = data_home
+        .into_iter()
+        .chain(data_dirs)
+        .chain([
+            PathBuf::from("/etc"),
+            PathBuf::from("/run/current-system/sw/share"),
+        ])
+        .map(|dir| dir.join("vulkan/implicit_layer.d"));
+    let flatpak = [
+        home.map(|home| home.join(".local/share/flatpak/runtime")),
+        Some(PathBuf::from("/var/lib/flatpak/runtime")),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|dir| dir.join("org.freedesktop.Platform.VulkanLayer.MangoHud"))
+    .filter(|dir| dir.is_dir());
+    for dir in layers {
+        let found = fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find(|entry| {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                name.starts_with("mangohud") && name.ends_with(".json")
+            });
+        if let Some(entry) = found {
+            return Some(entry.path().display().to_string());
+        }
+    }
+    flatpak.map(|dir| dir.display().to_string()).next()
 }
 
 /// The families the remedies are written for, chosen by `ID` and `ID_LIKE`.
@@ -337,7 +421,8 @@ pub const RESIZABLE_BAR: About = About {
     id: "resizable-bar",
     title: "Resizable BAR",
     why: "With a large BAR the processor reaches all of the graphics memory at once instead of \
-          through a 256 MiB window, which NVIDIA reports to raise performance in certain games.",
+          through a 256 MiB window, which NVIDIA reports to raise performance in certain games. \
+          It is the same for every maker of graphics cards; AMD calls it Smart Access Memory.",
     sources: &[
         Source {
             title: "NVIDIA: GeForce RTX 30 Series performance accelerates with Resizable BAR",
@@ -378,8 +463,49 @@ pub const BACKGROUND_LOAD: About = About {
     }],
 };
 
+pub const BATTERY: About = About {
+    id: "battery",
+    title: "Performance profile on battery",
+    why: "On battery the performance power profile empties the battery sooner and makes the \
+          laptop warmer. Some setups switch to power-saver on battery by themselves (the \
+          desktop, or power-profiles-daemon on some machines); while a game runs, GameCore's \
+          profile is set over that.",
+    sources: &[Source {
+        title: "Linux kernel ABI: sysfs-class-power",
+        url: "https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-class-power",
+    }],
+};
+
+#[cfg(feature = "measure")]
+pub const MEASURING: About = About {
+    id: "measuring",
+    title: "Frame times for measurements (MangoHud)",
+    why: "'gamecore measure' compares two values of a setting by the frame times MangoHud \
+          logs; without MangoHud there is nothing to compare.",
+    sources: &[Source {
+        title: "MangoHud README: installation and logging",
+        url: "https://github.com/flightlessmango/MangoHud#readme",
+    }],
+};
+
+#[cfg(feature = "measure")]
+pub const MEASURED: About = About {
+    id: "measured",
+    title: "Results of your measurements (gamecore measure)",
+    why: "A value that measured better for a game than the other one is worth keeping in \
+          the game's profile; GameCore does not put it there by itself.",
+    sources: &[Source {
+        title: "GameCore documentation: measuring a setting",
+        url: concat!(
+            "https://github.com/dMopp/gamecore/blob/v",
+            env!("CARGO_PKG_VERSION"),
+            "/docs/measuring.md"
+        ),
+    }],
+};
+
 /// Every tip, in the order they are checked and listed.
-pub const CATALOGUE: [&About; 8] = [
+pub const CATALOGUE: &[&About] = &[
     &NTSYNC,
     &FD_LIMIT,
     &MAX_MAP_COUNT,
@@ -388,10 +514,22 @@ pub const CATALOGUE: [&About; 8] = [
     &RESIZABLE_BAR,
     &COMPETITORS,
     &BACKGROUND_LOAD,
+    &BATTERY,
+    #[cfg(feature = "measure")]
+    &MEASURING,
+    #[cfg(feature = "measure")]
+    &MEASURED,
 ];
 
 /// Look at the machine. `hidden` are the ids the user hid; they are checked all the same.
-pub fn check(roots: &Roots, user: &User, hidden: &BTreeSet<String>) -> Advice {
+/// `performance`: the profiles that ask for the performance power profile, as `gamecore
+/// check` names them ("[default]", "the built-in default", `game "wow.exe"`).
+pub fn check(
+    roots: &Roots,
+    user: &User,
+    hidden: &BTreeSet<String>,
+    performance: &[String],
+) -> Advice {
     let distribution = Distribution::read(roots);
     let ntsync = ntsync(roots, &distribution);
     let ntsync_usable = ntsync.outcome == Outcome::Fine;
@@ -404,6 +542,11 @@ pub fn check(roots: &Roots, user: &User, hidden: &BTreeSet<String>) -> Advice {
         (&RESIZABLE_BAR, resizable_bar(roots)),
         (&COMPETITORS, competitors(roots, &distribution)),
         (&BACKGROUND_LOAD, background_load(roots)),
+        (&BATTERY, battery(roots, performance)),
+        #[cfg(feature = "measure")]
+        (&MEASURING, measuring(user, &distribution)),
+        #[cfg(feature = "measure")]
+        (&MEASURED, measured(user, &distribution)),
     ];
     let tips = checks
         .into_iter()
@@ -419,6 +562,186 @@ pub fn check(roots: &Roots, user: &User, hidden: &BTreeSet<String>) -> Advice {
         })
         .collect();
     Advice { distribution, tips }
+}
+
+/// A laptop on battery with a profile that asks for the performance power profile.
+fn battery(roots: &Roots, performance: &[String]) -> Check {
+    let Some(power) = crate::hardware::power_supply(&roots.sys) else {
+        return Check::not_applicable("this machine has no battery");
+    };
+    let found = power.describe();
+    if !power.on_battery {
+        return Check::fine(found);
+    }
+    if performance.is_empty() {
+        return Check::fine(format!(
+            "{found}; no profile asks for the performance power profile"
+        ));
+    }
+    let mut who = performance
+        .iter()
+        .take(3)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if performance.len() > 3 {
+        who.push_str(&format!(" and {} more", performance.len() - 3));
+    }
+    Check::hint(
+        format!("{found}, and power_profile = \"performance\" is set by {who}"),
+        remedy(
+            "For games played on battery, set power_profile = \"balanced\" (or \"keep\", to \
+             leave the profile to the desktop) in [default] or in their profiles; on mains the \
+             performance profile is fine.",
+            Some("power_profile = \"balanced\"".to_string()),
+        ),
+    )
+}
+
+#[cfg(feature = "measure")]
+fn measuring(user: &User, distribution: &Distribution) -> Check {
+    if let Some(found) = &user.mangohud {
+        return Check::fine(format!("MangoHud is installed ({found})"));
+    }
+    let found = "neither the mangohud program nor its Vulkan layer was found";
+    let install = match distribution.family {
+        Family::Nixos => remedy(
+            "Add MangoHud to your configuration and rebuild:",
+            Some("environment.systemPackages = [ pkgs.mangohud ];".to_string()),
+        ),
+        Family::Arch => remedy(
+            "Install MangoHud (lib32-mangohud too for 32-bit games):",
+            Some("sudo pacman -S mangohud lib32-mangohud".to_string()),
+        ),
+        Family::Fedora if distribution.atomic => remedy(
+            "Install MangoHud into the image and reboot:",
+            Some("rpm-ostree install mangohud".to_string()),
+        ),
+        Family::Fedora => remedy(
+            "Install MangoHud:",
+            Some("sudo dnf install mangohud".to_string()),
+        ),
+        Family::Debian => remedy(
+            "Install MangoHud:",
+            Some("sudo apt install mangohud".to_string()),
+        ),
+        Family::Other => remedy(
+            "Install MangoHud from your distribution's packages, or as its README describes.",
+            None,
+        ),
+    };
+    Check::hint(found, install)
+}
+
+#[cfg(feature = "measure")]
+/// What a value is in the words of the configuration, per game: TOML, or on NixOS the
+/// option of the module.
+fn profile_lines(
+    game: &str,
+    settings: &serde_json::Value,
+    distribution: &Distribution,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (key, value) in settings.as_object().into_iter().flatten() {
+        let entries: Vec<(String, &serde_json::Value)> = match value {
+            serde_json::Value::Object(table) => table
+                .iter()
+                .map(|(name, value)| (format!("{key}.\"{name}\""), value))
+                .collect(),
+            other => vec![(key.clone(), other)],
+        };
+        for (path, value) in entries {
+            lines.push(match distribution.family {
+                Family::Nixos => {
+                    format!("services.gamecore.settings.games.\"{game}\".{path} = {value};")
+                }
+                _ => format!("{path} = {value}"),
+            });
+        }
+    }
+    lines
+}
+
+#[cfg(feature = "measure")]
+/// Does the effective profile have these settings already?
+fn has_already(effective: &serde_json::Value, settings: &serde_json::Value) -> bool {
+    settings
+        .as_object()
+        .into_iter()
+        .flatten()
+        .all(|(key, value)| match value {
+            serde_json::Value::Object(table) => table
+                .iter()
+                .all(|(name, value)| effective[key][name] == *value),
+            other => effective[key] == *other,
+        })
+}
+
+#[cfg(feature = "measure")]
+fn measured(user: &User, distribution: &Distribution) -> Check {
+    let records = match &user.measurements {
+        Ok(records) => records,
+        Err(error) => return Check::not_applicable(format!("the results cannot be read: {error}")),
+    };
+    let latest = measure::latest(records);
+    if latest.is_empty() {
+        return Check::not_applicable("no measurement yet ('gamecore measure')");
+    }
+    let mut better = Vec::new();
+    let mut said = Vec::new();
+    let mut copy = Vec::new();
+    for record in latest {
+        let day = crate::day(record.when);
+        let Some(side) = record.winner() else {
+            said.push(format!(
+                "{}, {} ({day}): {}",
+                record.name, record.setting, record.summary
+            ));
+            continue;
+        };
+        let (winner, loser) = match side {
+            measure::Side::A => (&record.a, &record.b),
+            measure::Side::B => (&record.b, &record.a),
+        };
+        let change = record.decisive().map_or(0.0, |c| c.change.abs());
+        let line = format!(
+            "for {} {} = {} measured better than {} ({change:.1} % shorter mean frame time, \
+             more than the noise, {day})",
+            record.name, record.setting, winner.label, loser.label
+        );
+        match user.effective.get(&record.game) {
+            Some(effective) if has_already(effective, &winner.settings) => {
+                said.push(format!("{line}; its profile has it"));
+            }
+            _ => {
+                better.push(line);
+                if distribution.family != Family::Nixos {
+                    copy.push(format!("[games.\"{}\"]", record.game));
+                }
+                copy.extend(profile_lines(&record.game, &winner.settings, distribution));
+            }
+        }
+    }
+    if better.is_empty() {
+        return Check::fine(said.join("; "));
+    }
+    let text = match distribution.family {
+        Family::Nixos => {
+            "Set the value that measured better in the game's profile in your \
+                          configuration (or in the window) and rebuild. A measurement holds \
+                          for the game, the scene and the machine it was made with."
+        }
+        _ => {
+            "Set the value that measured better in the game's profile, in the window or in \
+              the configuration. A measurement holds for the game, the scene and the machine \
+              it was made with."
+        }
+    };
+    let mut found = better.join("; ");
+    if !said.is_empty() {
+        found.push_str(&format!("; {}", said.join("; ")));
+    }
+    Check::hint(found, remedy(text, Some(copy.join("\n"))))
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
@@ -657,13 +980,23 @@ fn cpufreq_driver(roots: &Roots, distribution: &Distribution) -> Check {
             (key.trim() == "vendor_id").then(|| value.trim().to_string())
         })
         .unwrap_or_else(|| "unknown".to_string());
-    if vendor != "AuthenticAMD" {
-        return Check::not_applicable(format!("not an AMD processor ({vendor})"));
-    }
     let cpu = roots.sys.join("devices/system/cpu");
-    let Some(driver) = read_trimmed(&cpu.join("cpu0/cpufreq/scaling_driver"))
-        .or_else(|| read_trimmed(&cpu.join("cpufreq/policy0/scaling_driver")))
-    else {
+    let driver = read_trimmed(&cpu.join("cpu0/cpufreq/scaling_driver"))
+        .or_else(|| read_trimmed(&cpu.join("cpufreq/policy0/scaling_driver")));
+    if vendor != "AuthenticAMD" {
+        // Intel's own driver is the counterpart of amd-pstate; say so, as "powersave" as its
+        // governor looks wrong to many
+        return Check::not_applicable(match driver.as_deref() {
+            Some(driver @ ("intel_pstate" | "intel_cpufreq")) if vendor == "GenuineIntel" => {
+                format!(
+                    "not an AMD processor ({vendor}); the frequency driver is {driver}, Intel's \
+                     own, which is what this processor should use"
+                )
+            }
+            _ => format!("not an AMD processor ({vendor})"),
+        });
+    }
+    let Some(driver) = driver else {
         return Check::not_applicable("no CPU frequency driver is in use");
     };
     if driver.starts_with("amd-pstate") {
@@ -1190,6 +1523,8 @@ pub fn write_hidden(path: &Path, hidden: &BTreeSet<String>) -> Result<(), String
 }
 
 #[cfg(test)]
+// `..player()` fills in the fields about measuring, which only the feature `measure` has
+#[cfg_attr(not(feature = "measure"), allow(clippy::needless_update))]
 mod tests {
     use super::*;
     use crate::testutil::TempDir;
@@ -1217,7 +1552,7 @@ mod tests {
     }
 
     fn advice(tree: &TempDir, user: &User) -> Advice {
-        check(&Roots::under(tree.path()), user, &BTreeSet::new())
+        check(&Roots::under(tree.path()), user, &BTreeSet::new(), &DEFAULT)
     }
 
     fn outcomes(advice: &Advice) -> BTreeMap<&'static str, Outcome> {
@@ -1239,10 +1574,74 @@ mod tests {
             .unwrap_or_default()
     }
 
-    const PLAYER: User = User {
-        nofile_hard: Some(524288),
-        wayland: true,
-    };
+    /// What most configurations ask for: the performance profile from [default].
+    static DEFAULT: std::sync::LazyLock<Vec<String>> =
+        std::sync::LazyLock::new(|| vec!["[default]".to_string()]);
+
+    /// A player with MangoHud and no measurement yet.
+    fn player() -> User {
+        User {
+            nofile_hard: Some(524288),
+            wayland: true,
+            #[cfg(feature = "measure")]
+            mangohud: Some("/usr/bin/mangohud".to_string()),
+            #[cfg(feature = "measure")]
+            measurements: Ok(Vec::new()),
+            #[cfg(feature = "measure")]
+            effective: BTreeMap::new(),
+        }
+    }
+
+    #[cfg(feature = "measure")]
+    /// A measurement of `game` in which B (`frequency`) was better by `change` percent, or
+    /// with `verdict` none was.
+    fn measurement(game: &str, verdict: measure::Verdict) -> Record {
+        let comparison = measure::Comparison {
+            measure: measure::Measure::Mean,
+            a: vec![10.0, 10.1],
+            b: vec![9.5, 9.6],
+            a_mean: 10.05,
+            b_mean: 9.55,
+            a_spread: Some(0.7),
+            b_spread: Some(0.7),
+            change: -4.97,
+            margin: Some(0.3),
+            rounds: 2,
+            verdict,
+        };
+        Record {
+            game: game.to_string(),
+            name: format!("Game ({game})"),
+            when: 1_796_000_000,
+            setting: "x3d_mode".to_string(),
+            a: measure::Value {
+                label: "cache".to_string(),
+                settings: serde_json::json!({"x3d_mode": "cache"}),
+            },
+            b: measure::Value {
+                label: "frequency".to_string(),
+                settings: serde_json::json!({"x3d_mode": "frequency"}),
+            },
+            settle: 10,
+            duration: 30,
+            log: "/home/u/game.csv".to_string(),
+            stretches: Vec::new(),
+            comparisons: vec![comparison],
+            verdict,
+            summary: "no difference larger than the noise between cache and frequency".to_string(),
+        }
+    }
+
+    #[test]
+    fn the_tips_about_measuring_come_with_the_feature_measure() {
+        let ids: Vec<&str> = CATALOGUE.iter().map(|about| about.id).collect();
+        let with = cfg!(feature = "measure");
+        assert_eq!(ids.contains(&"measuring"), with, "{ids:?}");
+        assert_eq!(ids.contains(&"measured"), with, "{ids:?}");
+        let tree = copy_of("nixos-fine");
+        let advice = advice(&tree, &player());
+        assert_eq!(advice.tips.len(), CATALOGUE.len());
+    }
 
     #[test]
     fn every_tip_has_an_id_a_title_and_a_source() {
@@ -1265,7 +1664,7 @@ mod tests {
     #[test]
     fn a_well_set_up_machine_has_nothing_to_improve() {
         let tree = copy_of("nixos-fine");
-        let advice = advice(&tree, &PLAYER);
+        let advice = advice(&tree, &player());
         assert_eq!(advice.distribution.family, Family::Nixos);
         use Outcome::*;
         assert_eq!(
@@ -1279,6 +1678,11 @@ mod tests {
                 ("resizable-bar", Fine),
                 ("competitors", Fine),
                 ("background-load", Fine),
+                ("battery", NotApplicable),
+                #[cfg(feature = "measure")]
+                ("measuring", Fine),
+                #[cfg(feature = "measure")]
+                ("measured", NotApplicable),
             ])
         );
         assert_eq!(advice.hints(), 0);
@@ -1290,11 +1694,55 @@ mod tests {
     }
 
     #[test]
+    fn an_amd_card_with_its_largest_bar_has_nothing_to_improve() {
+        let tree = copy_of("nixos-amd-gpu");
+        let advice = advice(&tree, &player());
+        assert_eq!(advice.distribution.family, Family::Nixos);
+        use Outcome::*;
+        assert_eq!(
+            outcomes(&advice),
+            BTreeMap::from([
+                ("ntsync", Fine),
+                ("fd-limit", NotApplicable),
+                ("max-map-count", Fine),
+                ("cpufreq-driver", Fine),
+                ("nvidia-modeset", NotApplicable),
+                ("resizable-bar", Fine),
+                ("competitors", Fine),
+                ("background-load", Fine),
+                ("battery", NotApplicable),
+                #[cfg(feature = "measure")]
+                ("measuring", Fine),
+                #[cfg(feature = "measure")]
+                ("measured", NotApplicable),
+            ])
+        );
+        assert_eq!(advice.hints(), 0);
+        assert_eq!(
+            tip(&advice, "resizable-bar").found,
+            "0000:2d:00.0 (AMD): BAR 0 is 16 GiB, the card supports up to 16 GiB"
+        );
+        // the why is not NVIDIA's alone: an AMD card's owner knows it by AMD's name
+        let why = tip(&advice, "resizable-bar").why;
+        assert!(why.contains("AMD calls it Smart Access Memory"), "{why}");
+        assert!(tip(&advice, "nvidia-modeset").found.contains("not loaded"));
+        assert!(advice.tips.iter().all(|tip| tip.remedy.is_none()));
+    }
+
+    #[test]
     fn every_tip_has_a_hint_on_a_machine_that_lacks_everything() {
         let tree = copy_of("cachyos-hints");
         let user = User {
             nofile_hard: Some(4096),
             wayland: true,
+            #[cfg(feature = "measure")]
+            mangohud: None,
+            #[cfg(feature = "measure")]
+            measurements: Ok(vec![measurement(
+                "wow.exe",
+                measure::Verdict::Better(measure::Side::B),
+            )]),
+            ..player()
         };
         let advice = advice(&tree, &user);
         assert_eq!(advice.distribution.family, Family::Arch);
@@ -1322,6 +1770,23 @@ mod tests {
         assert!(found("competitors").contains("auto-cpufreq is running (pid 905)"));
         assert!(found("background-load").contains("balance"));
         assert!(found("background-load").contains("mounted on /"));
+        #[cfg(feature = "measure")]
+        {
+            assert!(found("measuring").contains("neither the mangohud program"));
+            assert_eq!(
+                found("measured"),
+                "for Game (wow.exe) x3d_mode = frequency measured better than cache (5.0 % \
+                 shorter mean frame time, more than the noise, 2026-11-30)"
+            );
+            assert_eq!(
+                copied(tip(&advice, "measured")),
+                "[games.\"wow.exe\"]\nx3d_mode = \"frequency\""
+            );
+            assert_eq!(
+                copied(tip(&advice, "measuring")),
+                "sudo pacman -S mangohud lib32-mangohud"
+            );
+        }
 
         assert_eq!(
             copied(tip(&advice, "ntsync")),
@@ -1344,6 +1809,7 @@ mod tests {
         let user = User {
             nofile_hard: Some(524288),
             wayland: false,
+            ..player()
         };
         let advice = advice(&tree, &user);
         assert_eq!(advice.distribution.family, Family::Fedora);
@@ -1359,12 +1825,99 @@ mod tests {
                 ("resizable-bar", NotApplicable),
                 ("competitors", Fine),
                 ("background-load", NotApplicable),
+                ("battery", NotApplicable),
+                #[cfg(feature = "measure")]
+                ("measuring", Fine),
+                #[cfg(feature = "measure")]
+                ("measured", NotApplicable),
             ])
         );
         assert!(tip(&advice, "ntsync").found.contains("6.8"));
         assert!(tip(&advice, "cpufreq-driver")
             .found
             .contains("GenuineIntel"));
+
+        // with intel_pstate in use, as on the captured ThinkPad, that is said to be right
+        let policy = tree.path().join("sys/devices/system/cpu/cpu0/cpufreq");
+        fs::create_dir_all(&policy).unwrap();
+        fs::write(policy.join("scaling_driver"), "intel_pstate\n").unwrap();
+        let advice = check(
+            &Roots::under(tree.path()),
+            &user,
+            &BTreeSet::new(),
+            &DEFAULT,
+        );
+        let driver = tip(&advice, "cpufreq-driver");
+        assert_eq!(driver.outcome, NotApplicable);
+        assert_eq!(
+            driver.found,
+            "not an AMD processor (GenuineIntel); the frequency driver is intel_pstate, Intel's \
+             own, which is what this processor should use"
+        );
+    }
+
+    #[test]
+    fn a_laptop_on_battery_with_the_performance_profile_gets_a_hint() {
+        // the captured ThinkPad: on mains, nothing to say
+        let laptop =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hardware/i5-8350u-laptop");
+        let roots = Roots::under(&laptop);
+        let tip = |roots: &Roots, performance: &[String]| {
+            let advice = check(roots, &player(), &BTreeSet::new(), performance);
+            advice
+                .tips
+                .into_iter()
+                .find(|tip| tip.id == "battery")
+                .unwrap()
+        };
+        let on_mains = tip(&roots, &DEFAULT);
+        assert_eq!(on_mains.outcome, Outcome::Fine);
+        assert_eq!(on_mains.found, "on AC (BAT0 81 %, BAT1 96 %)");
+
+        // the same laptop with the adapter pulled
+        let dir = TempDir::new("advice-battery");
+        let class = dir.path().join("sys/class/power_supply");
+        for (supply, files) in [
+            ("AC", &[("type", "Mains"), ("online", "0")][..]),
+            (
+                "BAT0",
+                &[
+                    ("type", "Battery"),
+                    ("status", "Discharging"),
+                    ("capacity", "47"),
+                ],
+            ),
+        ] {
+            fs::create_dir_all(class.join(supply)).unwrap();
+            for (file, value) in files {
+                fs::write(class.join(supply).join(file), value).unwrap();
+            }
+        }
+        let roots = Roots::under(dir.path());
+        let inherited = vec![
+            "the built-in default".to_string(),
+            "game \"wow.exe\"".to_string(),
+        ];
+        let on_battery = tip(&roots, &inherited);
+        assert_eq!(on_battery.outcome, Outcome::Hint);
+        assert_eq!(
+            on_battery.found,
+            "on battery (BAT0 47 %), and power_profile = \"performance\" is set by the built-in \
+             default, game \"wow.exe\""
+        );
+        assert_eq!(
+            on_battery.remedy.unwrap().copy.as_deref(),
+            Some("power_profile = \"balanced\"")
+        );
+        assert!(on_battery.why.contains("power-profiles-daemon"));
+        // nobody asks for performance: nothing to improve
+        assert_eq!(tip(&roots, &[]).outcome, Outcome::Fine);
+        // and a machine without a battery has nothing to do with it
+        let desktop = copy_of("nixos-fine");
+        assert_eq!(
+            tip(&Roots::under(desktop.path()), &DEFAULT).outcome,
+            Outcome::NotApplicable
+        );
     }
 
     #[test]
@@ -1377,7 +1930,7 @@ mod tests {
         let tree = copy_of("nixos-fine");
         let device = tree.path().join("dev/ntsync");
         fs::set_permissions(&device, fs::Permissions::from_mode(0o444)).unwrap();
-        let advice = advice(&tree, &PLAYER);
+        let advice = advice(&tree, &player());
         let ntsync = tip(&advice, "ntsync");
         assert_eq!(ntsync.outcome, Outcome::Hint);
         assert!(ntsync.found.contains("cannot open"), "{}", ntsync.found);
@@ -1392,6 +1945,7 @@ mod tests {
         let x11 = User {
             nofile_hard: Some(524288),
             wayland: false,
+            ..player()
         };
         let advice = advice(&tree, &x11);
         let modeset = tip(&advice, "nvidia-modeset");
@@ -1406,6 +1960,7 @@ mod tests {
         let user = User {
             nofile_hard: Some(4096),
             wayland: true,
+            ..player()
         };
         let advice = advice(&tree, &user);
         // pausing a btrfs balance changes no configuration; everything else is a line for it
@@ -1441,7 +1996,7 @@ mod tests {
     #[test]
     fn kernel_parameters_go_where_the_distribution_keeps_them() {
         let tree = copy_of("cachyos-hints");
-        let user = PLAYER;
+        let user = player();
         let param = |os_release: &str| {
             fs::write(tree.path().join("etc/os-release"), os_release).unwrap();
             let advice = advice(&tree, &user);
@@ -1492,6 +2047,65 @@ mod tests {
         assert!(!Distribution::parse("ID=fedora\nVARIANT_ID=workstation").atomic);
     }
 
+    #[cfg(feature = "measure")]
+    #[test]
+    fn a_measured_winner_is_a_hint_until_the_profile_has_it() {
+        use measure::{Side, Verdict};
+        let tree = copy_of("nixos-fine");
+        let won = measurement("427520", Verdict::Better(Side::B));
+        let user = User {
+            measurements: Ok(vec![won.clone()]),
+            ..player()
+        };
+        let first = advice(&tree, &user);
+        let measured = tip(&first, "measured");
+        assert_eq!(measured.outcome, Outcome::Hint);
+        // on NixOS a line of the module's options
+        assert_eq!(
+            copied(measured),
+            "services.gamecore.settings.games.\"427520\".x3d_mode = \"frequency\";"
+        );
+        assert!(measured.remedy.as_ref().unwrap().text.contains("rebuild"));
+
+        // the running daemon says the profile has it already
+        let user = User {
+            measurements: Ok(vec![won.clone()]),
+            effective: BTreeMap::from([(
+                "427520".to_string(),
+                serde_json::json!({"x3d_mode": "frequency", "sysfs": {}}),
+            )]),
+            ..player()
+        };
+        let measured = tip(&advice(&tree, &user), "measured").clone();
+        assert_eq!(measured.outcome, Outcome::Fine);
+        assert!(
+            measured.found.ends_with("; its profile has it"),
+            "{}",
+            measured.found
+        );
+
+        // no difference beyond the noise: said, nothing to do; the newest result counts
+        let mut same = measurement("427520", Verdict::Same);
+        same.when += 60;
+        let user = User {
+            measurements: Ok(vec![won, same]),
+            ..player()
+        };
+        let measured = tip(&advice(&tree, &user), "measured").clone();
+        assert_eq!(measured.outcome, Outcome::Fine);
+        assert!(measured
+            .found
+            .contains("no difference larger than the noise"));
+
+        let user = User {
+            measurements: Err("measurements.json: expected value".to_string()),
+            ..player()
+        };
+        let measured = tip(&advice(&tree, &user), "measured").clone();
+        assert_eq!(measured.outcome, Outcome::NotApplicable);
+        assert!(measured.found.contains("cannot be read"));
+    }
+
     #[test]
     fn hidden_tips_are_checked_but_neither_counted_nor_shown() {
         let tree = copy_of("cachyos-hints");
@@ -1499,18 +2113,21 @@ mod tests {
         let user = User {
             nofile_hard: Some(4096),
             wayland: true,
+            ..player()
         };
-        let advice = check(&Roots::under(tree.path()), &user, &hidden);
+        let advice = check(&Roots::under(tree.path()), &user, &hidden, &DEFAULT);
         assert!(tip(&advice, "ntsync").hidden);
         assert_eq!(tip(&advice, "ntsync").outcome, Outcome::Hint);
-        assert_eq!(advice.hints(), CATALOGUE.len() - 2);
+        // nine hints there, the two about measuring are none for this player
+        assert_eq!(advice.hints(), 7);
 
         let text = advice.describe(false);
-        assert!(text.contains("6 hints:"), "{text}");
+        assert!(text.contains("7 hints:"), "{text}");
+        assert!(!text.contains("\nmeasuring – "), "{text}");
         assert!(!text.contains("\nntsync – "));
         assert!(text.contains("Hidden: ntsync, fd-limit"));
         let all = advice.describe(true);
-        assert!(all.contains("8 hints:"));
+        assert!(all.contains("9 hints:"));
         assert!(
             all.contains("\nntsync – Fast synchronisation for Wine and Proton (ntsync) (hidden)")
         );
@@ -1520,7 +2137,7 @@ mod tests {
     #[test]
     fn the_text_lists_hints_in_full_and_the_rest_in_one_line() {
         let tree = copy_of("fedora-old-kernel");
-        let advice = advice(&tree, &PLAYER);
+        let advice = advice(&tree, &player());
         let text = advice.describe(false);
         assert!(text
             .starts_with("Remedies for: Fedora Linux 40 (Workstation Edition) (Fedora family)\n"));
@@ -1530,8 +2147,13 @@ mod tests {
         assert!(!text.contains("source:"));
 
         let tree = copy_of("cachyos-hints");
-        let text =
-            super::check(&Roots::under(tree.path()), &PLAYER, &BTreeSet::new()).describe(false);
+        let text = super::check(
+            &Roots::under(tree.path()),
+            &player(),
+            &BTreeSet::new(),
+            &DEFAULT,
+        )
+        .describe(false);
         assert!(text.contains("\nmax-map-count – Memory map limit (vm.max_map_count)\n  found:   "));
         assert!(text.contains(
             "  source:  Fedora change: Increase vm.max_map_count value – https://fedoraproject.org/wiki/Changes/IncreaseVmMaxMapCount\n"
@@ -1541,7 +2163,7 @@ mod tests {
     #[test]
     fn the_json_names_every_field() {
         let tree = copy_of("cachyos-hints");
-        let advice = advice(&tree, &PLAYER);
+        let advice = advice(&tree, &player());
         let value: serde_json::Value = serde_json::from_str(&advice.to_json()).unwrap();
         assert_eq!(value["distribution"]["family"], "arch");
         assert_eq!(value["distribution"]["id"], "cachyos");
@@ -1555,7 +2177,13 @@ mod tests {
         assert!(ntsync["found"].is_string() && ntsync["why"].is_string());
         let tree = copy_of("fedora-old-kernel");
         let value: serde_json::Value = serde_json::from_str(
-            &super::check(&Roots::under(tree.path()), &PLAYER, &BTreeSet::new()).to_json(),
+            &super::check(
+                &Roots::under(tree.path()),
+                &player(),
+                &BTreeSet::new(),
+                &DEFAULT,
+            )
+            .to_json(),
         )
         .unwrap();
         assert_eq!(value["tips"][0]["outcome"], "not-applicable");

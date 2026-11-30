@@ -76,6 +76,11 @@ impl Notifier {
         }
     }
 
+    /// Does systemd wait to hear that the daemon is ready? Not where it was started by hand.
+    pub fn waits(&self) -> bool {
+        self.socket.is_some()
+    }
+
     /// Start-up is complete, or a reload is: the daemon works with its configuration.
     pub fn ready(&mut self) {
         self.send("READY=1");
@@ -206,6 +211,9 @@ mod tests {
         notifier.stopping();
         notifier.alive(Instant::now());
         assert!(notifier.socket.is_none() && notifier.watchdog.is_none());
+        // nobody waits for the daemon, so it may ask the bus before its first scan
+        assert!(!notifier.waits());
+        assert!(for_socket(OsStr::new("@gamecore-test"), None).waits());
 
         // an address of a kind this program does not speak is like none
         let odd = Notifier::new(Some(OsStr::new("vsock:2:1234")), None, None, 1);

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Checks that GameCore can be used as a flake input from a release tarball, the way the README
-# says:
+# Checks that GameCore can be used as a flake input from a release tarball, the way
+# docs/installation.md says:
 #
 #   inputs.gamecore.url = "https://github.com/dMopp/gamecore/archive/refs/tags/vVERSION.tar.gz";
 #
 # It packs a commit the way GitHub packs a tag (one top-level directory gamecore-VERSION/),
 # serves the file on localhost under the same path, and builds a small NixOS configuration that
-# takes it as an input: the module with the README's example settings, the unit, the checked
+# takes it as an input: the module with the example settings of docs/installation.md, the unit, the checked
 # configuration file, the daemon and the window.
 #
 #   scripts/check-tarball-input.sh [REPOSITORY [REF]]     (default: this repository, HEAD)

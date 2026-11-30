@@ -3,11 +3,14 @@
 
 use serde_json::{json, Value};
 
-use crate::config::{Layer, PowerProfile, ScxMode, SCX_KEEP, SCX_NONE};
+use crate::config::{
+    CpuWeight, Layer, Nice, PowerProfile, ScxMode, SCX_KEEP, SCX_NONE, THREADS_KEEP,
+};
 use crate::model::{Game, Origin, State};
 use crate::protocol::{reference_json, Imported, Kind, PowerForm, Profile, ProfileList, Source};
 use crate::view::{
-    game_title, power_name, running_layer, scheduler_text, scx_mode_name, Field, Machine,
+    cores_text, game_title, io_text, nice_text, power_name, running_layer, scheduler_text,
+    scx_mode_name, weight_text, Field, Machine,
 };
 
 /// How the editor was opened.
@@ -309,6 +312,9 @@ pub fn from_game(game: &Game, list: &ProfileList, machine: &Machine) -> Draft {
     let mut layer = draft.profile.layer();
     layer.x3d_mode = layer.x3d_mode.or(running.x3d_mode);
     layer.disable_split_lock = layer.disable_split_lock.or(running.disable_split_lock);
+    // only when it is on: off is the built-in value, and a daemon from before the setting
+    // would refuse the key
+    layer.inhibit_idle = layer.inhibit_idle.or(running.inhibit_idle.filter(|on| *on));
     layer.power_profile = layer.power_profile.or(running.power_profile);
     // a daemon from before the sched_ext scheduler would refuse its keys
     let scx = list.knows_scx();
@@ -321,6 +327,15 @@ pub fn from_game(game: &Game, list: &ProfileList, machine: &Machine) -> Draft {
         .as_deref()
         .is_some_and(|scheduler| scheduler != SCX_NONE && scheduler != SCX_KEEP);
     layer.scx_mode = layer.scx_mode.or(running.scx_mode.filter(|_| named));
+    // the same for the priorities and cores
+    let threads = list.knows_threads();
+    layer.nice = layer.nice.or(running.nice.filter(|_| threads));
+    let weight = list.knows_weight();
+    layer.cpu_weight = layer.cpu_weight.or(running.cpu_weight.filter(|_| weight));
+    layer.io_priority = layer
+        .io_priority
+        .or(running.io_priority.filter(|_| threads));
+    layer.pin_cores = layer.pin_cores.or(running.pin_cores.filter(|_| threads));
     layer.start = layer.start.or(running.start);
     layer.stop = layer.stop.or(running.stop);
     draft.profile.set_layer(layer);
@@ -344,6 +359,9 @@ fn effective_here(mut layer: Layer, machine: &Machine) -> Layer {
     if !works(Field::DisableSplitLock) {
         layer.disable_split_lock = None;
     }
+    if !works(Field::InhibitIdle) {
+        layer.inhibit_idle = None;
+    }
     let offered = layer
         .power_profile
         .is_some_and(|profile| machine.offers(profile));
@@ -359,7 +377,139 @@ fn effective_here(mut layer: Layer, machine: &Machine) -> Layer {
         layer.scx_scheduler = None;
         layer.scx_mode = None;
     }
+    if !works(Field::Nice) {
+        layer.nice = None;
+    }
+    if !works(Field::CpuWeight) {
+        layer.cpu_weight = None;
+    }
+    if !works(Field::IoPriority) {
+        layer.io_priority = None;
+    }
+    let offered = layer
+        .pin_cores
+        .as_deref()
+        .is_some_and(|cores| machine.offers_cores(cores));
+    if !works(Field::PinCores) || !offered {
+        layer.pin_cores = None;
+    }
     layer
+}
+
+/// What the editor offers for the CPU priority: saying nothing (`inherit`), every nice value
+/// from the highest priority to the lowest, and leaving the priority alone, as (label, value).
+pub fn nice_choices(inherit: &str) -> Vec<(String, Option<Nice>)> {
+    std::iter::once((inherit.to_string(), None))
+        .chain((Nice::MIN..=Nice::MAX).map(|value| {
+            let nice = Nice::Value(value);
+            (nice_text(nice), Some(nice))
+        }))
+        .chain(std::iter::once((nice_text(Nice::Keep), Some(Nice::Keep))))
+        .collect()
+}
+
+/// What the editor offers for the CPU weight: saying nothing (`inherit`), a range of weights
+/// around systemd's default of 100, and leaving the weight alone; a weight that is chosen
+/// (`current`) and none of these stays in the list.
+pub fn weight_choices(
+    inherit: &str,
+    current: Option<CpuWeight>,
+) -> Vec<(String, Option<CpuWeight>)> {
+    let mut values: Vec<u32> = vec![10, 25, 50, 100, 200, 500, 1000, 2000, 5000, 10000];
+    if let Some(CpuWeight::Value(value)) = current {
+        if !values.contains(&value) {
+            values.push(value);
+            values.sort_unstable();
+        }
+    }
+    std::iter::once((inherit.to_string(), None))
+        .chain(values.into_iter().map(|value| {
+            let weight = CpuWeight::Value(value);
+            (weight_text(weight), Some(weight))
+        }))
+        .chain(std::iter::once((
+            weight_text(CpuWeight::Keep),
+            Some(CpuWeight::Keep),
+        )))
+        .collect()
+}
+
+/// What the editor offers for the I/O priority: saying nothing (`inherit`), best effort and
+/// realtime with their levels, idle, and leaving the priority alone; a value that is chosen
+/// (`current`) and none of these stays in the list.
+pub fn io_choices(inherit: &str, current: Option<&str>) -> Vec<(String, Option<String>)> {
+    let mut values: Vec<String> = (0..8).map(|level| format!("best-effort/{level}")).collect();
+    values.extend((0..8).map(|level| format!("realtime/{level}")));
+    values.push("idle".to_string());
+    if let Some(current) = current.filter(|c| *c != THREADS_KEEP && !values.iter().any(|v| v == c))
+    {
+        values.push(current.to_string());
+    }
+    values.push(THREADS_KEEP.to_string());
+    std::iter::once((inherit.to_string(), None))
+        .chain(
+            values
+                .into_iter()
+                .map(|value| (io_text(&value), Some(value))),
+        )
+        .collect()
+}
+
+/// One choice of the row that pins a game to cores.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoresChoice {
+    pub label: String,
+    /// None: the profile says nothing. Else `cache`, `p-cores`, `keep`, or for the choice
+    /// "CPU list" the list as it is chosen (empty while none is).
+    pub value: Option<String>,
+    /// The choice that takes a list of CPUs.
+    pub list: bool,
+    /// The machine lacks this named choice; it is listed only because it is chosen.
+    pub missing: bool,
+}
+
+/// What the editor offers for `pin_cores` in a game profile: saying nothing (`inherit`), the
+/// named choices this machine has (with their CPUs), a list of CPUs, and leaving the cores
+/// alone. A named choice that is chosen (`current`) although the machine lacks it stays,
+/// marked.
+pub fn cores_choices(inherit: &str, current: Option<&str>, machine: &Machine) -> Vec<CoresChoice> {
+    let mut choices = vec![CoresChoice {
+        label: inherit.to_string(),
+        value: None,
+        list: false,
+        missing: false,
+    }];
+    for name in ["cache", "p-cores"] {
+        let cpus = machine.cores.as_ref().and_then(|cores| cores.get(name));
+        let offered = machine.offers_cores(name);
+        if offered || current == Some(name) {
+            let label = match (cpus, offered) {
+                (Some(cpus), _) => format!("{} (CPUs {cpus})", cores_text(name)),
+                (None, true) => cores_text(name),
+                (None, false) => format!("{} (not available here)", cores_text(name)),
+            };
+            choices.push(CoresChoice {
+                label,
+                value: Some(name.to_string()),
+                list: false,
+                missing: !offered,
+            });
+        }
+    }
+    let list = current.filter(|value| !["cache", "p-cores", THREADS_KEEP].contains(value));
+    choices.push(CoresChoice {
+        label: "CPU list".to_string(),
+        value: Some(list.unwrap_or_default().to_string()),
+        list: true,
+        missing: false,
+    });
+    choices.push(CoresChoice {
+        label: cores_text(THREADS_KEEP),
+        value: Some(THREADS_KEEP.to_string()),
+        list: false,
+        missing: false,
+    });
+    choices
 }
 
 /// One choice of the row that sets the power profile.
@@ -451,32 +601,85 @@ pub fn scheduler_choices(
     choices
 }
 
-/// What the editor offers for the scheduler mode: saying nothing (`inherit`) and the modes of
-/// scx_loader, as (label, value).
-pub fn mode_choices(inherit: &str) -> Vec<(String, Option<ScxMode>)> {
-    std::iter::once((inherit.to_string(), None))
-        .chain(
-            ScxMode::ALL
-                .into_iter()
-                .map(|mode| (scx_mode_name(mode).to_string(), Some(mode))),
-        )
-        .collect()
+/// One choice of the row that sets the scheduler mode.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModeChoice {
+    pub label: String,
+    /// None: the profile says nothing, the mode is inherited.
+    pub value: Option<ScxMode>,
+    /// Not a mode of the scheduler; listed only because it is chosen.
+    pub stale: bool,
 }
 
-/// What the mode row says about `mode` with the scheduler the profile ends up with: that it
-/// is of no use without a scheduler, or that scx_loader has no arguments of its own for it.
-pub fn mode_note(scheduler: &str, mode: ScxMode, machine: &Machine) -> Option<String> {
-    if scheduler == SCX_NONE || scheduler == SCX_KEEP {
-        return Some("Only used with a scheduler".to_string());
+/// What the editor offers for the mode of `scheduler`, the scheduler the profile ends up with:
+/// saying nothing (`inherit`) and the modes scx_loader has for it. A chosen mode (`chosen`)
+/// that is not one of them stays in the list, marked, so that it does not vanish unseen.
+/// Where nothing is known about the scheduler's modes - no scheduler, or one scx_loader does
+/// not offer here - all five are offered. The second value: is there anything to choose? Not
+/// for a scheduler that has no mode but auto, unless a mode that is none of its is chosen.
+pub fn mode_choices(
+    inherit: &str,
+    scheduler: &str,
+    chosen: Option<ScxMode>,
+    machine: &Machine,
+) -> (Vec<ModeChoice>, bool) {
+    let choice = |label: String, value, stale| ModeChoice {
+        label,
+        value,
+        stale,
+    };
+    let known = machine.modes_of(scheduler);
+    let mut choices = vec![choice(inherit.to_string(), None, false)];
+    for mode in ScxMode::ALL {
+        if known.is_none_or(|modes| modes.contains(&mode)) {
+            choices.push(choice(scx_mode_name(mode).to_string(), Some(mode), false));
+        }
     }
-    (machine.offers_scheduler(scheduler) && !machine.mode_has_arguments(scheduler, mode)).then(
-        || {
+    let stale = chosen.filter(|mode| known.is_some_and(|modes| !modes.contains(mode)));
+    if let Some(mode) = stale {
+        choices.push(choice(
             format!(
-                "scx_loader has no arguments of its own for this mode of {scheduler}: it runs \
-                 with the scheduler's defaults"
-            )
-        },
-    )
+                "{} (not a mode of {scheduler}, runs as Auto)",
+                scx_mode_name(mode)
+            ),
+            Some(mode),
+            true,
+        ));
+    }
+    let open = known.is_none_or(|modes| modes.len() > 1) || stale.is_some();
+    (choices, open)
+}
+
+/// What the mode row says with `scheduler`, the scheduler the profile ends up with, and the
+/// mode chosen (`mode`; None: `inherited` is in effect): that a mode is of no use without a
+/// scheduler, that the scheduler has no modes, or that the mode is none of its and the
+/// scheduler runs as in auto.
+pub fn mode_note(
+    scheduler: &str,
+    mode: Option<ScxMode>,
+    inherited: ScxMode,
+    machine: &Machine,
+) -> Option<String> {
+    if scheduler == SCX_NONE || scheduler == SCX_KEEP {
+        return mode.map(|_| "Only used with a scheduler".to_string());
+    }
+    let modes = machine.modes_of(scheduler)?;
+    let unfit = |mode: ScxMode| !modes.contains(&mode);
+    match mode {
+        Some(mode) if unfit(mode) => Some(format!(
+            "{scheduler} has no {} mode in scx_loader: it would run as Auto. Choose a mode it \
+             has to save the profile.",
+            scx_mode_name(mode)
+        )),
+        _ if modes.len() <= 1 => Some(format!(
+            "{scheduler} has no modes in scx_loader; it always runs with its own defaults"
+        )),
+        None if unfit(inherited) => Some(format!(
+            "Inherits {}, which is not a mode of {scheduler} in scx_loader: it runs as Auto",
+            scx_mode_name(inherited)
+        )),
+        _ => None,
+    }
 }
 
 /// What deleting a profile does, as the question to the user.
@@ -778,7 +981,7 @@ mod tests {
     }
 
     #[test]
-    fn the_scheduler_choices_are_what_scx_loader_offers_and_the_mode_says_when_it_sets_nothing() {
+    fn the_scheduler_choices_are_what_scx_loader_offers_and_the_modes_those_it_has() {
         use crate::config::ScxMode;
         let labels = |choices: &[SchedulerChoice]| -> Vec<String> {
             choices.iter().map(|choice| choice.label.clone()).collect()
@@ -788,6 +991,7 @@ mod tests {
             scheduler_modes: [
                 ("scx_bpfland".to_string(), ScxMode::ALL.to_vec()),
                 ("scx_lavd".to_string(), vec![ScxMode::Auto, ScxMode::Gaming]),
+                ("scx_rusty".to_string(), vec![ScxMode::Auto]),
             ]
             .into(),
             ..Machine::default()
@@ -824,43 +1028,99 @@ mod tests {
         );
         assert!(!unknown[1].missing);
 
-        // the modes, always all five; a remark where scx_loader has nothing of its own
-        let modes = mode_choices("Inherit");
-        assert_eq!(
-            labels(
-                &modes
-                    .iter()
-                    .map(|m| SchedulerChoice {
-                        label: m.0.clone(),
-                        value: None,
-                        missing: false
-                    })
-                    .collect::<Vec<_>>()
+        // the modes scx_loader has for the scheduler; all five where nothing is known
+        let machine = Machine {
+            schedulers: Some(
+                ["scx_bpfland", "scx_lavd", "scx_rusty"]
+                    .map(String::from)
+                    .to_vec(),
             ),
-            [
-                "Inherit",
-                "Auto",
-                "Gaming",
-                "Power save",
-                "Low latency",
-                "Server"
-            ]
-        );
-        assert_eq!(modes[2].1, Some(ScxMode::Gaming));
-        assert_eq!(mode_note("scx_lavd", ScxMode::Gaming, &machine), None);
+            ..machine
+        };
+        let modes = |scheduler: &str, chosen| -> (Vec<String>, bool) {
+            let (choices, open) = mode_choices("Inherit", scheduler, chosen, &machine);
+            (choices.iter().map(|c| c.label.clone()).collect(), open)
+        };
+        let all = [
+            "Inherit",
+            "Auto",
+            "Gaming",
+            "Power save",
+            "Low latency",
+            "Server",
+        ];
         assert_eq!(
-            mode_note("scx_lavd", ScxMode::Server, &machine).as_deref(),
-            Some("scx_loader has no arguments of its own for this mode of scx_lavd: it runs with the scheduler's defaults")
+            modes("scx_bpfland", None),
+            (all.map(String::from).to_vec(), true)
+        );
+        for scheduler in ["none", "keep", "scx_cake"] {
+            assert_eq!(
+                modes(scheduler, Some(ScxMode::Server)).0,
+                all,
+                "{scheduler}"
+            );
+        }
+        assert_eq!(
+            modes("scx_lavd", Some(ScxMode::Gaming)),
+            (vec!["Inherit".into(), "Auto".into(), "Gaming".into()], true)
+        );
+        // a chosen mode the scheduler has not stays, marked
+        let (choices, open) = mode_choices("Inherit", "scx_lavd", Some(ScxMode::Server), &machine);
+        assert_eq!(
+            choices[3],
+            ModeChoice {
+                label: "Server (not a mode of scx_lavd, runs as Auto)".to_string(),
+                value: Some(ScxMode::Server),
+                stale: true,
+            }
+        );
+        assert!(open && !choices[2].stale);
+        // a scheduler without modes: nothing to choose, unless a stale mode is to be changed
+        assert_eq!(
+            modes("scx_rusty", None),
+            (vec!["Inherit".into(), "Auto".into()], false)
         );
         assert_eq!(
-            mode_note("none", ScxMode::Server, &machine).as_deref(),
-            Some("Only used with a scheduler")
+            modes("scx_rusty", Some(ScxMode::Gaming)),
+            (
+                vec![
+                    "Inherit".into(),
+                    "Auto".into(),
+                    "Gaming (not a mode of scx_rusty, runs as Auto)".into()
+                ],
+                true
+            )
+        );
+
+        // what the row says
+        let note = |scheduler, mode, inherited| mode_note(scheduler, mode, inherited, &machine);
+        assert_eq!(note("scx_lavd", Some(ScxMode::Gaming), ScxMode::Auto), None);
+        assert_eq!(note("scx_lavd", None, ScxMode::Gaming), None);
+        assert_eq!(
+            note("scx_lavd", Some(ScxMode::Server), ScxMode::Auto).as_deref(),
+            Some(
+                "scx_lavd has no Server mode in scx_loader: it would run as Auto. Choose a mode \
+                 it has to save the profile."
+            )
         );
         assert_eq!(
-            mode_note("keep", ScxMode::Server, &machine).as_deref(),
-            Some("Only used with a scheduler")
+            note("scx_lavd", None, ScxMode::Server).as_deref(),
+            Some("Inherits Server, which is not a mode of scx_lavd in scx_loader: it runs as Auto")
         );
-        assert_eq!(mode_note("scx_cake", ScxMode::Server, &machine), None);
+        for mode in [None, Some(ScxMode::Auto)] {
+            assert_eq!(
+                note("scx_rusty", mode, ScxMode::Gaming).as_deref(),
+                Some("scx_rusty has no modes in scx_loader; it always runs with its own defaults")
+            );
+        }
+        for scheduler in ["none", "keep"] {
+            assert_eq!(
+                note(scheduler, Some(ScxMode::Server), ScxMode::Auto).as_deref(),
+                Some("Only used with a scheduler")
+            );
+            assert_eq!(note(scheduler, None, ScxMode::Server), None);
+        }
+        assert_eq!(note("scx_cake", Some(ScxMode::Server), ScxMode::Auto), None);
     }
 
     #[test]
@@ -1123,5 +1383,57 @@ mod tests {
         let draft = from_game(&game, &list(), &machine());
         assert_eq!(draft.profile.x3d_mode, None);
         assert_eq!(draft.profile.power_profile, Some(PowerProfile::Performance));
+    }
+
+    #[test]
+    fn the_editor_offers_every_priority_and_the_cores_this_machine_has() {
+        use crate::config::Nice;
+        let nices = nice_choices("Inherit");
+        assert_eq!(nices.len(), 42);
+        assert_eq!(
+            nices[1],
+            ("-20 (higher priority)".to_string(), Some(Nice::Value(-20)))
+        );
+        assert_eq!(nices[21].0, "0 (normal)");
+        assert_eq!(nices[41], ("Leave alone".to_string(), Some(Nice::Keep)));
+
+        let ios = io_choices("Inherit", Some("best-effort/0"));
+        assert_eq!(ios.len(), 19);
+        assert_eq!(
+            ios[1],
+            (
+                "Best effort, level 0".to_string(),
+                Some("best-effort/0".to_string())
+            )
+        );
+        assert_eq!(ios[17].0, "Idle");
+        // a value written some other way stays in the list
+        assert_eq!(io_choices("Inherit", Some("realtime/9")).len(), 20);
+
+        let x3d = Machine {
+            cores: Some([("cache".to_string(), "0-7,16-23".to_string())].into()),
+            ..Machine::default()
+        };
+        let labels = |choices: &[CoresChoice]| -> Vec<String> {
+            choices.iter().map(|choice| choice.label.clone()).collect()
+        };
+        assert_eq!(
+            labels(&cores_choices("Inherit", None, &x3d)),
+            [
+                "Inherit",
+                "Cores with the larger L3 cache (CPUs 0-7,16-23)",
+                "CPU list",
+                "Leave alone"
+            ]
+        );
+        // P-cores chosen on a machine without them stay, marked; a list is kept for its row
+        let chosen = cores_choices("Inherit", Some("p-cores"), &x3d);
+        assert_eq!(chosen[2].label, "P-cores (not available here)");
+        assert!(chosen[2].missing);
+        let listed = cores_choices("Inherit", Some("2-5"), &x3d);
+        let list = listed.iter().find(|choice| choice.list).unwrap();
+        assert_eq!(list.value.as_deref(), Some("2-5"));
+        // nothing known about the machine: the named choices are offered
+        assert_eq!(cores_choices("Inherit", None, &Machine::default()).len(), 5);
     }
 }

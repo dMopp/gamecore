@@ -6,7 +6,9 @@ use std::time::Instant;
 
 use proptest::prelude::*;
 
-use crate::config::{Config, PowerProfile, ScxMode, ScxScheduler, X3dMode};
+use crate::config::{
+    Config, CpuWeight, IoPriority, Nice, PowerProfile, ScxMode, ScxScheduler, X3dMode,
+};
 use crate::profile::{self, Layer, Origin, RegexProfile, RegexProfiles, Target};
 use crate::scanner::{self, Proc};
 
@@ -40,6 +42,23 @@ fn scx_scheduler() -> impl Strategy<Value = ScxScheduler> {
     ]
 }
 
+fn nice() -> impl Strategy<Value = Nice> {
+    prop_oneof![
+        Just(Nice::Keep),
+        (Nice::MIN..=Nice::MAX).prop_map(Nice::Value)
+    ]
+}
+
+fn io_priority() -> impl Strategy<Value = IoPriority> {
+    prop_oneof![
+        Just("keep".to_string()),
+        Just("idle".to_string()),
+        (0u8..8).prop_map(|level| format!("realtime/{level}")),
+        (0u8..8).prop_map(|level| format!("best-effort/{level}")),
+    ]
+    .prop_map(|text| IoPriority::try_from(text).expect("a valid I/O priority"))
+}
+
 /// A few free settings of both kinds, each with a value or "keep" (None).
 fn free_settings() -> impl Strategy<Value = BTreeMap<String, Option<String>>> {
     let name = prop_oneof![
@@ -52,7 +71,18 @@ fn free_settings() -> impl Strategy<Value = BTreeMap<String, Option<String>>> {
         Just("1".to_string()),
         Just("madvise".to_string()),
     ]);
-    proptest::collection::btree_map(name, value, 0..3)
+    let unit = proptest::option::of(prop_oneof![
+        Just("frozen".to_string()),
+        Just("stopped".to_string()),
+    ]);
+    (
+        proptest::collection::btree_map(name, value, 0..3),
+        proptest::collection::btree_map(Just("nix-daemon.service".to_string()), unit, 0..2),
+    )
+        .prop_map(|(mut files, units)| {
+            files.extend(units);
+            files
+        })
 }
 
 fn layer() -> impl Strategy<Value = Layer> {
@@ -62,6 +92,13 @@ fn layer() -> impl Strategy<Value = Layer> {
         proptest::option::of(power_profile()),
         proptest::option::of(scx_scheduler()),
         proptest::option::of(proptest::sample::select(ScxMode::ALL.to_vec())),
+        proptest::option::of(any::<bool>()),
+        proptest::option::of(nice()),
+        proptest::option::of(prop_oneof![
+            Just(CpuWeight::Keep),
+            (CpuWeight::MIN..=CpuWeight::MAX).prop_map(CpuWeight::Value)
+        ]),
+        proptest::option::of(io_priority()),
         proptest::option::of(".{0,12}"),
         proptest::option::of(".{0,12}"),
         free_settings(),
@@ -73,6 +110,10 @@ fn layer() -> impl Strategy<Value = Layer> {
                 power_profile,
                 scx_scheduler,
                 scx_mode,
+                inhibit_idle,
+                nice,
+                cpu_weight,
+                io_priority,
                 start,
                 stop,
                 free,
@@ -82,6 +123,12 @@ fn layer() -> impl Strategy<Value = Layer> {
                 power_profile,
                 scx_scheduler,
                 scx_mode,
+                inhibit_idle,
+                nice,
+                cpu_weight,
+                io_priority,
+                // only a game's own profile may set it; the unit tests cover it
+                pin_cores: None,
                 start,
                 stop,
                 free,
@@ -131,17 +178,34 @@ fn toml_lines(layer: &Layer) -> String {
     if let Some(value) = layer.scx_mode {
         lines.push_str(&format!("scx_mode = \"{}\"\n", value.key()));
     }
+    match layer.nice {
+        Some(Nice::Value(nice)) => lines.push_str(&format!("nice = {nice}\n")),
+        Some(Nice::Keep) => lines.push_str("nice = \"keep\"\n"),
+        None => {}
+    }
+    match layer.cpu_weight {
+        Some(CpuWeight::Value(weight)) => lines.push_str(&format!("cpu_weight = {weight}\n")),
+        Some(CpuWeight::Keep) => lines.push_str("cpu_weight = \"keep\"\n"),
+        None => {}
+    }
+    if let Some(value) = layer.io_priority {
+        lines.push_str(&format!("io_priority = \"{}\"\n", value.key()));
+    }
     if let Some(value) = &layer.start {
         lines.push_str(&format!("start = {}\n", toml_string(value)));
     }
     if let Some(value) = &layer.stop {
         lines.push_str(&format!("stop = {}\n", toml_string(value)));
     }
-    for table in ["sysfs", "sysctl"] {
+    if let Some(value) = layer.inhibit_idle {
+        lines.push_str(&format!("inhibit_idle = {value}\n"));
+    }
+    for kind in crate::free::Kind::ALL {
+        let table = kind.table();
         let entries: Vec<String> = layer
             .free
             .iter()
-            .filter(|(name, _)| name.starts_with('/') == (table == "sysfs"))
+            .filter(|(name, _)| crate::free::Kind::of(name) == Some(kind))
             .map(|(name, value)| {
                 let value = value.as_deref().unwrap_or("keep");
                 format!("{} = {}", toml_string(name), toml_string(value))
@@ -412,6 +476,36 @@ proptest! {
             None => {
                 prop_assert_eq!(profile.power_profile, PowerProfile::Performance);
                 prop_assert_eq!(&why.power_profile, &Origin::Builtin);
+            }
+        }
+        match strongest(&|l| l.nice.is_some()) {
+            Some((origin, layer)) => {
+                prop_assert_eq!(Some(profile.nice), layer.nice);
+                prop_assert_eq!(&why.nice, origin);
+            }
+            None => {
+                prop_assert_eq!(profile.nice, Nice::Keep);
+                prop_assert_eq!(&why.nice, &Origin::Builtin);
+            }
+        }
+        match strongest(&|l| l.cpu_weight.is_some()) {
+            Some((origin, layer)) => {
+                prop_assert_eq!(Some(profile.cpu_weight), layer.cpu_weight);
+                prop_assert_eq!(&why.cpu_weight, origin);
+            }
+            None => {
+                prop_assert_eq!(profile.cpu_weight, CpuWeight::Keep);
+                prop_assert_eq!(&why.cpu_weight, &Origin::Builtin);
+            }
+        }
+        match strongest(&|l| l.io_priority.is_some()) {
+            Some((origin, layer)) => {
+                prop_assert_eq!(Some(profile.io_priority), layer.io_priority);
+                prop_assert_eq!(&why.io_priority, origin);
+            }
+            None => {
+                prop_assert_eq!(profile.io_priority, IoPriority::Keep);
+                prop_assert_eq!(&why.io_priority, &Origin::Builtin);
             }
         }
         match strongest(&|l| l.start.is_some()) {

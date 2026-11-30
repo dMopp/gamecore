@@ -28,7 +28,32 @@ pub fn set_verbose(on: bool) {
 }
 
 pub fn info(message: impl AsRef<str>) {
+    #[cfg(test)]
+    keep(message.as_ref());
     println!("{}", render(Level::Info, message.as_ref(), under_systemd()));
+}
+
+#[cfg(test)]
+thread_local! {
+    static KEPT: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn keep(message: &str) {
+    KEPT.with(|kept| {
+        if let Some(kept) = kept.borrow_mut().as_mut() {
+            kept.push(message.to_string());
+        }
+    });
+}
+
+/// For tests: run `f` and return with its result the information it logged on this thread.
+#[cfg(test)]
+pub fn kept<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    KEPT.with(|kept| *kept.borrow_mut() = Some(Vec::new()));
+    let result = f();
+    let lines = KEPT.with(|kept| kept.borrow_mut().take().unwrap_or_default());
+    (result, lines)
 }
 
 pub fn warn(message: impl AsRef<str>) {

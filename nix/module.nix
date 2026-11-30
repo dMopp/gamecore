@@ -81,15 +81,30 @@ in
         `"powersave"`, `"lowlatency"`, `"server"`). It needs `services.scx-loader.enable`
         and a kernel with sched_ext; the service needs no further rights for it.
 
-        `sysfs` and `sysctl` in a profile are free settings: any file below /sys by its
-        path, any sysctl by its name, with the value it has while the game runs, e.g.
-        `default.sysctl."vm.compaction_proactiveness" = 0;`. They are restored like the
-        built-in settings. Only this file brings new ones; the window and the socket can only
+        `nice` (-20 … 19 or `"keep"`) and `io_priority` (`"best-effort/0"` … `"/7"`,
+        `"realtime/0"` … `"/7"`, `"idle"`, `"keep"`) are the CPU and I/O priority of every
+        thread of the game and of what it starts. `pin_cores` (`"cache"`, `"p-cores"`, a CPU
+        list such as `"0-7,16-23"`, `"keep"`) restricts a game to some cores; it is taken in
+        a game's own profile only (`games.<key>.pin_cores`), never in `default` or `regex`.
+        `x3d_mode = "cache"` only ranks the cores, pinning is a strict limit.
+        `cpu_weight` (1 … 10000 or `"keep"`) is the CPU weight systemd gives the unit the
+        game runs in, for a Steam game Steam's scope with all its games.
+
+        `inhibit_idle = true` holds logind's idle inhibitor while the game runs, so that an
+        idle service that honours it (hypridle, KDE Plasma, Noctalia, logind's IdleAction)
+        does not blank or lock the screen; `gamecore hardware` says whether one does here.
+
+        `sysfs`, `sysctl` and `units` in a profile are free settings: any file below /sys by
+        its path, any sysctl by its name, with the value it has while the game runs, e.g.
+        `default.sysctl."vm.compaction_proactiveness" = 0;`, and systemd units by their name
+        with `"frozen"` or `"stopped"`, e.g. `default.units."btrfs-scrub@-.service" =
+        "frozen";`. They are restored like the built-in settings; a unit is continued only
+        if it ran. Only this file brings new ones; the window and the socket can only
         choose among the settings and values named here, or "keep". `descriptions` (a table
         by setting name) says in your words what one is for.
 
         `force_settings` lists settings (`"x3d_mode"`, `"disable_split_lock"`,
-        `"power_profile"`, `"scx_scheduler"`) that are written although GameCore's hardware detection says they
+        `"power_profile"`, `"scx_scheduler"`, `"inhibit_idle"`) that are written although GameCore's hardware detection says they
         have no effect on the machine; `gamecore hardware` shows what it found. Naming one
         that works anyway changes nothing, so the list can be shared between machines.
 
@@ -112,7 +127,8 @@ in
       # asked. GameCore picks the way to the power profile when a game starts, so it does not
       # need it earlier.
       # busctl, to talk to power-profiles-daemon and scx_loader; systemd-run, to run
-      # start/stop commands as units of their own, outside this service
+      # start/stop commands as units of their own, outside this service; systemctl, to pause
+      # units; systemd-inhibit, for the idle inhibitor
       path = [ config.systemd.package ];
       # A changed configuration is loaded by the running daemon (SIGHUP); a restart would put
       # every setting back and apply it again under the games that are running. Only a change
@@ -138,8 +154,8 @@ in
         # leaving the setting where the game had it. What is left when the daemon has exited
         # is killed.
         KillMode = "mixed";
-        # status.json for `gamecore status`, restore.json to clean up after a crash,
-        # games.json so that the next daemon takes over the games that are running.
+        # status.json for `gamecore status`, restore.json and threads.json to clean up after
+        # a crash, games.json so that the next daemon takes over the games that are running.
         # Kept across a stop as well, so that stopping and starting later behaves like a
         # restart; /run is empty after a reboot anyway.
         RuntimeDirectory = "gamecore";
@@ -154,15 +170,17 @@ in
         # --- Least privilege -------------------------------------------------------------
         # The daemon stays root: it reads /proc/<pid>/environ of the players' processes and
         # Steam's app manifest in their homes, and writes root-owned files in /sys and
-        # /proc/sys. Everything else root could do is taken away below. README.md, section
+        # /proc/sys. Everything else root could do is taken away below. docs/service.md,
         # "What the service is allowed to do", gives the reason for every line and for every
         # option that is deliberately not set.
 
-        # Of root's capabilities two are left: reading files regardless of their owner (the
-        # manifest in a home that is 0700, environ files that are 0400), and reading the
-        # environment of another user's process. Writing sysfs and sysctl needs none: the
-        # files belong to root. Changing user is systemd's job (systemd-run --uid), not ours.
-        CapabilityBoundingSet = [ "CAP_DAC_READ_SEARCH" "CAP_SYS_PTRACE" ];
+        # Of root's capabilities three are left: reading files regardless of their owner (the
+        # manifest in a home that is 0700, environ files that are 0400), reading the
+        # environment of another user's process, and setting the priorities and cores of
+        # another user's threads (nice, io_priority, pin_cores). Writing sysfs and sysctl
+        # needs none: the files belong to root. Changing user is systemd's job
+        # (systemd-run --uid), not ours.
+        CapabilityBoundingSet = [ "CAP_DAC_READ_SEARCH" "CAP_SYS_PTRACE" "CAP_SYS_NICE" ];
         NoNewPrivileges = true;
 
         # File system: read-only except /run/gamecore, /var/lib/gamecore, /sys and /proc.
@@ -190,13 +208,16 @@ in
         # System calls: what an ordinary service needs, minus the privileged ones, minus
         # resource control, minus everything that attaches to another process. The last
         # group matters because of CAP_SYS_PTRACE above: it is wanted for reading environ
-        # files, not for ptrace(). A refused call fails with EPERM instead of killing the
-        # daemon.
+        # files, not for ptrace(). Of resource control the three calls that set a game's
+        # priorities and cores are given back; the scheduling policy, memory policy and
+        # resource limits stay out of reach. A refused call fails with EPERM instead of
+        # killing the daemon.
         SystemCallArchitectures = "native";
         SystemCallFilter = [
           "@system-service"
           "~@privileged @resources @debug"
           "~process_vm_readv process_vm_writev"
+          "setpriority ioprio_set sched_setaffinity"
         ];
         SystemCallErrorNumber = "EPERM";
         RestrictNamespaces = true;

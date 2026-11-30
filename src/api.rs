@@ -8,8 +8,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 
 use crate::config::{self, is_appid, Config, Entry, EntryError, GameProfile, ProfileSet, VERSION};
+#[cfg(feature = "measure")]
+use crate::daemon::OverrideRefused;
 use crate::daemon::{Daemon, Event, GameModeStatus, Waiting};
-use crate::hardware::Hardware;
+use crate::hardware::{Hardware, ScxFresh};
 use crate::knobs::{self, Knob};
 use crate::profile::{self, Layer, Origin, Profile, RegexProfile, Source, Target, Why};
 use crate::scanner::{self, Proc};
@@ -100,6 +102,49 @@ impl Params {
     }
 }
 
+#[cfg(feature = "measure")]
+/// How long an override holds when the request does not say, and at most.
+const DEFAULT_OVERRIDE: Duration = Duration::from_secs(300);
+#[cfg(feature = "measure")]
+const MAX_OVERRIDE: Duration = Duration::from_secs(3600);
+
+#[cfg(feature = "measure")]
+/// The settings of an override: the keys of a profile that are settings, checked as a
+/// general profile is. Commands, a name and `ignore` have no place in it, and it must set
+/// something.
+fn override_layer(mut settings: Map<String, Value>, game: &str) -> Result<Layer, RpcError> {
+    if settings.contains_key("inhibit_idle") {
+        return error(
+            ErrorKind::InvalidProfile,
+            crate::measure::run::NOT_MEASURED_IDLE,
+        );
+    }
+    for key in ["start", "stop", "name", "ignore", "kind", "key", "pattern"] {
+        if settings.contains_key(key) {
+            return error(
+                ErrorKind::InvalidProfile,
+                format!("an override sets settings only, not '{key}'"),
+            );
+        }
+    }
+    // read as the game's own profile: an override is for one game, so it may pin it to cores
+    settings.insert("kind".to_string(), json!("game"));
+    settings.insert("key".to_string(), json!(game));
+    let layer = match Entry::from_json(settings) {
+        Ok(Entry::Game(_, profile)) => profile.layer,
+        Ok(_) => return error(ErrorKind::InternalError, "an override is read as a layer"),
+        Err(EntryError::Profile(why) | EntryError::Pattern(why)) => {
+            let prefix = format!("game profile \"{game}\": ");
+            let why = why.strip_prefix(&prefix).unwrap_or(&why);
+            return error(ErrorKind::InvalidProfile, format!("override: {why}"));
+        }
+    };
+    if layer.settings().is_empty() {
+        return error(ErrorKind::InvalidProfile, "an override must set a setting");
+    }
+    Ok(layer)
+}
+
 /// Names one profile: the form `why.layers` uses for it.
 #[derive(Debug, Clone, PartialEq)]
 enum Reference {
@@ -171,6 +216,21 @@ fn settings_json(layer: &Layer, object: &mut Map<String, Value>) {
     }
     if let Some(mode) = layer.scx_mode {
         object.insert("scx_mode".to_string(), json!(mode));
+    }
+    if let Some(on) = layer.inhibit_idle {
+        object.insert("inhibit_idle".to_string(), json!(on));
+    }
+    if let Some(nice) = layer.nice {
+        object.insert("nice".to_string(), json!(nice));
+    }
+    if let Some(weight) = layer.cpu_weight {
+        object.insert("cpu_weight".to_string(), json!(weight));
+    }
+    if let Some(priority) = layer.io_priority {
+        object.insert("io_priority".to_string(), json!(priority));
+    }
+    if let Some(cores) = &layer.pin_cores {
+        object.insert("pin_cores".to_string(), json!(cores));
     }
     if let Some(start) = &layer.start {
         object.insert("start".to_string(), json!(start));
@@ -315,6 +375,11 @@ fn profile_json(profile: &Profile) -> Value {
         "power_profile": profile.power_profile,
         "scx_scheduler": profile.scx_scheduler,
         "scx_mode": profile.scx_mode,
+        "inhibit_idle": profile.inhibit_idle,
+        "nice": profile.nice,
+        "cpu_weight": profile.cpu_weight,
+        "io_priority": profile.io_priority,
+        "pin_cores": profile.pin_cores,
         "start": profile.start,
         "stop": profile.stop,
     });
@@ -381,11 +446,36 @@ type Held = BTreeMap<
     ),
 >;
 
+/// Why a profile table that names a scheduler and its mode cannot be saved: scx_loader has
+/// not that mode for the scheduler here. A table the scheduler is inherited for, and the
+/// declarative file, which is shared between machines, are taken as they are: there the
+/// daemon runs the scheduler in auto and says so.
+fn scx_unfit(layer: &Layer, hardware: &Hardware) -> Option<String> {
+    let (Some(profile::ScxScheduler::Named(name)), Some(mode)) =
+        (&layer.scx_scheduler, layer.scx_mode)
+    else {
+        return None;
+    };
+    hardware.scx_mode_unfit(name, mode)
+}
+
 /// What the methods work on: the daemon, its files and the machine as it sees it.
 pub struct Context<'a> {
     pub daemon: &'a mut Daemon,
     pub store: &'a mut Store,
-    pub hardware: &'a Hardware,
+    /// The machine as the daemon last looked; the sched_ext offer is read again through
+    /// `scx` before it is used (`fresh`).
+    pub hardware: &'a mut Hardware,
+    pub scx: &'a mut ScxFresh,
+}
+
+/// The machine with what scx_loader offers now, read again where the offer at hand is a few
+/// seconds old; a change goes to the log.
+fn fresh<'h>(scx: &mut ScxFresh, hardware: &'h mut Hardware) -> &'h Hardware {
+    for change in scx.refresh(hardware, Instant::now()) {
+        log::info(change);
+    }
+    hardware
 }
 
 /// What stays between two requests.
@@ -473,7 +563,7 @@ impl Service {
             }
             "hardware" => {
                 params.done()?;
-                Ok(serde_json::to_value(cx.hardware).unwrap_or_default())
+                Ok(serde_json::to_value(fresh(cx.scx, cx.hardware)).unwrap_or_default())
             }
             "profiles.list" => {
                 params.done()?;
@@ -487,6 +577,10 @@ impl Service {
             "profiles.import" => self.import(cx, peer, params),
             "processes.list" => self.processes(cx, peer, params),
             "regex.test" => self.regex_test(cx, peer, params),
+            #[cfg(feature = "measure")]
+            "overrides.set" => self.override_set(cx, peer, params),
+            #[cfg(feature = "measure")]
+            "overrides.clear" => self.override_clear(cx, peer, params),
             other => error(
                 ErrorKind::MethodNotFound,
                 format!("unknown method '{other}'"),
@@ -524,7 +618,7 @@ impl Service {
         for (name, value) in cx.daemon.read_free() {
             status.settings.entry(name).or_default().current = value;
         }
-        let mut value = crate::status_value(&status, cx.hardware);
+        let mut value = crate::status_value(&status, fresh(cx.scx, cx.hardware));
         if value.get("forced").is_none() {
             value["forced"] = json!([]);
         }
@@ -1052,6 +1146,9 @@ impl Service {
         if let Some(why) = config::unchosen(layer, &choices).into_iter().next() {
             return error(ErrorKind::InvalidProfile, why);
         }
+        if let Some(why) = scx_unfit(layer, fresh(cx.scx, cx.hardware)) {
+            return error(ErrorKind::InvalidProfile, why);
+        }
         let mut state = config.state.clone();
         let (reference, created) = put(&mut state, entry, replaces.as_ref())?;
         let overrides = reference.is_in(&config.declared);
@@ -1227,6 +1324,11 @@ impl Service {
         imported
             .only_choices(&cx.daemon.config().declared.free_choices())
             .map_err(|reason| RpcError::new(ErrorKind::InvalidProfile, reason))?;
+        for (place, layer) in imported.tables() {
+            if let Some(why) = scx_unfit(layer, fresh(cx.scx, cx.hardware)) {
+                return error(ErrorKind::InvalidProfile, format!("{place}: {why}"));
+            }
+        }
 
         let before = &cx.daemon.config().state;
         let (mut added, mut replaced) = (Vec::new(), Vec::new());
@@ -1276,6 +1378,118 @@ impl Service {
             "regex_order": order,
             "revision": self.revision,
         }))
+    }
+
+    #[cfg(feature = "measure")]
+    /// Connections that closed: the overrides they held end, and the next scan puts the
+    /// settings back to what the profiles ask for.
+    pub fn closed(&mut self, cx: &mut Context, connections: Vec<u64>) {
+        for connection in connections {
+            if cx.daemon.connection_closed(connection) {
+                self.rescan = true;
+            }
+        }
+    }
+
+    #[cfg(feature = "measure")]
+    /// Only who may change profiles may change settings for a while.
+    fn may_override(&self, cx: &Context, peer: &Peer) -> Result<(), RpcError> {
+        if self.may_write(cx, peer) {
+            return Ok(());
+        }
+        let group = &cx.daemon.config().write_group;
+        error(
+            ErrorKind::PermissionDenied,
+            format!("only root and members of the group {group} may change settings"),
+        )
+    }
+
+    #[cfg(feature = "measure")]
+    /// `overrides.set`: lay settings over the profile of a running game for a while.
+    fn override_set(
+        &mut self,
+        cx: &mut Context,
+        peer: &Peer,
+        mut params: Params,
+    ) -> Result<Value, RpcError> {
+        let game = params.string("game")?;
+        let settings = params.object("settings")?;
+        let ttl = params.number("ttl", 1, MAX_OVERRIDE.as_secs())?;
+        params.done()?;
+        self.may_override(cx, peer)?;
+        let Some(game) = game else {
+            return error(ErrorKind::InvalidParams, "'game' is missing");
+        };
+        let Some(settings) = settings else {
+            return error(ErrorKind::InvalidParams, "'settings' is missing");
+        };
+        let key = game.to_lowercase();
+        let layer = override_layer(settings, &key)?;
+        if let Some(why) = config::unchosen(&layer, &cx.daemon.config().declared.free_choices())
+            .into_iter()
+            .next()
+        {
+            return error(ErrorKind::InvalidProfile, why);
+        }
+        let mut canonical = Map::new();
+        settings_json(&layer, &mut canonical);
+        let ttl = ttl.map_or(DEFAULT_OVERRIDE, Duration::from_secs);
+        let (name, wants) = cx
+            .daemon
+            .set_override(
+                &key,
+                layer,
+                Value::Object(canonical.clone()),
+                peer.connection,
+                peer.uid,
+                ttl,
+                Instant::now(),
+            )
+            .map_err(|refused| match refused {
+                OverrideRefused::NotRunning => RpcError::new(
+                    ErrorKind::NotFound,
+                    format!("no running game has the key \"{key}\" (see 'gamecore status')"),
+                ),
+                OverrideRefused::Busy(why) => RpcError::new(ErrorKind::Busy, why),
+                OverrideRefused::NotWritten(settings) => {
+                    let why: Vec<String> = settings
+                        .iter()
+                        .map(|(name, why)| format!("{name}: {why}"))
+                        .collect();
+                    RpcError::new(ErrorKind::NotWritten, why.join("; "))
+                }
+            })?;
+        self.rescan = true;
+        let until = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+            + ttl.as_secs();
+        Ok(json!({
+            "game": key,
+            "name": name,
+            "settings": canonical,
+            "wants": wants,
+            "until": until,
+        }))
+    }
+
+    #[cfg(feature = "measure")]
+    /// `overrides.clear`: end the override of a game, or those of this connection.
+    fn override_clear(
+        &mut self,
+        cx: &mut Context,
+        peer: &Peer,
+        mut params: Params,
+    ) -> Result<Value, RpcError> {
+        let game = params.string("game")?;
+        params.done()?;
+        self.may_override(cx, peer)?;
+        let key = game.map(|game| game.to_lowercase());
+        let cleared = cx.daemon.clear_override(key.as_deref(), peer.connection);
+        if !cleared.is_empty() {
+            self.rescan = true;
+        }
+        Ok(json!({"cleared": cleared}))
     }
 
     /// After a scan: tell the subscribers what it changed. Called after every scan, whether
@@ -1377,6 +1591,8 @@ mod tests {
         daemon: Daemon,
         store: Store,
         hardware: Hardware,
+        /// How the sched_ext offer is read again; by default never.
+        scx: hardware::ScxFresh,
         service: Service,
         /// A member of wheel, and someone who is not: both whoever runs the tests - or uid 1
         /// where that is root, who would be privileged whatever the groups. And a stranger,
@@ -1451,11 +1667,13 @@ mod tests {
                 uid,
                 gid: 100,
                 groups: groups.to_vec(),
+                connection: 1,
             };
             Fixture {
                 daemon,
                 store,
                 hardware: hardware::detect(&Roots::under(&fixture), None),
+                scx: hardware::ScxFresh::never(),
                 service,
                 admin: peer(uid, &[100, WHEEL]),
                 user: peer(uid, &[100]),
@@ -1477,7 +1695,8 @@ mod tests {
             let mut context = Context {
                 daemon: &mut self.daemon,
                 store: &mut self.store,
-                hardware: &self.hardware,
+                hardware: &mut self.hardware,
+                scx: &mut self.scx,
             };
             self.service.handle(&mut context, peer, method, params)
         }
@@ -1577,6 +1796,7 @@ mod tests {
             uid: 0,
             gid: 0,
             groups: Vec::new(),
+            connection: 2,
         };
         assert_eq!(f.ok(&root, "hello", json!({}))["write"], true);
         assert_eq!(
@@ -1816,6 +2036,8 @@ mod tests {
         let list = f.ok(&admin, "profiles.list", json!({}));
         assert_eq!(list["builtin"]["scx_scheduler"], "keep");
         assert_eq!(list["builtin"]["scx_mode"], "auto");
+        // the window tells from it that this daemon knows the idle inhibitor
+        assert_eq!(list["builtin"]["inhibit_idle"], false);
         // a profile that does not set them does not list them
         assert_eq!(list["profiles"][0].get("scx_scheduler"), None);
 
@@ -1854,6 +2076,200 @@ mod tests {
             }
         }
         assert_eq!(f.ok(&admin, "hello", json!({}))["revision"], revision);
+    }
+
+    #[cfg(feature = "measure")]
+    #[test]
+    fn an_override_may_pin_its_game_and_reads_the_keys_of_a_game_profile() {
+        let layer = override_layer(
+            json!({"pin_cores": "0-3", "nice": -5, "cpu_weight": 500, "io_priority": "idle"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            "wow.exe",
+        )
+        .unwrap();
+        assert_eq!(
+            layer.words(),
+            "nice=-5, cpu_weight=500, io_priority=idle, pin_cores=0-3"
+        );
+        let error = override_layer(json!({"nice": -30}).as_object().unwrap().clone(), "wow.exe")
+            .unwrap_err();
+        assert!(
+            error.message.contains("is no nice value"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn priorities_and_cores_go_through_the_interface_and_only_games_are_pinned() {
+        let mut f = Fixture::new(DECLARED);
+        let admin = f.admin.clone();
+        let list = f.ok(&admin, "profiles.list", json!({}));
+        assert_eq!(list["builtin"]["nice"], "keep");
+        assert_eq!(list["builtin"]["io_priority"], "keep");
+        assert_eq!(list["builtin"]["pin_cores"], "keep");
+        assert_eq!(list["profiles"][0].get("nice"), None);
+
+        let profile = json!({"kind": "game", "key": "a.exe", "nice": -5, "io_priority": "best-effort/0", "pin_cores": "cache"});
+        let set = f.ok(&admin, "profiles.set", json!({ "profile": profile }));
+        assert_eq!(set["profile"]["nice"], -5);
+        assert_eq!(set["profile"]["io_priority"], "best-effort/0");
+        assert_eq!(set["profile"]["pin_cores"], "cache");
+        let effective = f.ok(&admin, "profiles.effective", json!({"key": "a.exe"}));
+        assert_eq!(effective["profile"]["nice"], -5);
+        assert_eq!(
+            effective["why"]["fields"]["pin_cores"],
+            json!({"kind": "game", "key": "a.exe"})
+        );
+        assert!(f.file().contains("nice = -5"), "{}", f.file());
+        assert!(f.file().contains("pin_cores = \"cache\""), "{}", f.file());
+        // a CPU list comes back as the kernel writes it
+        let profile = json!({"kind": "game", "key": "a.exe", "pin_cores": "3,0-2", "nice": "keep"});
+        let set = f.ok(&admin, "profiles.set", json!({ "profile": profile }));
+        assert_eq!(set["profile"]["pin_cores"], "0-3");
+        assert_eq!(set["profile"]["nice"], "keep");
+        // the general profile may set priorities
+        let general = json!({"kind": "general", "nice": 2, "io_priority": "idle"});
+        f.ok(&admin, "profiles.set", json!({ "profile": general }));
+
+        let revision = f.ok(&admin, "hello", json!({}))["revision"].clone();
+        for profile in [
+            json!({"kind": "general", "pin_cores": "cache"}),
+            json!({"kind": "regex", "name": "w", "pattern": "x", "pin_cores": "0-1"}),
+            json!({"kind": "game", "key": "c.exe", "nice": -21}),
+            json!({"kind": "game", "key": "c.exe", "nice": "-5"}),
+            json!({"kind": "game", "key": "c.exe", "io_priority": "realtime/9"}),
+            json!({"kind": "game", "key": "c.exe", "pin_cores": "x"}),
+        ] {
+            for method in ["profiles.check", "profiles.set"] {
+                let error = f
+                    .call(&admin, method, json!({ "profile": profile }))
+                    .expect_err(method);
+                assert_eq!(error.kind, ErrorKind::InvalidProfile, "{profile}");
+            }
+        }
+        assert_eq!(f.ok(&admin, "hello", json!({}))["revision"], revision);
+    }
+
+    #[test]
+    fn a_mode_the_named_scheduler_does_not_have_is_refused() {
+        let mut f = Fixture::new(DECLARED);
+        let admin = f.admin.clone();
+        // scx_loader has gaming for scx_lavd, and nothing but auto for scx_pandemonium
+        let setting = f.hardware.settings.get_mut(knobs::SCHED_EXT).unwrap();
+        setting.state = hardware::State::Applicable;
+        setting.values = Some(vec!["scx_lavd".to_string(), "scx_pandemonium".to_string()]);
+        setting.modes = Some(BTreeMap::from([
+            (
+                "scx_lavd".to_string(),
+                vec!["auto".to_string(), "gaming".to_string()],
+            ),
+            ("scx_pandemonium".to_string(), vec!["auto".to_string()]),
+        ]));
+        let revision = f.ok(&admin, "hello", json!({}))["revision"].clone();
+        for (profile, said) in [
+            (
+                json!({"kind": "game", "key": "a.exe", "scx_scheduler": "scx_pandemonium", "scx_mode": "gaming"}),
+                "scx_mode = \"gaming\" is not a mode of scx_pandemonium: scx_loader has only \
+                 auto for it on this machine",
+            ),
+            (
+                json!({"kind": "general", "scx_scheduler": "scx_lavd", "scx_mode": "server"}),
+                "scx_mode = \"server\" is not a mode of scx_lavd: scx_loader has only auto, \
+                 gaming for it on this machine",
+            ),
+        ] {
+            for method in ["profiles.check", "profiles.set"] {
+                let error = f
+                    .call(&admin, method, json!({ "profile": profile }))
+                    .expect_err(method);
+                assert_eq!(error.kind, ErrorKind::InvalidProfile, "{profile}");
+                assert_eq!(error.message, said);
+            }
+        }
+        let text =
+            "[games.\"a.exe\"]\nscx_scheduler = \"scx_pandemonium\"\nscx_mode = \"server\"\n";
+        let error = f
+            .call(&admin, "profiles.import", json!({ "text": text }))
+            .expect_err("import");
+        assert_eq!(error.kind, ErrorKind::InvalidProfile);
+        assert!(
+            error
+                .message
+                .starts_with("games.a.exe: scx_mode = \"server\" is not a mode"),
+            "{}",
+            error.message
+        );
+        assert_eq!(f.ok(&admin, "hello", json!({}))["revision"], revision);
+        assert_eq!(f.file(), "", "nothing was saved");
+
+        // a mode it has, auto, and a mode left to the profiles below are fine
+        for profile in [
+            json!({"kind": "game", "key": "a.exe", "scx_scheduler": "scx_lavd", "scx_mode": "gaming"}),
+            json!({"kind": "game", "key": "b.exe", "scx_scheduler": "scx_pandemonium", "scx_mode": "auto"}),
+            json!({"kind": "game", "key": "c.exe", "scx_scheduler": "scx_pandemonium"}),
+            // the scheduler comes from below: it runs in auto, which the daemon says
+            json!({"kind": "game", "key": "d.exe", "scx_mode": "server"}),
+            // a scheduler scx_loader does not offer here is skipped anyway
+            json!({"kind": "game", "key": "e.exe", "scx_scheduler": "scx_cake", "scx_mode": "gaming"}),
+        ] {
+            f.ok(&admin, "profiles.set", json!({ "profile": profile }));
+        }
+    }
+
+    #[test]
+    fn what_scx_loader_offers_is_read_again_when_asked() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let mut f = Fixture::new(DECLARED);
+        let admin = f.admin.clone();
+        let sys = f.dir.path().join("scx-sys");
+        fs::create_dir_all(sys.join("kernel/sched_ext")).unwrap();
+        let offer = |modes: &[&str]| hardware::ScxOffer {
+            schedulers: vec!["scx_pandemonium".to_string()],
+            modes: BTreeMap::from([(
+                "scx_pandemonium".to_string(),
+                modes.iter().map(|m| m.to_string()).collect(),
+            )]),
+            not_installed: Vec::new(),
+        };
+        let now = Rc::new(RefCell::new(offer(&["auto"])));
+        let look = {
+            let now = now.clone();
+            Box::new(move || Some(now.borrow().clone()))
+        };
+        let roots = Roots {
+            sys,
+            proc: f.dir.path().join("proc"),
+        };
+        f.scx = hardware::ScxFresh::with(look, roots);
+        let modes = |f: &mut Fixture, method: &str| {
+            let answer = f.ok(&f.user.clone(), method, json!({}));
+            let setting = match method {
+                "hardware" => answer["settings"]["sched_ext"].clone(),
+                _ => answer["settings"]["sched_ext"]["support"].clone(),
+            };
+            setting["modes"]["scx_pandemonium"].clone()
+        };
+        assert_eq!(modes(&mut f, "hardware"), json!(["auto"]));
+        let gaming = json!({"kind": "game", "key": "a.exe", "scx_scheduler": "scx_pandemonium", "scx_mode": "gaming"});
+        let error = f
+            .call(&admin, "profiles.check", json!({ "profile": gaming }))
+            .expect_err("no gaming mode");
+        assert_eq!(error.kind, ErrorKind::InvalidProfile);
+        // scx_loader restarted with gaming arguments for it: a few seconds later it is known
+        *now.borrow_mut() = offer(&["auto", "gaming"]);
+        assert_eq!(
+            modes(&mut f, "status"),
+            json!(["auto"]),
+            "a few seconds old is fresh"
+        );
+        f.scx.expire();
+        assert_eq!(modes(&mut f, "status"), json!(["auto", "gaming"]));
+        assert_eq!(modes(&mut f, "hardware"), json!(["auto", "gaming"]));
+        f.ok(&admin, "profiles.set", json!({ "profile": gaming }));
     }
 
     #[test]
@@ -2946,6 +3362,186 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::InvalidProfile);
     }
 
+    #[cfg(not(feature = "measure"))]
+    #[test]
+    fn without_the_feature_measure_there_are_no_overrides() {
+        let mut f = Fixture::new(DECLARED);
+        let admin = f.admin.clone();
+        f.game(10, &[r"C:\Games\Wow.exe"]);
+        f.daemon.tick(Instant::now());
+        for method in ["overrides.set", "overrides.clear"] {
+            let params = json!({"game": "wow.exe", "settings": {"x3d_mode": "frequency"}});
+            assert_eq!(f.fails(&admin, method, params), ErrorKind::MethodNotFound);
+        }
+        let status = f.ok(&admin, "status", json!({}));
+        assert!(status["games"][0].get("override").is_none(), "{status}");
+    }
+
+    #[cfg(feature = "measure")]
+    #[test]
+    fn an_override_is_for_writers_holds_for_its_connection_and_shows_in_the_status() {
+        let mut f = Fixture::new(FREE);
+        let (admin, user) = (f.admin.clone(), f.user.clone());
+        let other = Peer {
+            connection: 99,
+            ..admin.clone()
+        };
+        let set = |game: &str, settings: Value| json!({"game": game, "settings": settings});
+        // only who may change profiles; that is checked before anything else
+        assert_eq!(
+            f.fails(&user, "overrides.set", set("nothing", json!({"x": 1}))),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            f.fails(&user, "overrides.clear", json!({})),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            f.fails(
+                &admin,
+                "overrides.set",
+                set("wow.exe", json!({"x3d_mode": "cache"}))
+            ),
+            ErrorKind::NotFound
+        );
+        f.game(10, &[r"C:\Games\Wow.exe"]);
+        f.daemon.tick(Instant::now());
+        f.daemon.take_events();
+        assert_eq!(f.x3d(), "cache");
+
+        // settings only, at least one, and free ones among the declared values
+        for (settings, kind) in [
+            (json!({}), ErrorKind::InvalidProfile),
+            (json!({"start": "true"}), ErrorKind::InvalidProfile),
+            (json!({"ignore": true}), ErrorKind::InvalidProfile),
+            (json!({"inhibit_idle": true}), ErrorKind::InvalidProfile),
+            (json!({"x3d_mode": "fast"}), ErrorKind::InvalidProfile),
+            (json!({"bogus": 1}), ErrorKind::InvalidProfile),
+            (json!({"sysfs": {THP: "never"}}), ErrorKind::InvalidProfile),
+            (
+                json!({"sysfs": {"/sys/kernel/other": "1"}}),
+                ErrorKind::InvalidProfile,
+            ),
+        ] {
+            assert_eq!(
+                f.fails(&admin, "overrides.set", set("wow.exe", settings.clone())),
+                kind,
+                "{settings}"
+            );
+        }
+        assert_eq!(
+            f.fails(
+                &admin,
+                "overrides.set",
+                json!({"game": "wow.exe", "settings": {"x3d_mode": "cache"}, "ttl": 0})
+            ),
+            ErrorKind::InvalidParams
+        );
+        // the machine has no split-lock setting here
+        assert_eq!(
+            f.fails(
+                &admin,
+                "overrides.set",
+                set("Wow.exe", json!({"disable_split_lock": true}))
+            ),
+            ErrorKind::NotWritten
+        );
+
+        let answer = f.ok(
+            &admin,
+            "overrides.set",
+            json!({"game": "Wow.exe", "settings": {"x3d_mode": "frequency", "sysfs": {THP: "keep"}}, "ttl": 60}),
+        );
+        assert_eq!(answer["game"], "wow.exe");
+        assert_eq!(answer["name"], "World of Warcraft (wow.exe)");
+        assert_eq!(answer["wants"], json!({"x3d_mode": "frequency", THP: null}));
+        assert_eq!(
+            answer["settings"],
+            json!({"x3d_mode": "frequency", "sysfs": {THP: "keep"}})
+        );
+        assert!(f.service.take_rescan());
+        f.daemon.tick(Instant::now());
+        assert_eq!(f.x3d(), "frequency");
+        assert!(matches!(
+            f.daemon.take_events().as_slice(),
+            [Event::Changed(game)] if game.temporary.is_some()
+        ));
+        let status = f.ok(&user, "status", json!({}));
+        let held = &status["games"][0]["override"];
+        assert_eq!(held["describe"], format!("x3d_mode=frequency, {THP}=keep"));
+        assert_eq!(held["settings"]["x3d_mode"], "frequency");
+        assert_eq!(status["settings"][THP]["current"], "madvise");
+
+        // another connection waits; the same one switches
+        assert_eq!(
+            f.fails(
+                &other,
+                "overrides.set",
+                set("wow.exe", json!({"x3d_mode": "cache"}))
+            ),
+            ErrorKind::Busy
+        );
+        f.ok(
+            &admin,
+            "overrides.set",
+            set("wow.exe", json!({"x3d_mode": "cache"})),
+        );
+        f.daemon.tick(Instant::now());
+        assert_eq!(f.x3d(), "cache");
+        f.ok(
+            &admin,
+            "overrides.set",
+            set("wow.exe", json!({"x3d_mode": "frequency"})),
+        );
+        f.daemon.tick(Instant::now());
+        assert_eq!(f.x3d(), "frequency");
+
+        // the connection of another client closes: nothing happens
+        f.service.take_rescan();
+        let mut context = Context {
+            daemon: &mut f.daemon,
+            store: &mut f.store,
+            hardware: &mut f.hardware,
+            scx: &mut f.scx,
+        };
+        f.service.closed(&mut context, vec![99]);
+        assert!(!f.service.take_rescan());
+        // its own closes: the profile applies again with the next scan
+        let mut context = Context {
+            daemon: &mut f.daemon,
+            store: &mut f.store,
+            hardware: &mut f.hardware,
+            scx: &mut f.scx,
+        };
+        f.service.closed(&mut context, vec![admin.connection]);
+        assert!(f.service.take_rescan());
+        f.daemon.tick(Instant::now());
+        assert_eq!(f.x3d(), "cache");
+        assert!(f.ok(&user, "status", json!({}))["games"][0]
+            .get("override")
+            .is_none());
+
+        // clear: this connection's, or one game's
+        f.ok(
+            &admin,
+            "overrides.set",
+            set("wow.exe", json!({"x3d_mode": "frequency"})),
+        );
+        assert_eq!(
+            f.ok(&other, "overrides.clear", json!({}))["cleared"],
+            json!([])
+        );
+        assert_eq!(
+            f.ok(&other, "overrides.clear", json!({"game": "WOW.EXE"}))["cleared"],
+            json!(["wow.exe"])
+        );
+        f.daemon.tick(Instant::now());
+        assert_eq!(f.x3d(), "cache");
+        // nothing of it went into the configuration
+        assert_eq!(f.file(), "");
+        assert_eq!(f.ok(&user, "hello", json!({}))["revision"], 1);
+    }
+
     #[test]
     fn the_status_shows_free_settings_with_their_current_value() {
         let mut f = Fixture::new(FREE);
@@ -2993,7 +3589,7 @@ mod tests {
         );
         assert_eq!(
             factorio["profile"],
-            json!({"x3d_mode": "frequency", "disable_split_lock": false, "power_profile": "keep", "scx_scheduler": "keep", "scx_mode": "auto", "start": "", "stop": ""})
+            json!({"x3d_mode": "frequency", "disable_split_lock": false, "power_profile": "keep", "scx_scheduler": "keep", "scx_mode": "auto", "inhibit_idle": false, "nice": "keep", "cpu_weight": "keep", "io_priority": "keep", "pin_cores": "keep", "start": "", "stop": ""})
         );
         assert_eq!(factorio["describe"], "x3d_mode=frequency");
         // a program nothing knows: what it would get
@@ -3168,7 +3764,7 @@ mod tests {
 
     #[test]
     fn no_request_makes_the_daemon_panic_or_leaves_a_file_it_cannot_read() {
-        const METHODS: [&str; 13] = [
+        const METHODS: [&str; 15] = [
             "hello",
             "status",
             "hardware",
@@ -3181,6 +3777,8 @@ mod tests {
             "profiles.import",
             "processes.list",
             "regex.test",
+            "overrides.set",
+            "overrides.clear",
             "nothing",
         ];
         let mut f = Fixture::new(DECLARED);
@@ -3198,6 +3796,7 @@ mod tests {
                     "profiles.import" => dice.pick(&["text", "mode", "dry_run"]),
                     "regex.test" => dice.pick(&["pattern", "target", "limit"]),
                     "profiles.effective" => dice.pick(&["key", "pid", "argv"]),
+                    "overrides.set" | "overrides.clear" => dice.pick(&["game", "settings", "ttl"]),
                     _ => dice.pick(&["source", "profiles", "limit", "games_only", "x"]),
                 };
                 params.insert(key.to_string(), dice.value(3));
@@ -3220,13 +3819,22 @@ mod tests {
                         params.insert("mode".to_string(), json!(mode));
                         params.insert("dry_run".to_string(), json!(dice.roll(4) == 0));
                     }
+                    "overrides.set" => {
+                        let mut settings = dice.profile();
+                        if let Some(object) = settings.as_object_mut() {
+                            object.remove("kind");
+                        }
+                        params.insert("game".to_string(), json!("wow.exe"));
+                        params.insert("settings".to_string(), settings);
+                    }
                     _ => {}
                 }
             }
             let mut context = Context {
                 daemon: &mut f.daemon,
                 store: &mut f.store,
-                hardware: &f.hardware,
+                hardware: &mut f.hardware,
+                scx: &mut f.scx,
             };
             match f.service.handle(&mut context, &admin, method, params) {
                 Ok(_) => accepted += 1,

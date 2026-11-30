@@ -25,7 +25,7 @@ call it. [`default-config.sh`](default-config.sh) makes the installed configurat
 | `/usr/bin/gamecore` | gamecore | |
 | `/usr/lib/systemd/system/gamecore.service` | gamecore | `data/gamecore.service` with the path of the installed program |
 | `/etc/gamecore/config.toml` | gamecore | configuration file: kept across updates |
-| `/usr/share/doc/gamecore/` | gamecore | README, `config.example.toml`, protocol, hardware |
+| `/usr/share/doc/gamecore/` | gamecore | README, CHANGELOG, SECURITY, `config.example.toml` and the pages of `docs/` with their images, laid out as in the source tree so that the links work |
 | `/usr/share/licenses/<package>/` | both | `LICENSE` and `THIRD-PARTY-LICENSES` (DEB: `/usr/share/doc/<package>/`) |
 | `/usr/bin/gamecore-ui` | gamecore-ui | |
 | `/usr/share/applications/io.github.dmopp.GameCore.desktop` | gamecore-ui | |
@@ -164,7 +164,7 @@ Bazzite is an image-based system: `/usr` is read-only and packages are layered o
 with `rpm-ostree`.
 
 ```sh
-rpm-ostree install "$PWD"/gamecore-0.1.0.alpha.1-1.fc45.x86_64.rpm "$PWD"/gamecore-ui-0.1.0.alpha.1-1.fc45.x86_64.rpm
+rpm-ostree install "$PWD"/gamecore-0.1.0.beta.1-1.fc45.x86_64.rpm "$PWD"/gamecore-ui-0.1.0.beta.1-1.fc45.x86_64.rpm
 systemctl reboot
 sudo systemctl enable --now gamecore
 ```

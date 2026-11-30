@@ -22,7 +22,7 @@ override_dh_auto_test:
 
 override_dh_auto_install:
 	# Debian's administrators are in the group sudo; there is no wheel
-	$(MAKE) -f packaging/Makefile install-daemon DESTDIR=debian/gamecore \
+	$(MAKE) -f packaging/Makefile install-daemon install-doc DESTDIR=debian/gamecore \
 	    CONFIG_SET="'write_group = \"sudo\"'"
 	$(MAKE) -f packaging/Makefile install-ui DESTDIR=debian/gamecore-ui
 	# the licence texts of the crates linked into each program, next to debian/copyright
@@ -37,6 +37,11 @@ override_dh_auto_install:
 
 override_dh_auto_clean:
 	rm -rf target ui/target debian/cargo-home
+
+# The pages of the documentation link to each other and to config.example.toml by name;
+# compressed, those links would lead nowhere
+override_dh_compress:
+	dh_compress -X.md -X.toml
 
 # Cargo strips the programs itself (profile.release), so there is nothing for -dbgsym packages
 override_dh_strip:

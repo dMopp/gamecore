@@ -11,6 +11,10 @@
 #   change       another mode for a running game is switched at once (through the socket)
 #   restart      a restart and a kill -9 of the service with a game running
 #   by hand      a scheduler switched by hand while a game runs stays
+#   no modes     a mode that is no mode of the scheduler in scx_loader: the scheduler runs in
+#                auto and the status says so; the socket refuses to save it with that scheduler
+#   fresh        scx_loader restarted with another configuration while GameCore runs: the
+#                command, the socket and the next game start have the new modes
 #   missing      a scheduler scx_loader does not list, or lists but whose program is not
 #                installed, is passed over with a remark - unless forced; without scx_loader
 #                the setting is not applicable, with the reason
@@ -35,13 +39,16 @@ let
       ${pkgs.bash}/bin/bash -c 'exec -a "$0" ${shamGame}/bin/shamgame "$@"' "$@"
   '';
 
-  # Two of the schedulers, so that scx_loader lists others whose program is not installed.
-  # The module wants the names in passthru.schedulers.
-  twoSchedulers = pkgs.runCommand "scx-two-schedulers"
-    { passthru.schedulers = [ "scx_bpfland" "scx_lavd" ]; }
+  # Three of the schedulers, so that scx_loader lists others whose program is not installed.
+  # scx_pandemonium has no modes in scx_loader but auto. The module wants the names in
+  # passthru.schedulers.
+  someSchedulers = pkgs.runCommand "scx-some-schedulers"
+    { passthru.schedulers = [ "scx_bpfland" "scx_lavd" "scx_pandemonium" ]; }
     ''
       mkdir -p $out/bin
-      ln -s ${pkgs.scx.rustscheds}/bin/scx_bpfland ${pkgs.scx.rustscheds}/bin/scx_lavd $out/bin/
+      for name in scx_bpfland scx_lavd scx_pandemonium; do
+        ln -s ${pkgs.scx.rustscheds}/bin/$name $out/bin/
+      done
     '';
 in
 {
@@ -73,7 +80,7 @@ in
     # Without a single value the module writes an empty /etc/scx_loader.toml, which scx_loader
     # refuses to start with ("The config file is empty!"). This is scx_loader's own default.
     services.scx-loader.config.default_mode = "Auto";
-    services.scx-loader.schedsPackages = [ twoSchedulers ];
+    services.scx-loader.schedsPackages = [ someSchedulers ];
     systemd.services.scx_loader.wantedBy = lib.mkForce [ ];
 
     environment.systemPackages = [ game ];
@@ -96,6 +103,11 @@ in
           "bpf.exe".scx_scheduler = "scx_bpfland";
           "none.exe".scx_scheduler = "none";
           "keep.exe".scx_scheduler = "keep";
+          # no mode of scx_pandemonium; a declarative file may name it (one file, many machines)
+          "pan.exe" = {
+            scx_scheduler = "scx_pandemonium";
+            scx_mode = "gaming";
+          };
           # no such scheduler in scx_loader's list
           "unknown.exe".scx_scheduler = "scx_nothere";
           # in the list, but its program is not installed

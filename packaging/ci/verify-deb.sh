@@ -28,6 +28,9 @@ for package in gamecore gamecore-ui; do
     grep -q "linked into $package\$" /tmp/debs/third
     echo "$package: copyright, THIRD-PARTY-LICENSES ($(wc -c < /tmp/debs/third) bytes)"
 done
+mkdir /tmp/debs/files
+dpkg-deb --fsys-tarfile /tmp/debs/gamecore_*.deb | tar -x -C /tmp/debs/files ./usr/share/doc/gamecore
+verify_docs /tmp/debs/files/usr/share/doc/gamecore
 rm -rf /tmp/debs
 echo "== dependencies"
 dpkg-query -W -f='${Package} ${Version}\n  Depends: ${Depends}\n  Recommends: ${Recommends}\n' gamecore gamecore-ui
