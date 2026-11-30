@@ -19,7 +19,8 @@
 # games. Only program names were taken from them, no text:
 # MangoHud src/blacklist.cpp (MIT), falcond-profiles system.conf (MIT), Faugus Launcher
 # faugus/launcher.py (MIT), Lutris lutris/util/process_watcher.py, Heroic itchio/games.ts and
-# CachyOS ananicy-rules 00-default/Games (all three GPL-3.0). No such list is ever complete;
+# CachyOS ananicy-rules 00-default/Games (all three GPL-3.0), and the installers Winetricks
+# src/winetricks (LGPL-2.1) downloads. No such list is ever complete;
 # docs/games.md says how to report a missing launcher.
 #
 # Not covered: a program that Steam starts from outside a Steam library (a non-Steam shortcut
@@ -63,17 +64,22 @@ pattern = '''(?x) ^(
   | d3ddriverquery64 | iscriptevaluator
   # Helpers that games bring along: anti-cheat services, embedded browsers, runtimes.
   | ace-helper | ace-service64 | beservice | beservice_x64 | createdump | eosbootstrapper
-  | mscorsvw | notification_helper | oalinst | qtwebengineprocess | start_protected_game
-  | unrealcefsubprocess
+  | gfwlivesetupmin | mscorsvw | msedgewebview2 | notification_helper | oalinst
+  | qtwebengineprocess | start_protected_game | unrealcefsubprocess
   # Families: crash reporters, installers, uninstallers and redistributables of any name.
-  | .*crash_?(handler|report|reporter|pad).*
+  | .*crash_?(handler|pad|report|reporter|sender).*
   | .*errorreporter(64)?
   | .*installer
   | .*redist.*
   | .*setup(_x64|_x86|64|32)?
   | .*uninstall.*
+  | dotnet-runtime-.*
   | dotnetfx.*
+  | msxml\d.*
+  | ndp\d.*
+  | physx_.*_systemsoftware
   | unins\d*
+  | windowsdesktop-runtime-.*
 )\.exe$'''
 priority = 100
 ignore = true

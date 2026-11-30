@@ -14,6 +14,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::config::Config;
+use crate::steamapps::{self, AppType, SteamApps};
 
 #[derive(Debug, Clone)]
 pub struct Proc {
@@ -40,6 +41,8 @@ pub struct Hit {
     pub regex: Option<usize>,
     /// The configuration says that this is not a game.
     pub ignored: bool,
+    /// It is not a game because Steam calls it an application or a tool (`steamapps`).
+    pub steam_type: Option<AppType>,
 }
 
 /// One process as `/proc/<pid>` shows it. None: it is gone, has no command line, or belongs
@@ -169,25 +172,35 @@ pub fn steam_appid(argv: &[String]) -> Option<&str> {
 ///
 /// Two rules follow from that: a game found through a regex profile is keyed by its program
 /// name, and for a Steam game the patterns see the reaper.
+///
+/// An app that Steam itself calls an application or a tool (Wallpaper Engine, SteamVR) is no
+/// game, unless `steam_non_games` is off or a game profile names its AppId: then the profile
+/// decides, as it does for every other key.
 pub fn classify(
     proc: &Proc,
     names: &BTreeSet<String>,
     steam_ids: &BTreeSet<String>,
     config: &Config,
+    steam: &SteamApps,
 ) -> Option<Hit> {
     let name = process_name(&proc.argv);
     let regex = config.regex.winner(&name, &proc.argv);
-    let key = match steam_appid(&proc.argv) {
+    let appid = steam_appid(&proc.argv);
+    let key = match appid {
         Some(id) if config.detect_steam || steam_ids.contains(id) => id.to_string(),
         Some(_) => return None,
         None if regex.is_some() || names.contains(&name) => name,
         None => return None,
     };
-    let ignored = config.ignored(&key, regex);
+    let steam_type = appid
+        .filter(|_| config.steam_non_games && !config.games.contains_key(&key))
+        .and_then(|id| steam.app_type(proc.uid, id));
+    let ignored = steam_type.is_some() || config.ignored(&key, regex);
     Some(Hit {
         key,
         regex,
         ignored,
+        steam_type,
     })
 }
 
@@ -200,10 +213,11 @@ pub fn detect(
     names: &BTreeSet<String>,
     steam_ids: &BTreeSet<String>,
     config: &Config,
+    steam: &SteamApps,
 ) -> BTreeMap<String, Detected> {
     let mut found: BTreeMap<String, Detected> = BTreeMap::new();
     for proc in procs {
-        let Some(hit) = classify(proc, names, steam_ids, config) else {
+        let Some(hit) = classify(proc, names, steam_ids, config, steam) else {
             continue;
         };
         if hit.ignored {
@@ -285,18 +299,27 @@ fn parse_start_time(stat: &str) -> Option<u64> {
 }
 
 /// Title of a Steam game from the app manifest in one of the user's library folders, if readable.
+/// Steam may live in any of the places `steamapps::steam_roots` names, Flatpak's included.
 pub fn steam_app_name(home: &Path, appid: &str) -> Option<String> {
-    let steam = home.join(".local/share/Steam/steamapps");
-    let mut libraries = vec![steam.clone()];
-    if let Ok(text) = fs::read_to_string(steam.join("libraryfolders.vdf")) {
-        for line in text.lines() {
-            if let Some(path) = vdf_value(line, "path") {
-                libraries.push(Path::new(&path).join("steamapps"));
+    let read = |path: &Path| {
+        steamapps::read_regular(path)
+            .ok()
+            .map(|data| String::from_utf8_lossy(&data).into_owned())
+    };
+    let mut libraries = Vec::new();
+    for root in steamapps::steam_roots(home) {
+        let steam = root.join("steamapps");
+        if let Some(text) = read(&steam.join("libraryfolders.vdf")) {
+            for line in text.lines() {
+                if let Some(path) = vdf_value(line, "path") {
+                    libraries.push(Path::new(&path).join("steamapps"));
+                }
             }
         }
+        libraries.push(steam);
     }
     libraries.iter().find_map(|library| {
-        let text = fs::read_to_string(library.join(format!("appmanifest_{appid}.acf"))).ok()?;
+        let text = read(&library.join(format!("appmanifest_{appid}.acf")))?;
         text.lines().find_map(|line| vdf_value(line, "name"))
     })
 }
@@ -323,7 +346,13 @@ mod tests {
     /// What `detect` finds among `procs` under the configuration `toml`.
     fn games(procs: &[Proc], toml: &str) -> BTreeMap<String, Detected> {
         let config = Config::parse(toml).unwrap();
-        detect(procs, &config.process_names(), &config.steam_ids(), &config)
+        detect(
+            procs,
+            &config.process_names(),
+            &config.steam_ids(),
+            &config,
+            &SteamApps::none(),
+        )
     }
 
     fn proc(pid: u32, parts: &[&str]) -> Proc {
@@ -443,6 +472,59 @@ mod tests {
     }
 
     #[test]
+    fn proton_and_the_steam_runtimes_are_no_games_of_their_own() {
+        // The processes of a Proton game as Steam starts it (the launch line has the form Steam
+        // records in logs/gameprocess_log.txt). Proton, the Steam Linux Runtime and the
+        // Steamworks Common Redistributables are apps of their own on Steam (1493710, 1628350,
+        // 228980), but Steam runs them inside the game's launch line, below the game's AppId:
+        // they never get a reaper of their own.
+        let steam = "/home/u/.local/share/Steam";
+        let sniper = format!("{steam}/steamapps/common/SteamLinuxRuntime_sniper");
+        let proton = format!("{steam}/steamapps/common/Proton - Experimental");
+        let game = format!(r"{steam}/steamapps/common/Oaken Tower/oakenTower.exe");
+        let reaper = [
+            format!("{steam}/ubuntu12_32/reaper"),
+            "SteamLaunch".to_string(),
+            "AppId=3400960".to_string(),
+            "--".to_string(),
+            format!("{sniper}/_v2-entry-point"),
+            "--verb=waitforexitandrun".to_string(),
+            "--".to_string(),
+            format!("{proton}/proton"),
+            "waitforexitandrun".to_string(),
+            game.clone(),
+        ];
+        let reaper: Vec<&str> = reaper.iter().map(String::as_str).collect();
+        let wrapper = format!("{steam}/ubuntu12_32/steam-launch-wrapper");
+        let vessel = format!("{sniper}/pressure-vessel/bin/pressure-vessel-wrap");
+        let python = format!("{proton}/proton");
+        let wineserver = format!("{proton}/files/bin/wineserver");
+        // the first start of a game runs the install scripts of the redistributables, through
+        // Proton, below the same reaper
+        let scripts =
+            format!(r"{steam}/legacycompat/iscriptevaluator.exe --get-current-step 3400960");
+        let procs = [
+            proc(10, &[&wrapper, "--", &reaper.join(" ")]),
+            proc(11, &reaper),
+            proc(12, &[&vessel, "--", &python, "waitforexitandrun", &game]),
+            proc(13, &["python3", &python, "waitforexitandrun", &game]),
+            proc(14, &[&wineserver]),
+            proc(15, &[r"C:\windows\system32\services.exe"]),
+            proc(
+                16,
+                &[r"Z:\home\u\.local\share\Steam\steamapps\common\Oaken Tower\oakenTower.exe"],
+            ),
+            proc(17, &[&scripts]),
+        ];
+        let found = games(&procs, "");
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["3400960"]);
+        assert_eq!(found["3400960"].pids, [11]);
+        // also with the Wine template, which counts every other Windows program as a game
+        let found = games(&procs, include_str!("templates/wine.toml"));
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["3400960"]);
+    }
+
+    #[test]
     fn detection_groups_processes_by_game() {
         let dir = TempDir::new("scan");
         fake_proc(
@@ -511,14 +593,18 @@ mod tests {
         let config = Config::parse(WINE).unwrap();
         let none = BTreeSet::new();
         assert_eq!(
-            classify(&procs[0], &none, &none, &config),
+            classify(&procs[0], &none, &none, &config, &SteamApps::none()),
             Some(Hit {
                 key: "battle.net.exe".to_string(),
                 regex: Some(0),
-                ignored: true
+                ignored: true,
+                steam_type: None,
             })
         );
-        assert_eq!(classify(&procs[5], &none, &none, &config), None);
+        assert_eq!(
+            classify(&procs[5], &none, &none, &config, &SteamApps::none()),
+            None
+        );
     }
 
     #[test]
@@ -681,6 +767,108 @@ mod tests {
             Some("Transport Fever 3")
         );
         assert_eq!(steam_app_name(dir.path(), "1"), None);
+    }
+
+    #[test]
+    fn steam_title_comes_from_a_flatpak_steam_too() {
+        let dir = TempDir::new("steam");
+        let apps = dir
+            .path()
+            .join(".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps");
+        fs::create_dir_all(&apps).unwrap();
+        fs::write(
+            apps.join("appmanifest_431960.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\t\"431960\"\n\t\"name\"\t\t\"Wallpaper Engine\"\n}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            steam_app_name(dir.path(), "431960").as_deref(),
+            Some("Wallpaper Engine")
+        );
+    }
+
+    #[test]
+    fn apps_steam_calls_an_application_or_a_tool_are_no_games() {
+        let home = TempDir::new("steam");
+        let cache = home.path().join(".local/share/Steam/appcache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(
+            cache.join("appinfo.vdf"),
+            steamapps::fixture::single(
+                41,
+                &[
+                    (431960, Some("Application")),
+                    (250820, Some("Tool")),
+                    (1942280, Some("Game")),
+                ],
+            ),
+        )
+        .unwrap();
+        let dir = home.path().to_path_buf();
+        let steam = SteamApps::with_homes(move |uid| (uid == 1000).then(|| dir.clone()));
+        let reaper = |pid, appid: &str| {
+            proc(
+                pid,
+                &[
+                    "reaper",
+                    "SteamLaunch",
+                    &format!("AppId={appid}"),
+                    "--",
+                    "x",
+                ],
+            )
+        };
+        let procs = [
+            reaper(1, "431960"),
+            reaper(2, "250820"),
+            reaper(3, "1942280"),
+            reaper(4, "77"),
+        ];
+        let found = |toml: &str| {
+            let config = Config::parse(toml).unwrap();
+            detect(
+                &procs,
+                &config.process_names(),
+                &config.steam_ids(),
+                &config,
+                &steam,
+            )
+            .into_keys()
+            .collect::<Vec<_>>()
+        };
+        // Wallpaper Engine and SteamVR are no games; a game and an app Steam does not know are
+        assert_eq!(found(""), ["1942280", "77"]);
+        // the reason is told
+        let config = Config::parse("").unwrap();
+        let none = BTreeSet::new();
+        let hit = classify(&procs[0], &none, &none, &config, &steam).unwrap();
+        assert!(hit.ignored);
+        assert_eq!(hit.steam_type, Some(AppType::Application));
+        assert_eq!(
+            classify(&procs[1], &none, &none, &config, &steam)
+                .unwrap()
+                .steam_type,
+            Some(AppType::Tool)
+        );
+        // switched off for all
+        assert_eq!(
+            found("steam_non_games = false"),
+            ["1942280", "250820", "431960", "77"]
+        );
+        // a game profile makes one a game again, or keeps it out on its own account
+        assert_eq!(found("[games.431960]"), ["1942280", "431960", "77"]);
+        let own = Config::parse("[games.431960]\nignore = true").unwrap();
+        let hit = classify(&procs[0], &none, &none, &own, &steam).unwrap();
+        assert!(hit.ignored);
+        assert_eq!(hit.steam_type, None);
+        // the same process of another user, without a Steam directory, is a game
+        let mut other = reaper(5, "431960");
+        other.uid = 1001;
+        assert!(
+            !classify(&other, &none, &none, &config, &steam)
+                .unwrap()
+                .ignored
+        );
     }
 
     #[test]

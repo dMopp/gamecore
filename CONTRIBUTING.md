@@ -29,7 +29,7 @@ nix develop          # the daemon: cargo, rustc, clippy, rustfmt
 cargo test
 nix develop .#ui     # the window: adds GTK 4, libadwaita, a headless compositor for its tests
 cd ui && cargo test
-cargo test --features measure   # the A/B measurement, built in only with this feature
+cargo test --no-default-features   # without the A/B measurement (feature measure)
 ```
 
 Without Nix you need a Rust toolchain, and for the window (`ui/`, a program of its own with its
@@ -79,12 +79,11 @@ nix build .#checks.x86_64-linux.vm -L        # also: systemd, gamemode, socket, 
   to `data/gamecore.service` and `nix/module.nix` alike and give the reason in
   [docs/service.md](docs/service.md), "What the service is allowed to do".
 - The A/B measurement (`gamecore measure`, the socket's temporary overrides, the advice tips
-  `measuring` and `measured`, the window's *Measuring* pill) is built only with the Cargo
-  feature `measure`, which is off: it is planned for 0.1.0-beta.2, and no package builds it
-  before then. Build and test it with `cargo build --features measure` and `cargo test
-  --features measure`, in `ui/` too; CI (`packaging/ci/test.sh`) runs clippy and the tests
-  without and with it. The system test `measure` builds the package with it
-  (`nix/package.nix` takes `features`); every other system test runs without.
+  `measuring` and `measured`, the window's *Measuring* pill and its page *Benchmark*) is the
+  Cargo feature `measure`, on by default. `cargo build --no-default-features` and `cargo test
+  --no-default-features` leave it out, in `ui/` too; CI (`packaging/ci/test.sh`) runs clippy
+  and the tests with and without it, so that both stay whole (`nix/package.nix` takes
+  `withMeasure`).
 - A new setting of a profile can be measured (`gamecore measure`) once it is named in
   `Layer::settings` and `Profile::with` ([`src/profile.rs`](src/profile.rs)), which the daemon's
   temporary overrides use, and in `settings_for` and `setting_names` of

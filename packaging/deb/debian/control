@@ -37,7 +37,8 @@ Description: per-game system tuning: X3D mode, power profile, sched_ext, priorit
  systemd units, keeping the screen from blanking, and start and stop commands
  run as the playing user. Everything is put back when the last game ends.
  .
- It also checks the system for common problems (gamecore advice).
+ It also checks the system for common problems (gamecore advice) and measures
+ a setting against the frame times MangoHud logs (gamecore measure).
  .
  This package holds the daemon and the command line program.
 
@@ -51,4 +52,5 @@ Description: window for GameCore: what the daemon does, and its profiles
  A GTK4/libadwaita window for the GameCore daemon: its status, the profile of
  each running game and why it applies, an editor for profiles including regex
  profiles with a live preview of the processes they match, what the hardware
- offers, and the optimisation advice.
+ offers, the optimisation advice, and a Benchmark page that sets up MangoHud and
+ runs A/B measurements.

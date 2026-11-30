@@ -5,16 +5,16 @@
 # describe for projects whose dependencies are not packaged ("Using vendor tarballs"):
 # Source1 is made with
 #   cargo vendor --locked --versioned-dirs --sync ui/Cargo.toml vendor
-#   tar -cJf gamecore-0.1.0-beta.1-vendor.tar.xz vendor
+#   tar -cJf gamecore-0.1.0-beta.2-vendor.tar.xz vendor
 # so the build needs no network (mock, COPR). packaging/ci/build-rpm.sh does both steps.
 
 %bcond check 1
 
-# 0.1.0-beta.1 upstream; the tilde makes it sort before 0.1.0
-%global upstream_version 0.1.0-beta.1
+# 0.1.0-beta.2 upstream; the tilde makes it sort before 0.1.0
+%global upstream_version 0.1.0-beta.2
 
 Name:           gamecore
-Version:        0.1.0~beta.1
+Version:        0.1.0~beta.2
 Release:        1%{?dist}
 Summary:        Per-game system tuning: X3D mode, power profile, sched_ext, priorities
 
@@ -53,7 +53,8 @@ of its systemd unit, pinning it to cores, any sysfs file or sysctl, pausing
 systemd units, keeping the screen from blanking, and start and stop commands
 run as the playing user. Everything is put back when the last game ends.
 
-It also checks the system for common problems (gamecore advice).
+It also checks the system for common problems (gamecore advice) and measures
+a setting against the frame times MangoHud logs (gamecore measure).
 
 This package holds the daemon and the command line program.
 
@@ -67,7 +68,8 @@ Requires:       hicolor-icon-theme
 A GTK4/libadwaita window for the GameCore daemon: its status, the profile of
 each running game and why it applies, an editor for profiles including regex
 profiles with a live preview of the processes they match, what the hardware
-offers, and the optimisation advice.
+offers, the optimisation advice, and a Benchmark page that sets up MangoHud and
+runs A/B measurements.
 
 
 %prep
@@ -143,6 +145,9 @@ popd
 
 
 %changelog
+* Mon Nov 30 2026 Daniel Quolke <5166587+dMopp@users.noreply.github.com> - 0.1.0~beta.2-1
+- Second beta: A/B measurement and the Benchmark page, Steam apps that are no games
+
 * Mon Nov 30 2026 Daniel Quolke <5166587+dMopp@users.noreply.github.com> - 0.1.0~beta.1-1
 - First beta: priorities and core pinning, a quieter background, battery
 

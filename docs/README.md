@@ -12,6 +12,7 @@ has been tested where, and a quick start.
 | [The sched_ext scheduler](sched-ext.md) | A sched_ext scheduler per game through scx_loader: what it needs, how it is set, several games at once |
 | [Priorities and pinning to cores](priorities.md) | CPU and I/O priority of a game's threads, the CPU weight of its systemd unit, pinning a game to cores, and when each does something |
 | [Free settings](free-settings.md) | Files below `/sys` and sysctls per game, and what profiles made in the window may choose |
+| [Measuring a setting](measuring.md) | `gamecore measure`: which of two values of a setting runs a game better, by the frame times MangoHud logs, and whether the difference is larger than the noise |
 | [Quiet while playing](quiet.md) | systemd units frozen or stopped while a game runs (a scrub, package builds), and logind's idle inhibitor against screen blanking |
 | [Optimisation advice](advice.md) | `gamecore advice`: what else could be set up for games, and where each tip comes from |
 | [The window](window.md) | The pages of `gamecore-ui`, who may change what there, its keys |

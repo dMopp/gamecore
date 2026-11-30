@@ -320,8 +320,37 @@ fn the_window_follows_the_daemon_through_every_state_and_never_hangs() {
     });
     session.expect(
         "the example again",
-        &["profiles=5", "template=\"Not in use\""],
+        &["profiles=5", "template=\"Not in use\"", "steam=0"],
     );
+
+    // an app Steam calls a tool runs: the Overview names it
+    daemon.with(|state| {
+        state.processes = vec![serde_json::json!({"pid": 30, "uid": 1000, "user": "alice",
+            "name": "reaper", "cmdline": "reaper SteamLaunch AppId=250820 -- vrstartup.sh",
+            "steam": {"key": "250820", "steam_type": "Tool", "title": "SteamVR"}})];
+        state.revision += 1;
+        state.emit("config_changed", serde_json::json!({}));
+    });
+    session.expect("a Steam tool running", &["view=content", "steam=1"]);
+    // a game profile for it, as "Treat as a game" saves one: it is a game, the note goes
+    daemon.with(|state| {
+        state.custom = vec![Profile {
+            kind: Kind::Game,
+            key: Some("250820".to_string()),
+            source: Source::State,
+            ..Profile::default()
+        }];
+        state.revision += 1;
+        state.emit("config_changed", serde_json::json!({}));
+    });
+    session.expect("the tool made a game", &["profiles=6", "steam=0"]);
+    daemon.with(|state| {
+        state.custom = Vec::new();
+        state.processes = Vec::new();
+        state.revision += 1;
+        state.emit("config_changed", serde_json::json!({}));
+    });
+    session.expect("the example again", &["profiles=5", "steam=0"]);
 
     // a game starts: the event makes the window ask at once
     daemon.with(|state| {

@@ -7,16 +7,18 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::bench::Local;
 use crate::config::Config;
 use crate::model::{Advice, Hardware, Status};
 use crate::protocol::{
@@ -82,6 +84,9 @@ pub struct Snapshot {
     /// The declarative file, for the settings that are not profiles.
     pub config: ConfigFile,
     pub config_path: PathBuf,
+    /// The user's own files the Benchmark page shows: MangoHud's configuration and the
+    /// results of `gamecore measure`. Read only with the build feature `measure`.
+    pub bench: Local,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -232,6 +237,10 @@ impl Source {
     pub fn fetch(&self, session: &mut Session) -> Snapshot {
         let mut snapshot = self.fetch_daemon(session);
         snapshot.advice = self.advice();
+        #[cfg(feature = "measure")]
+        {
+            snapshot.bench = Local::read();
+        }
         snapshot
     }
 
@@ -290,18 +299,11 @@ impl Source {
                 effective
             }
         };
-        // what a template's list does to the programs running now
-        let processes = if profiles
-            .profiles
-            .iter()
-            .any(|profile| !profile.shadowed && profile.template.is_some())
-        {
-            let list: ProcessList =
-                client.ask("processes.list", json!({"games_only": true, "limit": 2000}))?;
-            Some(list.processes)
-        } else {
-            None
-        };
+        // what a template's list does to the programs running now, and which apps Steam says
+        // are no games: asked always, since the latter needs no template
+        let list: ProcessList =
+            client.ask("processes.list", json!({"games_only": true, "limit": 2000}))?;
+        let processes = Some(list.processes);
         let config_path = if profiles.sources.config.path.is_empty() {
             self.config_path.clone()
         } else {
@@ -317,6 +319,7 @@ impl Source {
             processes,
             config: read_config(&config_path),
             config_path,
+            bench: Local::default(),
         })
     }
 
@@ -436,6 +439,7 @@ impl Snapshot {
             processes: None,
             config,
             config_path: config_path.to_path_buf(),
+            bench: Local::default(),
         }
     }
 }
@@ -488,6 +492,154 @@ fn first_line(text: &str) -> String {
         "the gamecore program failed without a message".to_string()
     } else {
         line.to_string()
+    }
+}
+
+/// What a measurement the window started says while it runs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Measuring {
+    /// A line for people (`gamecore measure` prints them on stderr with `--json`).
+    Line(String),
+    /// It ended: its exit code (None: killed by a signal) and what it printed on stdout.
+    Ended { code: Option<i32>, stdout: String },
+}
+
+/// A `gamecore measure` the window runs, as the user who plays.
+///
+/// It has a process group of its own; "Cancel" sends it SIGINT, as Ctrl+C in a terminal
+/// would, and the command clears its override and ends. Should the window end without
+/// cancelling – closed, crashed, killed – the kernel sends the command SIGTERM
+/// (`PR_SET_PDEATHSIG`), which it treats the same; and the daemon drops an override whose
+/// connection is gone anyway.
+pub struct Measurement {
+    group: libc::pid_t,
+    /// The command has ended: its process group is not to be signalled any more.
+    ended: Arc<AtomicBool>,
+    pub events: async_channel::Receiver<Measuring>,
+}
+
+/// How long a stopped measurement may take to clear its override before it is killed; the
+/// daemon then drops the override with the connection.
+const STOP_GRACE: Duration = Duration::from_secs(15);
+
+impl Measurement {
+    pub fn start(
+        program: &OsString,
+        args: &[String],
+        wake: Option<mpsc::SyncSender<()>>,
+    ) -> Result<Measurement, String> {
+        let (sender, events) = async_channel::unbounded();
+        let (started, pid) = mpsc::channel::<Result<u32, String>>();
+        let (program, args) = (program.clone(), args.to_vec());
+        let ended = Arc::new(AtomicBool::new(false));
+        let over = ended.clone();
+        // The thread that starts the command lives until the command ends: the signal on the
+        // death of the parent goes with the thread that forked.
+        thread::Builder::new()
+            .name("gamecore-measure".into())
+            .spawn(move || {
+                let mut command = Command::new(&program);
+                command
+                    .args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .process_group(0);
+                // SAFETY: prctl(2) is async-signal-safe and touches no memory of the parent.
+                unsafe {
+                    command.pre_exec(|| {
+                        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        // a window started with these ignored (a background job of a script)
+                        // must not pass that on: Cancel has to reach the command
+                        libc::signal(libc::SIGINT, libc::SIG_DFL);
+                        libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                        Ok(())
+                    });
+                }
+                let mut child = match command.spawn() {
+                    Ok(child) => child,
+                    Err(error) => {
+                        let _ = started.send(Err(match error.kind() {
+                            std::io::ErrorKind::NotFound => {
+                                "the gamecore program is not installed".to_string()
+                            }
+                            _ => error.to_string(),
+                        }));
+                        return;
+                    }
+                };
+                let _ = started.send(Ok(child.id()));
+                let stdout = collect(child.stdout.take());
+                // The lines are read by a thread of their own, and the end is the end of the
+                // command: something it started could keep its stderr open after it ended,
+                // and that must not keep the window waiting.
+                let (read, finished) = mpsc::channel::<()>();
+                if let Some(stderr) = child.stderr.take() {
+                    let lines = sender.clone();
+                    thread::spawn(move || {
+                        for line in BufReader::new(stderr).lines() {
+                            let Ok(line) = line else { break };
+                            let _ = lines.send_blocking(Measuring::Line(line));
+                        }
+                        let _ = read.send(());
+                    });
+                }
+                let code = child.wait().ok().and_then(|status| status.code());
+                over.store(true, Ordering::SeqCst);
+                // Nothing of the measurement outlives it, and nothing it left behind holds its
+                // output open.
+                // SAFETY: kill(2) on the process group the command led; no memory involved.
+                unsafe {
+                    libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+                }
+                // what it printed last arrives within moments
+                let _ = finished.recv_timeout(Duration::from_secs(2));
+                let stdout = stdout
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap_or_default();
+                let _ = sender.send_blocking(Measuring::Ended { code, stdout });
+                if let Some(wake) = wake {
+                    let _ = wake.try_send(());
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        let pid = pid
+            .recv()
+            .map_err(|_| "the measurement did not start".to_string())??;
+        Ok(Measurement {
+            group: pid as libc::pid_t,
+            ended,
+            events,
+        })
+    }
+
+    /// Stop it as Ctrl+C would: the command clears its override and saves nothing.
+    /// One that does not end within `STOP_GRACE` is killed.
+    pub fn stop(&self) {
+        let signal = |signal| {
+            // SAFETY: kill(2) on the process group the command was started in.
+            unsafe {
+                libc::kill(-self.group, signal);
+            }
+        };
+        if self.ended.load(Ordering::SeqCst) {
+            return;
+        }
+        signal(libc::SIGINT);
+        let (group, ended) = (self.group, self.ended.clone());
+        let _ = thread::Builder::new()
+            .name("gamecore-measure-stop".into())
+            .spawn(move || {
+                thread::sleep(STOP_GRACE);
+                if !ended.load(Ordering::SeqCst) {
+                    // SAFETY: as above.
+                    unsafe {
+                        libc::kill(-group, libc::SIGKILL);
+                    }
+                }
+            });
     }
 }
 
@@ -602,6 +754,11 @@ impl Worker {
         answer
     }
 
+    /// Start `gamecore measure` with these arguments; the window is asked again when it ends.
+    pub fn measure(&self, args: &[String]) -> Result<Measurement, String> {
+        Measurement::start(&self.program, args, Some(self.requests.clone()))
+    }
+
     /// Call a method of the daemon. The answer arrives on the returned channel; the caller
     /// awaits it and never blocks.
     pub fn call(
@@ -624,6 +781,59 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn events_until_the_end(measurement: &Measurement) -> (Vec<String>, Option<i32>, String) {
+        let mut lines = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match measurement.events.recv_blocking() {
+                Ok(Measuring::Line(line)) => lines.push(line),
+                Ok(Measuring::Ended { code, stdout }) => return (lines, code, stdout),
+                Err(_) => break,
+            }
+        }
+        panic!("the measurement did not end: {lines:?}");
+    }
+
+    fn sh(script: &str) -> Measurement {
+        Measurement::start(&"sh".into(), &["-c".to_string(), script.to_string()], None).unwrap()
+    }
+
+    #[test]
+    fn a_measurement_s_lines_come_one_by_one_and_its_result_at_the_end() {
+        let started = Instant::now();
+        // a child that keeps stderr open must not keep the window waiting
+        let measurement = sh("echo one >&2; echo two >&2; sleep 30 & echo '{\"a\":1}'; exit 3");
+        let (lines, code, stdout) = events_until_the_end(&measurement);
+        assert_eq!(lines, ["one", "two"]);
+        assert_eq!(code, Some(3));
+        assert_eq!(stdout.trim(), "{\"a\":1}");
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_measurement_is_stopped_as_ctrl_c_would() {
+        let measurement = sh("trap 'echo stopped >&2; exit 130' INT; echo waiting >&2; \
+                              while :; do sleep 0.1; done");
+        assert_eq!(
+            measurement.events.recv_blocking(),
+            Ok(Measuring::Line("waiting".to_string()))
+        );
+        measurement.stop();
+        let (lines, code, _) = events_until_the_end(&measurement);
+        assert_eq!(lines, ["stopped"]);
+        assert_eq!(code, Some(130));
+        assert!(
+            Measurement::start(&"/nonexistent/gamecore".into(), &[], None)
+                .err()
+                .unwrap()
+                .contains("not installed")
+        );
+    }
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 

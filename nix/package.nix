@@ -1,10 +1,10 @@
-# `features`: Cargo features to build in. The packages build none; the system test `measure` builds
-# the A/B measurement in (`[ "measure" ]`), which is planned for 0.1.0-beta.2.
-{ lib, rustPlatform, features ? [ ] }:
+# Built with the default features, the A/B measurement (`measure`) among them. `withMeasure = false`
+# leaves it out, as `cargo build --no-default-features` does.
+{ lib, rustPlatform, withMeasure ? true }:
 
 rustPlatform.buildRustPackage {
   pname = "gamecore";
-  buildFeatures = features;
+  buildNoDefaultFeatures = !withMeasure;
   version = (lib.importTOML ../Cargo.toml).package.version;
 
   src = lib.fileset.toSource {

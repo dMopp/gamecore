@@ -343,8 +343,32 @@ impl State {
         answer
     }
 
-    /// A process with what the configuration makes of it.
+    /// A process with what the configuration makes of it. A process with a field `steam`
+    /// (`key`, `steam_type`, `title`) is an app Steam started that Steam calls so: no game,
+    /// unless a game profile names its AppId.
     fn process(&self, process: &Value) -> Value {
+        if let Some(steam) = process.get("steam") {
+            let key = steam["key"].as_str().unwrap_or_default();
+            let has_profile = self.in_effect().iter().any(|profile| {
+                profile.reference()
+                    == Origin::Game {
+                        key: key.to_string(),
+                    }
+            });
+            let mut process = process.clone();
+            process["cmdline_truncated"] = json!(false);
+            process["game"] = json!({
+                "key": key,
+                "by": "steam",
+                "regex": null,
+                "ignored": !has_profile,
+                "steam_type": if has_profile { Value::Null } else { steam["steam_type"].clone() },
+                "title": if has_profile { Value::Null } else { steam["title"].clone() },
+                "running": has_profile,
+                "layers": [],
+            });
+            return process;
+        }
         let name = process["name"].as_str().unwrap_or_default();
         let cmdline = process["cmdline"].as_str();
         let regex = self.winning_regex(name, cmdline);
@@ -884,7 +908,7 @@ impl State {
                     PowerForm::Switch => 1,
                     PowerForm::Named => 2,
                 },
-                "version": "0.1.0-beta.1", "pid": std::process::id(), "started": 1764412800u64,
+                "version": "0.1.0-beta.2", "pid": std::process::id(), "started": 1764412800u64,
                 "dry_run": false, "write": self.write, "write_group": "wheel", "revision": self.revision,
             })),
             "status" => Ok(self.status.clone()),

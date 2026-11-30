@@ -1,6 +1,6 @@
 [package]
 name = "gamecore"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 edition = "2021"
 description = "Per-game system tuning daemon for Linux: X3D cache mode, split-lock mitigation, power profile, sched_ext scheduler, priorities and core pinning, sysfs and sysctl settings, paused systemd units"
 license = "MIT"
@@ -9,8 +9,9 @@ readme = "README.md"
 
 [features]
 # The A/B measurement (`gamecore measure`, the socket's temporary overrides, the advice about
-# MangoHud and the results). Off by default: it is planned for 0.1.0-beta.2, and the packages
-# of 0.1.0-beta.1 leave it out. `cargo build --features measure` builds it in.
+# MangoHud and the results). On by default since 0.1.0-beta.2; `--no-default-features` leaves
+# it out, for a build without the socket methods that switch settings for a while.
+default = ["measure"]
 measure = []
 
 [dependencies]

@@ -14,8 +14,64 @@
   which rule decided.
 
 Launchers such as `Battle.net.exe` are therefore not games unless the configuration makes them
-games. For Wine and Proton games outside Steam there is a ready-made set of regex profiles, see
+games. Steam, for its part, also starts apps that are no games; those it calls an application
+or a tool are left out, see [Steam apps that are no games](#steam-apps-that-are-no-games). For Wine and Proton games outside Steam there is a ready-made set of regex profiles, see
 [Wine and Proton games outside Steam](#wine-and-proton-games-outside-steam).
+
+## Steam apps that are no games
+
+Steam starts more than games the way it starts games: Wallpaper Engine, Lossless Scaling and
+SteamVR run below a `reaper SteamLaunch AppId=<id>` like any game. Steam knows what each of its
+apps is and keeps that in its app info cache in your Steam directory. GameCore reads the type
+from there: an app Steam calls **Application** or **Tool** is no game. Everything else counts
+as before – games, demos, playtests, a type GameCore does not know, an app missing from the
+cache, a cache it cannot read.
+
+What Steam called the apps on a machine in November 2026, for example:
+
+| AppId | App | Type in Steam's cache |
+|---|---|---|
+| 431960 | Wallpaper Engine | Application |
+| 993090 | Lossless Scaling | Application |
+| 250820 | SteamVR | Tool |
+| 1493710, 4628710 | Proton Experimental, Proton 11.0 | Tool |
+| 1628350, 1391110 | Steam Linux Runtime 3.0 (sniper), 2.0 (soldier) | Tool |
+| 228980 | Steamworks Common Redistributables | Tool |
+| 1942280 | Brotato | Game |
+
+Proton, the runtimes and the redistributables are tools, but Steam never starts them under
+their own AppId: they run inside the launch line of the game, below the game's AppId, and so
+were never taken for games of their own. Wallpaper Engine and SteamVR were: they get no
+settings now, and no start or stop command.
+
+- **`gamecore scan`** lists such apps under *Not games, by Steam*, with their type and title;
+  the window says it on the Overview, and the socket in `processes.list` (`steam_type`).
+- **An app that is a game for you anyway:** an empty game profile for its AppId is enough;
+  the window offers it on the Overview (*Treat as a game*).
+
+  ```toml
+  [games.431960]
+  ```
+
+- **All of them games again:** `steam_non_games = false` in the configuration.
+
+Where GameCore looks: the cache lies in Steam's directory in the home of the user the app
+runs as – `~/.local/share/Steam`, `~/.steam/steam`, the Debian package's
+`~/.steam/debian-installation`, Flatpak's `~/.var/app/com.valvesoftware.Steam/.local/share/Steam`
+or the Snap's `~/snap/steam/common/.local/share/Steam`; the app manifests, which give the
+titles, are looked for in the same places. The file is `appcache/appinfo.vdf`, or, since Steam
+split it in November 2026, one of the 256 files in `appcache/appinfo/`. The daemon reads it
+with the rights it has anyway to read the manifests, keeps what it found, and reads it again
+only when the file has changed. A file it cannot make sense of changes nothing: the apps in it
+count as games, and the debug log says so once (`gamecore run --verbose`).
+
+The format is not documented by Valve. GameCore follows SteamDB's description
+([SteamDatabase/SteamAppInfo](https://github.com/SteamDatabase/SteamAppInfo), MIT), which
+covers the versions it reads: 39, 40 and 41 (one file; the type is `appinfo/common/type`) and
+42 (the shards; their index carries the type as a flag, 2 application, 4 tool). The node types
+of the binary KeyValues inside are those of
+[ValveKeyValue](https://github.com/ValveResourceFormat/ValveKeyValue) (MIT). A version older or
+newer than these is not read; the apps then count as games until GameCore learns it.
 
 ## Wine and Proton games outside Steam
 
@@ -49,6 +105,12 @@ the gap between 0 and 100 is room for profiles of your own. The lists are anchor
 called `SteamWorldDig.exe` is not taken for `steam.exe`, and a game that calls its own program
 `Launcher.exe` is not taken for the Rockstar launcher.
 
+Anti-cheat starters are deliberately not on the list. BattlEye and EasyAntiCheat start many
+games through a program of the game's own name (`DayZ_BE.exe`, `7DaysToDie_EAC.exe`); that
+program is the game as far as anyone can tell from the outside, so it counts. Their services
+and installers (`BEService.exe`, `EasyAntiCheat_EOS_Setup.exe`, `start_protected_game.exe`)
+are on the list. Neither is `dotnet.exe`, which runs .NET programs, games among them.
+
 Two names are on the list although a game uses them too: `start.exe` and `control.exe` are
 programs of Wine, and they are the starters of Dragon Ball Xenoverse 2 and of Control. The
 games themselves run under other names (`DBXV2.exe`, `Control_DX12.exe`) and count. If you
@@ -68,6 +130,7 @@ programs that are no games. Only program names were taken from those projects, n
 | [Lutris](https://github.com/lutris/lutris) | `lutris/util/process_watcher.py`, `lutris/runners/wine.py` | GPL-3.0 | Wine system processes |
 | [Heroic](https://github.com/Heroic-Games-Launcher/HeroicGamesLauncher) | `src/backend/storeManagers/itchio/games.ts` | GPL-3.0 | name patterns of crash reporters and installers |
 | [CachyOS ananicy-rules](https://github.com/CachyOS/ananicy-rules) | `00-default/Games/launchers.rules`, `wine.rules` | GPL-3.0 | launchers with their helpers, Wine system processes |
+| [Winetricks](https://github.com/Winetricks/winetricks) | `src/winetricks` | LGPL-2.1 | the installers of .NET, MSXML, PhysX, DirectX and the Visual C++ runtimes it downloads |
 
 No such list is ever complete. After adding the template, start your launcher and look at
 `gamecore scan`: it lists every Windows program that is running, whether it counts as a

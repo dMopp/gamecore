@@ -77,8 +77,8 @@ text for people and may change. Further keys in `error.data` are named with the 
 | 9 | `too_large` | the request line is longer than the limit; the connection is closed |
 | 10 | `too_many_connections` | sent once with `id` null right after connecting; the connection is closed |
 | 11 | `timeout` | a request line was begun and not finished in time; the connection is closed |
-| 12 | `busy` | (only with the build feature `measure`) `overrides.set`: another connection holds an override for that game, or Feral GameMode is in use |
-| 13 | `not_written` | (only with the build feature `measure`) `overrides.set`: a setting it names is not written on this machine (missing or without effect); `message` says which and why |
+| 12 | `busy` | `overrides.set`: another connection holds an override for that game, or Feral GameMode is in use |
+| 13 | `not_written` | `overrides.set`: a setting it names is not written on this machine (missing or without effect); `message` says which and why |
 
 ## Limits
 
@@ -133,8 +133,10 @@ Only keys were added, so the number stayed:
   `hardware.settings`;
 - the free settings of the table `units` (systemd units, by name) in profiles, in
   `status.settings`, in `free` of `profiles.list`, and `hardware.settings.units`;
-- behind the build feature `measure`, planned for 0.1.0-beta.2: the methods `overrides.set` and
-  `overrides.clear` ([Temporary overrides](#temporary-overrides-write)),
+- `unavailable` in each entry of `free` of `profiles.list`, and `free` in `hardware`: the
+  free settings the service cannot use here, with why. A free setting whose names lead to
+  one file is one entry of `status.settings`, by the file's own path;
+- the methods `overrides.set` and `overrides.clear` ([Temporary overrides](#temporary-overrides-write)),
   the key `override` of a game in `status.games[]` and the game events, and the error codes
   12 `busy` and 13 `not_written`.
 
@@ -155,7 +157,7 @@ No parameters. Who the daemon is and what this connection may do.
 {"jsonrpc":"2.0","id":1,"method":"hello"}
 {"jsonrpc":"2.0","id":1,"result":{
   "protocol": 2,
-  "version": "0.1.0-beta.1",
+  "version": "0.1.0-beta.2",
   "pid": 1234,
   "started": 1764412800,
   "dry_run": false,
@@ -231,8 +233,7 @@ daemon runs no advice checks and the socket has no method for them.
 }}
 ```
 
-- `games[].override` (only with the build feature `measure`, planned for 0.1.0-beta.2): absent,
-  or while a [temporary override](#temporary-overrides-write) holds
+- `games[].override`: absent, or while a [temporary override](#temporary-overrides-write) holds
   `{"settings":{"x3d_mode":"frequency"},"describe":"x3d_mode=frequency","uid":1000,"since":1764413300,"until":1764413400}`:
   the settings in the form of a profile, the same in words, who set it, unix times it was set
   and it runs out at the latest. `profile` and `why` stay those of the game's profile.
@@ -353,6 +354,11 @@ restarted with another configuration, or schedulers installed, while the daemon 
 - `settings.units`: whether systemd is there to pause units, and in `reason` whether it can
   freeze them (cgroup v2) or only stop them. It is no knob; each unit is a free setting of
   its own in `status.settings`.
+- `free`: the sysfs files and sysctls of the configuration the service cannot use here, by
+  name, with why – as `unavailable` in `free` of `profiles.list`. Left out when there is
+  none. The daemon asks the service's own view (its namespaces, a write of no bytes for the
+  capabilities); `gamecore hardware --json` runs outside the service and goes by how it is
+  packaged.
 - `settings.power_profile.values`: the values of `power_profile` this machine can set,
   strongest first. With power-profiles-daemon these are the profiles it offers (its property
   `Profiles`), for instance `["balanced","power-saver"]` on a machine without a performance
@@ -389,8 +395,8 @@ restarted with another configuration, or schedulers installed, while the daemon 
 - Regex profiles of both layers are tried in one order: highest `priority` first; on a tie
   `state` before `config`; within a layer the order of the file. A `config` regex profile
   that is overridden is not tried.
-- `force_settings`, `poll_interval`, `grace`, `min_uid`, `detect_steam` and `descriptions`
-  exist in `config` only. Free settings (`sysfs`, `sysctl`) in `state` are a choice among what
+- `force_settings`, `poll_interval`, `grace`, `min_uid`, `detect_steam`, `steam_non_games`
+  and `descriptions` exist in `config` only. Free settings (`sysfs`, `sysctl`) in `state` are a choice among what
   `config` offers (see `profiles.list`, `free`). A `state` entry replaces the `config` entry
   of the same identity as a whole, free settings included.
 
@@ -521,8 +527,11 @@ No parameters. Every profile of both layers.
   `config` profile gives it, sorted), `about` (GameCore's own sentence about it, null for one
   it has none for), `sources` (where `about` comes from), `docs` (the section of
   docs.kernel.org about a sysctl, else its page; null for a sysfs file) and `description`
-  (the configuration's own words from `[descriptions]`, or null). Daemons from before free
-  settings do not send it.
+  (the configuration's own words from `[descriptions]`, or null), and `unavailable`: why the
+  service cannot use the setting on this machine, whatever the value (`"there is no such
+  file here"`, `"not available here: needs CAP_SYS_ADMIN, which the service does not have"`,
+  …), or null where it can. Daemons from before free settings do not send `free`, daemons
+  from before `unavailable` leave it out.
 
 ### `profiles.effective`
 
@@ -578,7 +587,8 @@ command line can hold what is nobody else's business, and where `/proc` is mount
 {"pid": 4242, "uid": 1000, "user": "alice", "name": "wow.exe",
  "cmdline": "C:\\Program Files (x86)\\World of Warcraft\\_retail_\\Wow.exe -launcherlogin",
  "cmdline_truncated": false,
- "game": {"key": "wow.exe", "by": "regex", "regex": "wine-games", "ignored": false, "running": true,
+ "game": {"key": "wow.exe", "by": "regex", "regex": "wine-games", "ignored": false,
+          "steam_type": null, "title": null, "running": true,
           "layers": [{"kind":"general"}, {"kind":"regex","name":"wine-games"}, {"kind":"game","key":"wow.exe"}]}}
 ```
 
@@ -589,9 +599,12 @@ command line can hold what is nobody else's business, and where `/proc` is mount
 - `game`: null when the process is no game candidate. Otherwise: `key` the game it belongs
   to; `by` what makes it a candidate – `"steam"` (Steam started it), `"profile"` (its name has
   a game profile) or `"regex"` (a regex profile matches); `regex` the name of the regex
-  profile that wins for this process, or null; `ignored` the configuration says it is no
-  game; `running` the daemon looks after this game now; `layers` the profiles that apply,
-  weakest first (profile references, as `why.layers`).
+  profile that wins for this process, or null; `ignored` it is no game; `steam_type`
+  `"Application"` or `"Tool"` when that is why it is no game – Steam itself calls the app so
+  (`steam_non_games`, [Steam apps that are no games](games.md#steam-apps-that-are-no-games)) –
+  otherwise null; `title` then the app's name from its manifest, where there is one; `running`
+  the daemon looks after this game now; `layers` the profiles that apply, weakest first
+  (profile references, as `why.layers`). A game profile for the key makes such an app a game.
 
 ### `processes.list`
 
@@ -812,9 +825,9 @@ Take profiles from TOML text into the `state` layer, all or nothing.
 
 ## Temporary overrides (*write*)
 
-**Behind the build feature `measure`, planned for 0.1.0-beta.2.** A daemon built without it –
-the packages of 0.1.0-beta.1 – answers `overrides.set` and `overrides.clear` with
-`method_not_found` and never sends `games[].override`; the protocol is version 2 either way.
+New in 0.1.0-beta.2. A daemon built without the Cargo feature `measure` (it is on by default;
+`--no-default-features` leaves it out) answers both methods with `method_not_found` and never
+sends `games[].override`; the protocol is version 2 either way.
 
 Settings laid over the profile of a running game for a while, for `gamecore measure` (the
 A/B measurement): it switches a setting through the daemon instead of writing it behind the

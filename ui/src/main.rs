@@ -105,6 +105,8 @@ fn main() -> glib::ExitCode {
         ("2", "profiles"),
         ("3", "hardware"),
         ("4", "advice"),
+        #[cfg(feature = "measure")]
+        ("5", "benchmark"),
     ] {
         app.set_accels_for_action(&format!("win.page('{page}')"), &[&format!("<Alt>{key}")]);
     }

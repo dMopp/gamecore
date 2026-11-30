@@ -11,6 +11,18 @@
 #   who         a user outside wheel may not measure
 #   unit        a systemd unit (table units) is frozen for one value, and running again after
 #               an interrupted measurement
+#   control     MangoHud's control socket (control=mangohud-%p): the measurement starts the log
+#               without a key and stops it at the end; a socket nobody takes connections on is
+#               said to be silent and falls back to the key; without one it says to press it
+#   reload      the socket silent: MangoHud made to reload its settings ends a log started by
+#               hand, and starts one with autostart_log=1 for the measurement, the file as it
+#               was afterwards; with the user's own autostart_log it is not reloaded
+#   capped      a game held at 60 FPS: the verdict is "capped", said after the first stretch
+#               already, and nothing is proposed for the profile
+#   flatpak     Steam as a Flatpak, made up of the files Flatpak leaves (Flatpak itself does not
+#               run): the tip measuring asks for MangoHud's extension, and the log of a game in
+#               it is found where the sandbox puts it on the host – with its own configuration,
+#               and with the host's ~/.config/MangoHud that it gets instead
 #
 # A VM has no X3D driver, so the setting switched is a free setting; everything else about the
 # switching is the same for x3d_mode. All of it under the hardened unit of the module.
@@ -32,11 +44,14 @@ let
       ${pkgs.bash}/bin/bash -c 'exec -a "$0" ${shamGame}/bin/shamgame' "$2"
   '';
 
-  # gc-mangohud UNIT [SECONDS] - alice's stand-in for MangoHud logging into her home
+  # gc-mangohud UNIT [SECONDS] [FOLDER] [RATE] [CONTROL] [WATCH] - alice's stand-in for MangoHud
+  # logging into her home, or into FOLDER; with RATE the game is held at that frame rate; with
+  # CONTROL it logs only as told through that control socket; with WATCH it reloads that file of
+  # settings as MangoHud does (fake-mangohud.py)
   mangohud = pkgs.writeShellScriptBin "gc-mangohud" ''
     set -eu
     exec systemd-run --quiet --collect --unit="$1" --uid=alice --property=Type=exec \
-      ${pkgs.python3}/bin/python3 ${./fake-mangohud.py} /home/alice meas.exe ''${2:-3600}
+      ${pkgs.python3}/bin/python3 ${./fake-mangohud.py} ''${3:-/home/alice} meas.exe ''${2:-3600} ''${4:-0} ''${5:-} ''${6:-}
   '';
 
   thp = "/sys/kernel/mm/transparent_hugepage/enabled";
@@ -74,8 +89,6 @@ in
 
     services.gamecore = {
       enable = true;
-      # the measurement is built in only with the feature `measure`; the packages leave it out
-      package = pkgs.callPackage ../package.nix { features = [ "measure" ]; };
       settings = {
         poll_interval = 1;
         grace = 1;

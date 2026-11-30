@@ -53,6 +53,10 @@ or `on battery (BAT0 47 %)` – and `--json` has it as `power` (`on_battery`, an
 `name`, `capacity`, `status`); a desktop has neither. It switches nothing: the tip `battery` of
 [Optimisation advice](advice.md) uses it.
 
+With a configuration that names [free settings](free-settings.md), a list `Free settings of
+the configuration that are not used here` follows, each with why: no such file, no write
+permission, or a namespace or capability the service lacks.
+
 `gamecore hardware --json` gives the same as JSON with stable field names, `gamecore status`
 shows the reason next to a setting that is missing or without effect, and the daemon logs it
 once at start. A setting without effect is not written; the daemon looks at the hardware when

@@ -1,4 +1,4 @@
-//! The window: four pages built from `view::Pages`, refreshed by a worker thread.
+//! The window: its pages built from `view::Pages`, refreshed by a worker thread.
 //!
 //! Nothing here asks the daemon itself. The worker asks, with a time limit, and this side only
 //! turns finished answers into widgets - so the window stays usable whatever the daemon does.
@@ -19,6 +19,10 @@ use gtk::{gdk, gio, glib};
 use serde_json::json;
 
 use crate::editor::{self, parse, Shared};
+
+/// The Benchmark page (build feature `measure`).
+#[cfg(feature = "measure")]
+mod benchmark;
 
 /// How often the daemon is asked. A change of its status file, and every event it sends,
 /// asks at once.
@@ -77,6 +81,10 @@ struct Ui {
     profiles: Page,
     hardware: Page,
     advice: Page,
+    #[cfg(feature = "measure")]
+    bench: Page,
+    #[cfg(feature = "measure")]
+    bench_state: benchmark::State,
     shown: RefCell<Option<Pages>>,
     /// What the daemon last said; the dialogs start from it.
     snapshot: RefCell<Option<Snapshot>>,
@@ -131,6 +139,10 @@ pub fn open(app: &adw::Application, source: Source, trace: bool) {
         profiles: Page::new(),
         hardware: Page::new(),
         advice: Page::new(),
+        #[cfg(feature = "measure")]
+        bench: Page::new(),
+        #[cfg(feature = "measure")]
+        bench_state: benchmark::State::default(),
         shown: RefCell::new(None),
         snapshot: RefCell::new(None),
         expanded: Rc::default(),
@@ -180,6 +192,26 @@ pub fn open(app: &adw::Application, source: Source, trace: bool) {
         "Advice",
         "dialog-information-symbolic",
     );
+    #[cfg(feature = "measure")]
+    {
+        ui.stack.add_titled_with_icon(
+            &ui.bench.root,
+            Some("benchmark"),
+            "Benchmark",
+            "power-profile-performance-symbolic",
+        );
+        // a measurement the window started ends with it, as with Ctrl+C
+        window.connect_close_request(glib::clone!(
+            #[weak]
+            ui,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_| {
+                ui.bench_state.stop();
+                glib::Propagation::Proceed
+            }
+        ));
+    }
     ui.stack.connect_visible_child_name_notify(glib::clone!(
         #[weak]
         ui,
@@ -260,7 +292,7 @@ pub fn open(app: &adw::Application, source: Source, trace: bool) {
     ));
     window.add_action(&about);
 
-    // Alt+1, Alt+2, Alt+3 switch the page
+    // Alt+1 to Alt+5 switch the page
     let page = gio::SimpleAction::new("page", Some(glib::VariantTy::STRING));
     page.connect_activate(glib::clone!(
         #[weak]
@@ -358,10 +390,17 @@ impl Ui {
         if before.map(|pages| &pages.advice) != Some(&pages.advice) {
             self.advice.set(self.advice_groups(&pages.advice));
         }
+        #[cfg(feature = "measure")]
+        if before.map(|pages| (&pages.bench, &pages.profiles.editing))
+            != Some((&pages.bench, &pages.profiles.editing))
+        {
+            self.bench
+                .set(self.bench_groups(&pages.bench, &pages.profiles.editing));
+        }
         if self.trace {
             // what the widgets show now, not what was asked for
             println!(
-                "state view={} games={} title={:?} profiles={} editing={} power={:?} keep={:?} template={:?} matched={} hints={}",
+                "state view={} games={} title={:?} profiles={} editing={} power={:?} keep={:?} template={:?} matched={} hints={} steam={}",
                 self.overview_stack.visible_child_name().unwrap_or_default(),
                 self.games_shown.get(),
                 if pages.overview.problem.is_some() {
@@ -404,6 +443,11 @@ impl Ui {
                     Some(_) => "error".to_string(),
                     None => pages.advice.hints.len().to_string(),
                 },
+                pages
+                    .overview
+                    .steam
+                    .as_ref()
+                    .map_or(0, |note| note.apps.len()),
             );
         }
         *shown = Some(pages);
@@ -486,6 +530,9 @@ impl Ui {
 
         if let Some(note) = &overview.template {
             groups.push(self.template_group(note));
+        }
+        if let Some(note) = &overview.steam {
+            groups.push(self.steam_group(note));
         }
 
         let settings = adw::PreferencesGroup::builder()
@@ -845,6 +892,47 @@ impl Ui {
             }
         }
         group
+    }
+
+    /// The apps running now that Steam calls an application or a tool, each with a way to make
+    /// it a game after all.
+    fn steam_group(self: &Rc<Self>, note: &view::SteamNote) -> adw::PreferencesGroup {
+        let group = adw::PreferencesGroup::builder()
+            .title(&note.title)
+            .description(&note.text)
+            .build();
+        let read = gtk::Button::builder()
+            .label("About it")
+            .tooltip_text(&note.link)
+            .valign(gtk::Align::Center)
+            .build();
+        let link = note.link.clone();
+        read.connect_clicked(glib::clone!(
+            #[weak(rename_to = ui)]
+            self,
+            move |_| ui.open_link(&link)
+        ));
+        group.set_header_suffix(Some(&read));
+        for app in &note.apps {
+            let row = row_widget(&app.row);
+            let (key, title) = (app.key.clone(), app.title.clone());
+            row.add_suffix(&self.button("Treat as a game", &note.editing, move |ui| {
+                ui.treat_as_game(&key, &title)
+            }));
+            group.add(&row);
+        }
+        group
+    }
+
+    /// A new game profile for a Steam app, so that it counts as a game.
+    fn treat_as_game(self: &Rc<Self>, key: &str, title: &str) {
+        let (key, title) = (key.to_string(), title.to_string());
+        self.open_editor(move |list| {
+            let mut draft = Draft::new(Kind::Game, list.revision);
+            draft.profile.key = Some(key);
+            draft.profile.name = Some(title);
+            Some(draft)
+        });
     }
 
     /// Open a web page in the browser, through the desktop portal where there is one.

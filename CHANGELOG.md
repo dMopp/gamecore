@@ -10,21 +10,36 @@ change behaviour, the configuration format (`version` in the file) and the socke
 
 Pull requests add their entry here.
 
+## [0.1.0-beta.2] - 2026-11-30
+
+Second beta. The A/B measurement, held back from 0.1.0-beta.1, is in: from the command line and
+from a new Benchmark page in the window. It has measured World of Warcraft under Proton on the
+development machine, also from the Benchmark page; Flatpak Steam and the countdown are tried
+in tests only. Steam's own tools and applications no longer count as games.
+
 ### Added
 
-- **A/B measurement** – built only with the Cargo feature `measure`, which the packages leave
-  out; planned for 0.1.0-beta.2: `gamecore measure SETTING [A B]` switches one setting of the
+- **A/B measurement:** `gamecore measure SETTING [A B]` switches one setting of the
   running game between two values, round after round (A B, B A, …), each with time to settle,
-  and compares the frame times of MangoHud's log: mean, 99th and 99.9th percentile, the scatter between
-  rounds, and whether the difference is larger than that noise (95 % interval over the rounds;
+  and compares the frame times of MangoHud's log: mean, 99th and 99.9th percentile, the scatter
+  between rounds, and whether the difference is larger than that noise (95 % interval over the rounds;
   under 1 % it is called too small to matter). It measures `x3d_mode`, `disable_split_lock`,
   `power_profile`, `scx_scheduler`, `scx_mode`, `nice`, `io_priority`, `cpu_weight`,
   `pin_cores` and free settings – for example `pin_cores cache keep`, whether pinning gains
   anything over the cache mode alone. The game has its profile again when the measurement
-  ends, is interrupted or killed, and after a restart of the service. MangoHud's configuration
-  is only read; results are kept per user in `~/.local/state/gamecore/measurements.json`, and
-  nothing is written into a profile. `gamecore status` and the window say when a game is
-  overridden for a measurement.
+  ends, is interrupted or killed, and after a restart of the service. The command reads
+  MangoHud's configuration (and touches it only to have MangoHud reload it, see below);
+  results are kept per user in `~/.local/state/gamecore/measurements.json`, and nothing is
+  written into a profile. `gamecore status` and the window say when a game is
+  overridden for a measurement. Guide: [docs/measuring.md](docs/measuring.md).
+- **Window: the page Benchmark** (<kbd>Alt</kbd>+<kbd>5</kbd>): whether MangoHud is installed
+  and how to turn it on in a game; setting up MangoHud's log in
+  `~/.config/MangoHud/MangoHud.conf` on a click, after showing the lines that change, with a
+  backup and Undo – only `log_interval`, `log_duration`, `output_folder` and on request
+  `autostart_log`, every other line kept, as the user and never as root; starting a
+  measurement for a running game (setting, values A and B, rounds) and following it, with
+  Cancel; the results with verdict, figures and date, each of which can be deleted or, when one
+  value measured better, put into the game's profile through the profile editor.
 - **Socket:** `overrides.set` and `overrides.clear`, temporary overrides of a running game's
   settings for the group that may change profiles, which `gamecore measure` uses. They end with
   the connection that set them, their time (`ttl`), the game and the daemon; one may pin, since
@@ -32,12 +47,82 @@ Pull requests add their entry here.
   `not_written`. Protocol version 2, only added to.
 - **Advice:** the tips `measuring` (MangoHud is not installed) and `measured` (a value that
   measured better, and the line to put into the game's profile).
+- **Steam apps that are no games:** what Steam itself calls an application or a tool –
+  Wallpaper Engine, Lossless Scaling, SteamVR – no longer counts as a game, although Steam
+  starts it like one. GameCore reads the type from Steam's app info cache in the player's
+  Steam directory (`appinfo.vdf` of versions 39 to 41, the shard files of version 42), keeps
+  it, and reads the file again only when it changed; a cache it cannot read leaves every app a
+  game. `steam_non_games = false` turns it off, a game profile for the AppId makes one app a
+  game. `gamecore scan` lists such apps under *Not games, by Steam*, `processes.list` gives
+  `steam_type` and `title`, and the window names them on the Overview with *Treat as a game*.
+  Proton, the Steam Linux Runtime and the redistributables were never taken for games: Steam
+  runs them inside the game's launch line. Guide:
+  [docs/games.md](docs/games.md#steam-apps-that-are-no-games).
+- **Steam as a Flatpak** for measuring: the tip `measuring` asks for MangoHud's Flatpak
+  extension when `com.valvesoftware.Steam` is installed; the window's Benchmark page shows the
+  extension, the launch option `MANGOHUD=1 %command%`, and both MangoHud files – the host's and
+  Flatpak Steam's own –, which of them Flatpak Steam reads, and sets up either on a click;
+  `gamecore measure` finds the log where Flatpak Steam's sandbox puts it
+  (`~/.var/app/com.valvesoftware.Steam`).
+- **Measurement: a held frame rate is told.** When every stretch ran at the same steady frame
+  rate (a usual rate such as 60 or 144 FPS within 0.5 %, or all stretches within 0.02 % of each
+  other), the verdict is `capped` instead of "no difference": a frame-rate limit or V-Sync hid
+  any difference, and the result says to turn it off and measure again. `gamecore measure`
+  notes it after the first stretch already; `measurements.json` keeps `{"capped": N}`; the
+  window shows *Capped at N FPS*; the tip `measured` proposes nothing for it.
+- **Measurement: MangoHud's log ends with it.** With `control=mangohud-%p` in MangoHud's
+  settings (its control socket; the window's "Set up…" offers the line), `gamecore measure`
+  starts the log itself, without Shift_L+F2, and stops it when the measurement ends, however
+  it ends – also for games in Flatpak Steam (their process id in the sandbox). Without the
+  socket it says at the end that MangoHud is still logging and how to end it. A socket counts
+  only when MangoHud greets within a second, and connecting never waits: under Proton/DXVK
+  another Vulkan instance of the game often holds the socket and never answers (found with
+  World of Warcraft), and then the command says so and falls back to Shift_L+F2 instead of
+  claiming to have stopped the log or hanging on a full queue.
+- **Measurement: the log starts and ends under Proton too.** When no control socket answers,
+  `gamecore measure` has MangoHud reload the file of settings it reads (the one MangoHud picks,
+  Flatpak Steam's included): to stop a log started by hand it sets the file's modification time
+  to the time it already has, which MangoHud's inotify sees as a change and the file not at
+  all; to start one it appends `autostart_log=1` for the measurement and takes it out again
+  however the measurement ends (on record first, so that a killed one is undone by the next).
+  It checks that the log stopped, and does not reload when the file sets `autostart_log`
+  itself, the game uses `MANGOHUD_CONFIG`, or the file cannot be written – then it points to
+  Shift_L+F2.
+- **Measurement: a countdown before it begins.** `gamecore measure --delay S` counts S seconds
+  down, a line a second, before anything is switched or logged (default 0, so scripts stay as
+  they were; Ctrl+C during it changes nothing). The window's Benchmark page starts with 5
+  seconds and shows them ("Starting in 5 … switch to the game"), Cancel included.
 
 ### Changed
 
+- The A/B measurement is built in by default (Cargo feature `measure`, now a default one): the
+  packages, Nix and CI have it. `--no-default-features` leaves it out.
 - Documentation: [docs/measuring.md](docs/measuring.md) begins with a step-by-step guide for
   people new to MangoHud – installing it, turning it on in Steam, Lutris, Heroic and Faugus,
   its settings, measuring, keeping the result, and what to do when it does not work.
+- Wine template: the installers of the .NET runtimes and Framework, MSXML, PhysX and Games for
+  Windows Live, `msedgewebview2.exe` and crash senders (`CrashSender*.exe`) are no games;
+  Winetricks is a new source of the lists. Anti-cheat starters such as `DayZ_BE.exe` stay games
+  on purpose, see
+  [docs/games.md](docs/games.md#where-the-lists-come-from-and-what-to-do-when-a-launcher-is-missing).
+- The title of a Steam game is also found when Steam is the Flatpak or the Debian package.
+
+### Fixed
+
+- **Free settings: sysctls that need a capability.** A sysctl whose handler in the kernel asks
+  for `CAP_SYS_ADMIN` (`kernel.numa_balancing`, `kernel.sched_schedstats`, …) or another
+  capability the service does not keep failed only when a game wanted it, with a line in the
+  log. Now `gamecore check`, `gamecore hardware`, `gamecore status` and the window say
+  beforehand *not available here: needs CAP_SYS_ADMIN, which the service does not have*, and
+  nothing is tried. The service finds it out with a write of no bytes, which changes nothing;
+  `check` and `hardware` go by a list from the kernel sources. The service keeps its
+  hardening. New: `unavailable` in `free` of `profiles.list` and `free` in `hardware`.
+- **Free settings: two names of one file.** Names that lead to the same file through
+  symbolic links (`/sys/block/sda/…` and `/sys/class/block/sda/…`) counted as two settings,
+  each remembering and restoring the file on its own. Now they are one setting, by the
+  file's own path: the game that started first keeps it, and one value is put back. A
+  profile that names one file twice is an error of the configuration (`gamecore check`, the
+  daemon, `profiles.set`, `profiles.import`).
 
 ## [0.1.0-beta.1] - 2026-11-30
 
@@ -256,7 +341,8 @@ Ryzen 9 9950X3D; the README says what was tested where.
 - **NixOS module and flake** (`services.gamecore`), a plain unit file for other distributions
   (`data/gamecore.service`), and packages for Arch-, Fedora- and Debian-based systems.
 
-[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.1.0-beta.1...HEAD
+[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.1.0-beta.2...HEAD
+[0.1.0-beta.2]: https://github.com/dMopp/gamecore/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/dMopp/gamecore/compare/v0.1.0-alpha.2...v0.1.0-beta.1
 [0.1.0-alpha.2]: https://github.com/dMopp/gamecore/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/dMopp/gamecore/releases/tag/v0.1.0-alpha.1

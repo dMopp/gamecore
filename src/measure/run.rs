@@ -4,7 +4,8 @@
 //! game); this process only watches MangoHud's log and works out the figures. The override
 //! is bound to this process's connection: when it ends – done, Ctrl+C, killed – the daemon
 //! drops the override and the game's profile applies again. A restarted daemon knows of no
-//! override at all. Nothing is written into a profile and nothing into MangoHud's files.
+//! override at all. Nothing is written into a profile and nothing into MangoHud's files (the
+//! window's Benchmark page does that on a click of the user, not this command).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -29,7 +30,7 @@ pub const NOT_MEASURED_IDLE: &str = "inhibit_idle is not measured: it decides wh
 
 pub const USAGE: &str = "\
 usage: gamecore measure [--game KEY] [--rounds N] [--settle S] [--duration S] [--log FILE]
-                        [--wait S] [--json] [--socket PATH] SETTING [A B]
+                        [--wait S] [--delay S] [--json] [--socket PATH] SETTING [A B]
 
 Switches SETTING of the running game between A and B, round after round (A B, B A, ...),
 and compares the frame times MangoHud logs. SETTING is a key of a profile (x3d_mode,
@@ -40,8 +41,10 @@ disable_split_lock to 'true false'; scx_scheduler takes 'scx_lavd' or 'scx_lavd/
 mode only the scheduler has (one it lacks runs as auto and is refused). A systemd unit of the
 configuration compares 'frozen' or 'stopped' with 'keep' (running) - while it runs. The
 idle inhibitor (inhibit_idle) changes no frame time and is not measured.
-Defaults: 4 rounds, 10 s to settle and 30 s measured per value. Needs the group that may
-change profiles (wheel), MangoHud in the game and its log running (Shift_L+F2).";
+Defaults: 4 rounds, 10 s to settle and 30 s measured per value. --delay S counts S seconds
+down before anything is switched or logged, to go back to the game (default 0). Needs the
+group that may change profiles (wheel), MangoHud in the game and its log running
+(Shift_L+F2).";
 
 /// What was asked for.
 #[derive(Debug, PartialEq)]
@@ -55,6 +58,8 @@ pub struct Plan {
     pub duration: u64,
     pub log: Option<PathBuf>,
     pub wait: u64,
+    /// Seconds counted down before the first step, to go back to the game.
+    pub delay: u64,
     pub json: bool,
     pub socket: Option<PathBuf>,
 }
@@ -126,6 +131,7 @@ pub fn parse(args: &[String]) -> Result<Plan, String> {
         duration: 30,
         log: None,
         wait: 120,
+        delay: 0,
         json: false,
         socket: None,
     };
@@ -138,6 +144,7 @@ pub fn parse(args: &[String]) -> Result<Plan, String> {
             "--settle" => plan.settle = number(&mut args, "--settle", 0, 600)?,
             "--duration" => plan.duration = number(&mut args, "--duration", 2, 1800)?,
             "--wait" => plan.wait = number(&mut args, "--wait", 0, 3600)?,
+            "--delay" => plan.delay = number(&mut args, "--delay", 0, 300)?,
             "--log" => plan.log = Some(PathBuf::from(args.next().ok_or("--log needs a file")?)),
             "--socket" => {
                 plan.socket = Some(PathBuf::from(args.next().ok_or("--socket needs a path")?))
@@ -277,10 +284,18 @@ pub fn measure(args: &[String], default_socket: PathBuf) -> Result<ExitCode, Str
     }
     let game = pick_game(&status, plan.game.as_deref())?;
 
-    let result = run(&plan, &out, &mut session, &game, &stop);
+    undo_left_behind(&out);
+    // time to go back to the game before anything happens; Ctrl+C here changes nothing
+    if countdown(&out, plan.delay, &stop).is_err() {
+        out.say("\nInterrupted before it began: nothing was changed.");
+        return Ok(ExitCode::from(130));
+    }
+    let mut logging = Logging::default();
+    let result = run(&plan, &out, &mut session, &game, &stop, &mut logging);
     // whatever happened: the override goes, the profile applies again. When the connection
     // is gone the daemon has dropped it already.
     let cleared = session.call("overrides.clear", json!({}));
+    logging.finish(&out);
     match result {
         Ok(record) => {
             if cleared.is_ok() {
@@ -306,6 +321,171 @@ pub fn measure(args: &[String], default_socket: PathBuf) -> Result<ExitCode, Str
             Err(format!("{why}\nNothing was saved; {back}."))
         }
     }
+}
+
+/// MangoHud's log as far as this measurement had to do with it.
+#[derive(Default)]
+struct Logging {
+    /// MangoHud's control socket for the game, when its configuration names one and MangoHud
+    /// answers on it.
+    control: Option<super::control::Control>,
+    /// The configuration names a socket, but MangoHud does not answer on it.
+    silent: bool,
+    /// The log that was read.
+    log: Option<PathBuf>,
+    /// Without a socket: the files of settings MangoHud reads for the game and watches, to
+    /// have it reload them (reload.rs).
+    reload: Vec<PathBuf>,
+    /// Why they cannot be used for it, if they cannot.
+    no_reload: Option<String>,
+    /// The lines `autostart_log=1` this measurement appended to start the log.
+    appended: Vec<super::reload::Appended>,
+    /// Where they are on record.
+    record: Option<PathBuf>,
+}
+
+/// What is said when nothing could stop MangoHud's log.
+fn still_logging(silent: bool, no_reload: Option<&str>) -> String {
+    if let Some(why) = no_reload {
+        return format!(
+            "MangoHud is still logging: press Shift_L+F2 in the game to stop it ({why})."
+        );
+    }
+    if silent {
+        return "MangoHud is still logging: press Shift_L+F2 in the game to stop it.".to_string();
+    }
+    format!(
+        "MangoHud is still logging: press Shift_L+F2 in the game to stop it. With control={} in \
+         MangoHud.conf (the window's Benchmark page sets it up), gamecore measure starts and \
+         stops the log itself – where MangoHud answers on it, which under Proton/DXVK it often \
+         does not.",
+        super::control::SUGGESTED
+    )
+}
+
+impl Logging {
+    /// The measurement is over: MangoHud's log ends with it, through its control socket, or
+    /// the user is told to end it.
+    fn finish(&mut self, out: &Out) {
+        match (&mut self.control, &self.log) {
+            (Some(control), _) => match control.logging(false) {
+                Ok(()) => out.say(format!(
+                    "MangoHud's log is stopped (its control socket {}).",
+                    control.name
+                )),
+                Err(error) => out.say(format!(
+                    "MangoHud's log could not be stopped through its control socket {} \
+                     ({error}): press Shift_L+F2 in the game to stop it.",
+                    control.name
+                )),
+            },
+            (None, _) if !self.appended.is_empty() => {
+                for appended in &self.appended {
+                    let file = appended.file.display();
+                    match appended.undo() {
+                        Ok(true) if self.log.as_deref().is_none_or(log_ended) => out.say(format!(
+                            "MangoHud's log is stopped: {file} is as it was before, and reloading \
+                             it ended the log."
+                        )),
+                        Ok(true) => out.say(format!(
+                            "{file} is as it was before, but MangoHud did not stop logging when \
+                             it reloaded it: press Shift_L+F2 in the game to stop it."
+                        )),
+                        Ok(false) => out.say(format!(
+                            "{file} was changed during the measurement, so the line \
+                             autostart_log=1 gamecore measure appended is left in it: take it \
+                             out, and MangoHud stops logging."
+                        )),
+                        Err(error) => out.say(format!(
+                            "The line autostart_log=1 could not be taken out of {file} ({error}): \
+                             take it out, and MangoHud stops logging."
+                        )),
+                    }
+                }
+                if let Some(record) = &self.record {
+                    super::reload::forget(record);
+                }
+            }
+            (None, Some(_)) if !self.reload.is_empty() => {
+                let mut stopped = Vec::new();
+                for file in &self.reload {
+                    match super::reload::nudge(file) {
+                        Ok(()) => stopped.push(file.display().to_string()),
+                        Err(error) => out.say(format!(
+                            "MangoHud's settings ({}) could not be reloaded ({error}).",
+                            file.display()
+                        )),
+                    }
+                }
+                if stopped.is_empty() {
+                    out.say(still_logging(self.silent, None));
+                } else if self.log.as_deref().is_none_or(log_ended) {
+                    out.say(format!(
+                        "MangoHud's log is stopped: it reloaded its settings ({}, unchanged).",
+                        stopped.join(", ")
+                    ));
+                } else {
+                    out.say(format!(
+                        "MangoHud did not stop logging when its settings ({}) were reloaded: \
+                         press Shift_L+F2 in the game to stop it.",
+                        stopped.join(", ")
+                    ));
+                }
+            }
+            (None, Some(_)) => out.say(still_logging(self.silent, self.no_reload.as_deref())),
+            (None, None) => {}
+        }
+    }
+}
+
+/// Has MangoHud stopped writing `log`? MangoHud reloads 100 ms after the change and flushes
+/// every frame; a log that does not grow for half a second after that has ended.
+fn log_ended(log: &Path) -> bool {
+    let size = || std::fs::metadata(log).map_or(0, |meta| meta.len());
+    std::thread::sleep(Duration::from_millis(700));
+    let before = size();
+    std::thread::sleep(Duration::from_millis(600));
+    size() == before
+}
+
+/// Lines `autostart_log=1` a measurement that was killed left in MangoHud's settings: taken out.
+fn undo_left_behind(out: &Out) {
+    let Some(record) = records_path().map(|path| path.with_file_name(AUTOSTART_RECORD)) else {
+        return;
+    };
+    for appended in super::reload::left_behind(&record) {
+        if appended.undo().unwrap_or(false) {
+            out.say(format!(
+                "Took out the line autostart_log=1 an earlier measurement that was stopped left \
+                 in {}.",
+                appended.file.display()
+            ));
+        }
+    }
+    super::reload::forget(&record);
+}
+
+/// The record of the lines appended to MangoHud's settings, next to the results.
+const AUTOSTART_RECORD: &str = "mangohud-autostart.json";
+
+/// The words of a second of the countdown; the window reads them (ui/src/bench.rs).
+pub fn countdown_line(left: u64) -> String {
+    format!("Starting in {left} s – switch to the game.")
+}
+
+/// Count `delay` seconds down, a line a second; Err when stopped meanwhile.
+fn countdown(out: &Out, delay: u64, stop: &AtomicBool) -> Result<(), Stop> {
+    for left in (1..=delay).rev() {
+        out.say(countdown_line(left));
+        let second = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < second {
+            if stop.load(Ordering::Relaxed) {
+                return Err(Stop::Interrupted);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    Ok(())
 }
 
 /// The game to measure: the one named, or the only one running.
@@ -500,17 +680,58 @@ fn reached(name: &str, current: &str, want: &str) -> bool {
     }
 }
 
+/// Start MangoHud's log by having it reload its settings with `autostart_log=1` appended; the
+/// line is on record before it is written, and taken out when the measurement ends.
+fn start_by_reload(out: &Out, logging: &mut Logging) {
+    let Some(record) = records_path().map(|path| path.with_file_name(AUTOSTART_RECORD)) else {
+        return;
+    };
+    let planned: Result<Vec<_>, String> = logging
+        .reload
+        .iter()
+        .map(|file| super::reload::Appended::plan(file))
+        .collect();
+    let started = planned.and_then(|planned| {
+        super::reload::keep(&record, &planned)?;
+        for appended in &planned {
+            appended.apply()?;
+            logging.appended.push(appended.clone());
+        }
+        Ok(())
+    });
+    logging.record = Some(record);
+    match started {
+        Ok(()) => {
+            let files: Vec<String> = logging
+                .appended
+                .iter()
+                .map(|appended| appended.file.display().to_string())
+                .collect();
+            out.say(format!(
+                "Started MangoHud's log by having it reload its settings: {} has \
+                 autostart_log=1 until the measurement ends.",
+                files.join(", ")
+            ));
+            // every Vulkan instance reloads, 100 ms after the change; the log that goes on is
+            // the newest
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        Err(error) => out.say(format!(
+            "MangoHud's log could not be started by a reload of its settings ({error})."
+        )),
+    }
+}
+
 /// The MangoHud log of the game: the file named, or the one being written in a folder
 /// MangoHud's configuration or the game's environment names. Waits for it up to `plan.wait`
 /// seconds, after telling what to do.
-fn find_log(plan: &Plan, out: &Out, game: &Game, stop: &AtomicBool) -> Result<PathBuf, Stop> {
-    if let Some(path) = &plan.log {
-        return if path.is_file() {
-            Ok(path.clone())
-        } else {
-            Err(Stop::Failed(format!("{}: no such file", path.display())))
-        };
-    }
+fn find_log(
+    plan: &Plan,
+    out: &Out,
+    game: &Game,
+    stop: &AtomicBool,
+    logging: &mut Logging,
+) -> Result<PathBuf, Stop> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
@@ -524,33 +745,130 @@ fn find_log(plan: &Plan, out: &Out, game: &Game, stop: &AtomicBool) -> Result<Pa
         .map(|pid| {
             scanner::read_environ(Path::new("/proc"), *pid)
                 .into_iter()
-                .filter(|(name, _)| name.starts_with("MANGOHUD"))
+                .filter(|(name, _)| name.starts_with("MANGOHUD") || name == "FLATPAK_ID")
                 .collect()
         })
         .collect();
-    let folders = log_folders(&config, &env, &home);
+    let steam = super::flatpak::find(Path::new("/"), &home);
+    // MangoHud's control socket, if its configuration names one: it starts and stops the log
+    let names = super::configured(&config, &env, &home, steam.as_ref(), "control");
+    match super::control::find(&names, &game.pids, Path::new("/proc")) {
+        super::control::Found::Answered(control) => logging.control = Some(control),
+        super::control::Found::Silent { name, why } => {
+            logging.silent = true;
+            out.say(format!(
+                "MangoHud's control socket {name} does not answer ({why}). MangoHud serves it \
+                 only in the Vulkan instance that draws, and under Proton/DXVK another instance \
+                 of the game often holds it. Start and stop the log with Shift_L+F2."
+            ));
+        }
+        super::control::Found::Absent => {}
+    }
+    // no socket that answers: MangoHud is made to reload the file it reads instead
+    if logging.control.is_none() {
+        let proc = Path::new("/proc");
+        let mut first_error = None;
+        for pid in super::reload::with_mangohud(proc, &game.pids) {
+            let process = super::reload::Process::read(proc, pid);
+            match super::reload::file_read(&process, Path::new("/"), &home, &config, steam.as_ref())
+            {
+                Ok(file) if !logging.reload.contains(&file) => logging.reload.push(file),
+                Ok(_) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        let blocked = logging.reload.iter().find_map(|file| {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            if super::reload::starts_by_itself(&text) {
+                Some(format!(
+                    "autostart_log is set in {}: a reload would start the log again",
+                    file.display()
+                ))
+            } else if std::fs::OpenOptions::new().write(true).open(file).is_err() {
+                Some(format!("{} cannot be written by you", file.display()))
+            } else {
+                None
+            }
+        });
+        match blocked {
+            Some(why) => {
+                logging.no_reload = Some(why);
+                logging.reload.clear();
+            }
+            None if logging.reload.is_empty() => logging.no_reload = first_error,
+            None => {}
+        }
+    }
+    if let Some(path) = &plan.log {
+        return if path.is_file() {
+            logging.log = Some(path.clone());
+            Ok(path.clone())
+        } else {
+            Err(Stop::Failed(format!("{}: no such file", path.display())))
+        };
+    }
+    let folders = log_folders(&config, &env, &home, steam.as_ref());
+    if current_log(&folders, SystemTime::now(), 5).is_none() {
+        if let Some(control) = &mut logging.control {
+            match control.logging(true) {
+                Ok(()) => out.say(format!(
+                    "Started MangoHud's log through its control socket {}{}.",
+                    control.name,
+                    control
+                        .version
+                        .as_ref()
+                        .map_or(String::new(), |version| format!(" ({version})"))
+                )),
+                Err(error) => out.say(format!(
+                    "MangoHud's control socket {} did not take the command ({error}).",
+                    control.name
+                )),
+            }
+        } else if !logging.reload.is_empty() {
+            start_by_reload(out, logging);
+        }
+    }
     let deadline = Instant::now() + Duration::from_secs(plan.wait);
     let mut told = false;
     loop {
         if let Some(path) = current_log(&folders, SystemTime::now(), 5) {
+            logging.log = Some(path.clone());
             return Ok(path);
         }
         if !told {
             told = true;
             let shown: Vec<String> = folders.iter().map(|f| f.display().to_string()).collect();
             let total = plan.rounds as u64 * 2 * (plan.settle + plan.duration);
+            let flatpak = match &steam {
+                Some(steam) => format!(
+                    "\x20   Steam as a Flatpak: MANGOHUD=1 %command% instead, with MangoHud's\n\
+                     \x20   Flatpak extension{}; it reads {}\n",
+                    if steam.extension.is_some() {
+                        String::new()
+                    } else {
+                        format!(" ({})", steam.install_extension())
+                    },
+                    steam.config_dir(&config).join("MangoHud.conf").display()
+                ),
+                None => String::new(),
+            };
             out.say(format!(
                 "No MangoHud log is being written (looked for a *.csv changed in the last 5 s \
                  in {}).\n\
                  MangoHud has to run in the game and log every frame:\n\
                  \x20 - start the game with MangoHud (Steam launch options: mangohud %command%)\n\
+                 {flatpak}\
                  \x20 - start logging in the game with Shift_L+F2 (MangoHud's toggle_logging),\n\
-                 \x20   or set autostart_log=1 in ~/.config/MangoHud/MangoHud.conf\n\
+                 \x20   or set autostart_log=1 in ~/.config/MangoHud/MangoHud.conf, or set\n\
+                 \x20   control=mangohud-%p there: then this command starts and stops the log\n\
                  \x20 - keep log_interval=0 (the default: every frame) and log_duration=0 or longer\n\
                  \x20   than the measurement, about {}\n\
                  \x20 - output_folder decides where the log goes (default: your home directory);\n\
                  \x20   or name the file with --log FILE\n\
-                 GameCore changes nothing in MangoHud's configuration.\n\
+                 gamecore measure sets none of these lines; the window's Benchmark page can set\n\
+                 them on a click.\n\
                  Waiting up to {} for the log (Ctrl+C to stop) ...",
                 shown.join(", "),
                 minutes(total),
@@ -626,12 +944,13 @@ fn run(
     session: &mut Session,
     game: &Game,
     stop: &AtomicBool,
+    logging: &mut Logging,
 ) -> Result<Record, Stop> {
     let ttl = plan.settle + plan.duration + 60;
     // A first, before anything else: whether the daemon takes it is the first thing to know.
     // It is to hold while the command waits for the log, too.
     switch(session, game, &plan.a, (ttl + plan.wait).min(3600), stop)?;
-    let path = find_log(plan, out, game, stop)?;
+    let path = find_log(plan, out, game, stop, logging)?;
     let mut log = Log {
         reader: LogReader::new(&path),
         frames: Vec::new(),
@@ -706,6 +1025,16 @@ fn run(
         marks.push(mark);
         let done = stretches(&log.frames, &[mark], settle);
         out.say(stretch_line(&done[0], value));
+        // a held frame rate shows in the first stretch already: say so, while there is time
+        if marks.len() == 1 {
+            let rate = done[0]
+                .figures
+                .as_ref()
+                .and_then(|figures| super::common_rate(figures.mean, super::CAP_EARLY));
+            if let Some(rate) = rate {
+                out.say(super::capped_note(rate));
+            }
+        }
     }
     let stretches = stretches(&log.frames, &marks, settle);
     let comparisons: Vec<_> = Measure::ALL
@@ -713,8 +1042,13 @@ fn run(
         .filter_map(|measure| compare(&stretches, measure))
         .collect();
     let decisive = comparisons.iter().find(|c| c.measure == Measure::Mean);
-    let verdict = decisive.map_or(Verdict::Undecided, |c| c.verdict);
-    let summary = summary(&plan.setting, (&plan.a.label, &plan.b.label), decisive);
+    let (verdict, summary) = match super::capped(&stretches) {
+        Some(rate) => (Verdict::Capped(rate), super::capped_summary(rate)),
+        None => (
+            decisive.map_or(Verdict::Undecided, |c| c.verdict),
+            summary(&plan.setting, (&plan.a.label, &plan.b.label), decisive),
+        ),
+    };
     Ok(Record {
         game: game.key.clone(),
         name: game.name.clone(),
@@ -840,6 +1174,7 @@ pub fn describe(record: &Record) -> String {
             Verdict::Slightly(side) => format!("{} a little better, under 1 %", record.label(side)),
             Verdict::Same => "within the noise".to_string(),
             Verdict::Undecided => "one round: noise unknown".to_string(),
+            Verdict::Capped(rate) => format!("held at {rate} FPS"),
         };
         let margin = comparison
             .margin
@@ -885,6 +1220,33 @@ mod tests {
         );
         // a value that is no value of the setting is the daemon's to refuse, as for the others
         assert!(settings_for("nice", "loud").is_ok());
+    }
+
+    #[test]
+    fn a_countdown_goes_before_anything_and_can_be_stopped() {
+        assert_eq!(
+            parse(&args("x3d_mode")).unwrap().delay,
+            0,
+            "scripts stay as they were"
+        );
+        assert_eq!(parse(&args("--delay 5 x3d_mode")).unwrap().delay, 5);
+        assert!(parse(&args("--delay 301 x3d_mode")).is_err());
+        assert!(parse(&args("--delay x3d_mode")).is_err());
+        assert_eq!(countdown_line(5), "Starting in 5 s – switch to the game.");
+        let out = Out { json: true };
+        let started = Instant::now();
+        assert!(countdown(&out, 0, &AtomicBool::new(false)).is_ok());
+        assert!(started.elapsed() < Duration::from_millis(100));
+        // stopped during it: at once, nothing more
+        let started = Instant::now();
+        assert!(matches!(
+            countdown(&out, 5, &AtomicBool::new(true)),
+            Err(Stop::Interrupted)
+        ));
+        assert!(started.elapsed() < Duration::from_millis(200));
+        let started = Instant::now();
+        assert!(countdown(&out, 1, &AtomicBool::new(false)).is_ok());
+        assert!(started.elapsed() >= Duration::from_secs(1));
     }
 
     #[test]

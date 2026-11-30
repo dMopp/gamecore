@@ -1,3 +1,10 @@
+gamecore (0.1.0~beta.2-1) unstable; urgency=medium
+
+  * Second beta: A/B measurement and the Benchmark page, Steam apps that
+    are no games.
+
+ -- Daniel Quolke <5166587+dMopp@users.noreply.github.com>  Mon, 30 Nov 2026 23:00:00 +0100
+
 gamecore (0.1.0~beta.1-1) unstable; urgency=medium
 
   * First beta: priorities and core pinning, a quieter background,

@@ -106,7 +106,7 @@ with subtest("no log: the command says what MangoHud needs, and changes nothing"
         "/home/alice",
         "Shift_L+F2",
         "log_interval=0",
-        "GameCore changes nothing in MangoHud's configuration",
+        "gamecore measure sets none of these lines",
         "no MangoHud log appeared",
         "the game has its profile again",
     ]:
@@ -134,6 +134,8 @@ with subtest("measure: the faster value is found, and the profile applies afterw
     ]
     assert "measured better" in record["summary"], record["summary"]
     assert "The override is cleared" in output, output
+    # no control socket: the log goes on, and the user is told how to end it
+    assert "MangoHud is still logging: press Shift_L+F2 in the game" in output, output
     assert thp() == "always"
     assert override() is None
     # the daemon switched, as it says; and nothing went into its file
@@ -207,6 +209,198 @@ with subtest("unit: a systemd unit is frozen for one value, and runs again after
     code, output = as_alice("gamecore measure --game meas.exe inhibit_idle true false")
     assert code == 1 and "inhibit_idle is not measured" in output, f"{code}\n{output}"
     machine.succeed("systemctl stop gc-busy")
+
+with subtest("reload: the socket silent, MangoHud reloads its settings and the log ends"):
+    stop_logging()
+    pid = machine.succeed("systemctl show -P MainPID gc-meas").strip()
+    conf = "/home/alice/.config/MangoHud/MangoHud.conf"
+    code, output = as_alice(
+        "mkdir -p ~/.config/MangoHud && "
+        f"printf '# mine\\nfps\\ncontrol=mangohud-%%p\\noutput_folder=/home/alice' > {conf}"
+    )
+    assert code == 0, output
+
+    def state() -> str:
+        """The file's bytes, inode, mode, owner and modification time."""
+        return machine.succeed(f"sha256sum {conf} | cut -c1-64; stat -c '%i %a %U %Y' {conf}")
+
+    before = state()
+
+    # 1. logging, started by hand: reloading the unchanged file ends it
+    machine.succeed(f"gc-mangohud gc-reload 3600 /home/alice 0 '!mangohud-{pid}' {conf}")
+    wait_for("the log is written", lambda: machine.execute("ls /home/alice/meas.exe_*.csv")[0] == 0)
+    code, output = as_alice(f"{MEASURE} --rounds 1 --json")
+    assert code == 0, f"{code}\n{output}"
+    assert f"MangoHud's control socket mangohud-{pid} does not answer" in output, output
+    assert f"MangoHud's log is stopped: it reloaded its settings ({conf}, unchanged)." in output, output
+    assert "reload: log stopped" in journal("gc-reload"), journal("gc-reload")
+    assert state() == before, f"{before} -> {state()}"
+    machine.succeed("systemctl stop gc-reload; rm -f /home/alice/meas.exe_*.csv")
+
+    # 2. nothing logs yet: autostart_log=1 for the measurement starts it, taking it out ends it
+    machine.succeed(f"gc-mangohud gc-reload2 3600 /home/alice 0 '!mangohud-{pid}' '?{conf}'")
+    time.sleep(1)
+    assert machine.execute("ls /home/alice/meas.exe_*.csv")[0] != 0, "no log before"
+    code, output = as_alice(f"{MEASURE} --rounds 1 --json")
+    assert code == 0, f"{code}\n{output}"
+    assert (
+        f"Started MangoHud's log by having it reload its settings: {conf} has autostart_log=1"
+        in output
+    ), output
+    assert f"MangoHud's log is stopped: {conf} is as it was before" in output, output
+    said = journal("gc-reload2")
+    assert said.index("reload: log started") < said.rindex("reload: log stopped"), said
+    assert state() == before, f"{before} -> {state()}"
+    machine.fail("test -e /home/alice/.local/state/gamecore/mangohud-autostart.json")
+    machine.succeed("systemctl stop gc-reload2; rm -f /home/alice/meas.exe_*.csv")
+
+    # 3. the user's own autostart_log: a reload would start the log again, so none is made
+    # (the file ends without a newline)
+    code, output = as_alice(f"printf '\\nautostart_log=5\\n' >> {conf}")
+    assert code == 0, output
+    machine.succeed(f"gc-mangohud gc-reload3 3600 /home/alice 0 '!mangohud-{pid}' {conf}")
+    wait_for("the log is written", lambda: machine.execute("ls /home/alice/meas.exe_*.csv")[0] == 0)
+    code, output = as_alice(f"{MEASURE} --rounds 1 --json")
+    assert code == 0, f"{code}\n{output}"
+    assert (
+        f"press Shift_L+F2 in the game to stop it (autostart_log is set in {conf}" in output
+    ), output
+    assert "reload:" not in journal("gc-reload3"), journal("gc-reload3")
+    machine.succeed("systemctl stop gc-reload3; rm -rf /home/alice/meas.exe_*.csv /home/alice/.config/MangoHud")
+    assert thp() == "always"
+    assert override() is None
+    start_logging()
+
+with subtest("capped: a game held at 60 FPS is no measurement of the setting"):
+    stop_logging()
+    machine.succeed("gc-mangohud gc-capped 3600 /home/alice 60")
+    wait_for("the log is written", lambda: machine.execute("ls /home/alice/meas.exe_*.csv")[0] == 0)
+    code, output = as_alice(f"{MEASURE} --rounds 2 --json")
+    machine.succeed("systemctl stop gc-capped; rm -f /home/alice/meas.exe_*.csv")
+    assert code == 0, f"{code}\n{output}"
+    assert "Note: the first stretch ran at a steady 60 FPS" in output, output
+    record = json.loads(output[output.index("{\n") : output.rindex("}") + 1])
+    assert record["verdict"] == {"capped": 60}, record["verdict"]
+    assert record["summary"].startswith("the game ran at a steady 60 FPS in every stretch"), record
+    # it is kept as such, and the advice proposes nothing for it
+    saved = json.loads(machine.succeed("cat /home/alice/.local/state/gamecore/measurements.json"))
+    assert saved[-1]["verdict"] == {"capped": 60}, saved[-1]
+    code, output = as_alice("gamecore advice --json")
+    measured = {tip["id"]: tip for tip in json.loads(output)["tips"]}["measured"]
+    assert "a steady 60 FPS" in measured["found"] and not measured.get("remedy"), measured
+    assert thp() == "always"
+    assert override() is None
+    start_logging()
+
+with subtest("control: the log is started and stopped through MangoHud's control socket"):
+    stop_logging()
+    pid = machine.succeed("systemctl show -P MainPID gc-meas").strip()
+    code, output = as_alice(
+        "mkdir -p ~/.config/MangoHud && echo 'control=mangohud-%p' > ~/.config/MangoHud/MangoHud.conf"
+    )
+    assert code == 0, output
+    machine.succeed(f"gc-mangohud gc-control 3600 /home/alice 0 mangohud-{pid}")
+    machine.wait_until_succeeds(f"grep -q '@mangohud-{pid}$' /proc/net/unix", timeout=10)
+    assert machine.execute("ls /home/alice/meas.exe_*.csv")[0] != 0, "no log before it is asked for"
+    code, output = as_alice(f"{MEASURE} --rounds 1 --json")
+    assert code == 0, f"{code}\n{output}"
+    assert (
+        f"Started MangoHud's log through its control socket mangohud-{pid} (MangoHud 0.8.4)."
+        in output
+    ), output
+    assert f"MangoHud's log is stopped (its control socket mangohud-{pid})." in output, output
+    assert "press Shift_L+F2" not in output, output
+    # the stand-in ends its log when told to
+    wait_for(
+        "the log is stopped",
+        lambda: machine.succeed("systemctl show -P ActiveState gc-control").strip() != "active",
+        timeout=10,
+    )
+    machine.succeed("rm -f /home/alice/meas.exe_*.csv")
+
+    # a socket nobody takes connections on (another Vulkan instance holds the name, as under
+    # Proton/DXVK): said so, nothing claimed, no waiting on it
+    machine.succeed(f"gc-mangohud gc-silent 3600 /home/alice 0 '!mangohud-{pid}'")
+    machine.wait_until_succeeds(f"grep -q '@mangohud-{pid}$' /proc/net/unix", timeout=10)
+    started = time.monotonic()
+    code, output = as_alice(f"{MEASURE} --rounds 1 --json")
+    assert code == 0, f"{code}\n{output}"
+    assert time.monotonic() - started < 60, "it did not wait on the socket"
+    assert f"MangoHud's control socket mangohud-{pid} does not answer" in output, output
+    # the stand-in watches no file here: the reload is tried, and it is told that it did nothing
+    assert "MangoHud did not stop logging when its settings" in output, output
+    assert "press Shift_L+F2 in the game to stop it." in output, output
+    assert "log is stopped" not in output and "Started MangoHud's log" not in output, output
+    machine.succeed("systemctl stop gc-silent; rm -rf /home/alice/meas.exe_*.csv /home/alice/.config/MangoHud")
+    assert thp() == "always"
+    assert override() is None
+    start_logging()
+
+# Steam as a Flatpak (src/measure/flatpak.rs): its installation and metadata as Flatpak keeps
+# them, the permissions as Flathub's manifest gives them; MangoHud's extension as a folder.
+STEAM_APP = "/var/lib/flatpak/app/com.valvesoftware.Steam"
+EXTENSION = "/var/lib/flatpak/runtime/org.freedesktop.Platform.VulkanLayer.MangoHud"
+APP_DIR = "/home/alice/.var/app/com.valvesoftware.Steam"
+METADATA = (
+    "[Application]\nname=com.valvesoftware.Steam\nruntime=org.freedesktop.Platform/x86_64/25.08\n"
+    "\n[Context]\nshared=network;ipc;\n"
+    "filesystems=xdg-music:ro;xdg-pictures:ro;xdg-config/MangoHud:ro;/media;/run/media;\n"
+    "persistent=.;\n"
+)
+
+
+def measuring_tip() -> Any:
+    code, output = as_alice("gamecore advice --json")
+    assert code == 0, output
+    return {tip["id"]: tip for tip in json.loads(output)["tips"]}["measuring"]
+
+
+def measure_flatpak(unit: str, folder: str) -> Any:
+    """A measurement while the stand-in logs into FOLDER, as a game in Flatpak Steam would."""
+    machine.succeed(f"gc-mangohud {unit} 3600 {folder}")
+    wait_for("the log is written", lambda: machine.execute(f"ls {folder}/meas.exe_*.csv")[0] == 0)
+    code, output = as_alice(f"{MEASURE} --rounds 1 --wait 10 --json")
+    machine.succeed(f"systemctl stop {unit}; rm -f {folder}/meas.exe_*.csv")
+    assert code == 0, f"{code}\n{output}"
+    return json.loads(output[output.index("{\n") : output.rindex("}") + 1])
+
+
+with subtest("flatpak: MangoHud's extension, and the log where the sandbox puts it"):
+    # only the logs of a game in Flatpak Steam are written meanwhile
+    stop_logging()
+    machine.succeed(f"mkdir -p {STEAM_APP}/current/active")
+    machine.succeed(f"printf {shlex.quote(METADATA)} > {STEAM_APP}/current/active/metadata")
+    tip = measuring_tip()
+    assert tip["outcome"] == "hint", tip
+    assert "Steam is installed as a Flatpak, but MangoHud's Flatpak extension" in tip["found"], tip
+    copy = tip["remedy"]["copy"]
+    assert copy == "flatpak install flathub org.freedesktop.Platform.VulkanLayer.MangoHud", copy
+    machine.succeed(f"mkdir -p {EXTENSION}/x86_64/25.08")
+    tip = measuring_tip()
+    assert tip["outcome"] == "fine", tip
+    assert tip["found"].endswith(f"MangoHud's Flatpak extension with it ({EXTENSION})"), tip
+
+    # No ~/.config/MangoHud: Flatpak Steam reads its own file. It names the folder as the game
+    # sees it, below its home – which is APP_DIR on the host (--persist=.).
+    assert machine.execute("ls /home/alice/.config/MangoHud")[0] != 0
+    code, output = as_alice(
+        f"mkdir -p {APP_DIR}/config/MangoHud {APP_DIR}/mangologs && "
+        f"echo output_folder=/home/alice/mangologs > {APP_DIR}/config/MangoHud/MangoHud.conf"
+    )
+    assert code == 0, output
+    record = measure_flatpak("gc-flatpak-own", f"{APP_DIR}/mangologs")
+    assert record["log"].startswith(f"{APP_DIR}/mangologs/meas.exe_"), record["log"]
+
+    # ~/.config/MangoHud there: Flatpak Steam gets it instead of its own. It names no folder,
+    # so the log goes to the sandbox's home: APP_DIR itself.
+    code, output = as_alice("mkdir -p ~/.config/MangoHud && echo fps > ~/.config/MangoHud/MangoHud.conf")
+    assert code == 0, output
+    record = measure_flatpak("gc-flatpak-shared", APP_DIR)
+    assert record["log"].startswith(f"{APP_DIR}/meas.exe_"), record["log"]
+    assert thp() == "always"
+    assert override() is None
+    machine.succeed(f"rm -rf /var/lib/flatpak /home/alice/.config/MangoHud {APP_DIR}")
+    start_logging()
 
 with subtest("after the game, transparent huge pages are as before it"):
     stop_logging()

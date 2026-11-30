@@ -2,9 +2,12 @@
 //! itself is in the binary; everything here works without one.
 
 pub mod backend;
+pub mod bench;
 pub mod config;
 pub mod edit;
+pub mod flatpak;
 pub mod free;
+pub mod mangohud;
 pub mod model;
 pub mod protocol;
 pub mod view;

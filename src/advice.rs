@@ -64,6 +64,9 @@ pub struct User {
     /// Where MangoHud was found for this user: its program or its Vulkan layer.
     #[cfg(feature = "measure")]
     pub mangohud: Option<String>,
+    /// Steam as a Flatpak, with or without MangoHud's Flatpak extension.
+    #[cfg(feature = "measure")]
+    pub flatpak_steam: Option<crate::measure::flatpak::Steam>,
     /// The user's results of `gamecore measure`, or why they cannot be read.
     #[cfg(feature = "measure")]
     pub measurements: Result<Vec<Record>, String>,
@@ -96,6 +99,10 @@ impl User {
             #[cfg(feature = "measure")]
             mangohud: find_mangohud(),
             #[cfg(feature = "measure")]
+            flatpak_steam: std::env::var_os("HOME")
+                .filter(|home| !home.is_empty())
+                .and_then(|home| crate::measure::flatpak::find(Path::new("/"), Path::new(&home))),
+            #[cfg(feature = "measure")]
             measurements,
             #[cfg(feature = "measure")]
             effective: BTreeMap::new(),
@@ -106,7 +113,8 @@ impl User {
 #[cfg(feature = "measure")]
 /// MangoHud for the user who asks: the `mangohud` program in their `PATH`, or the manifest of
 /// its Vulkan layer where the Vulkan loader looks for implicit layers (`XDG_DATA_HOME`,
-/// `XDG_DATA_DIRS`, `/etc`, NixOS's system profile), or its Flatpak extension for Steam.
+/// `XDG_DATA_DIRS`, `/etc`, NixOS's system profile). Its Flatpak extension, for Steam as a
+/// Flatpak, is `flatpak::Steam::extension`.
 fn find_mangohud() -> Option<String> {
     let env = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
     let home = env("HOME").map(PathBuf::from);
@@ -137,14 +145,6 @@ fn find_mangohud() -> Option<String> {
             PathBuf::from("/run/current-system/sw/share"),
         ])
         .map(|dir| dir.join("vulkan/implicit_layer.d"));
-    let flatpak = [
-        home.map(|home| home.join(".local/share/flatpak/runtime")),
-        Some(PathBuf::from("/var/lib/flatpak/runtime")),
-    ]
-    .into_iter()
-    .flatten()
-    .map(|dir| dir.join("org.freedesktop.Platform.VulkanLayer.MangoHud"))
-    .filter(|dir| dir.is_dir());
     for dir in layers {
         let found = fs::read_dir(&dir)
             .into_iter()
@@ -158,7 +158,7 @@ fn find_mangohud() -> Option<String> {
             return Some(entry.path().display().to_string());
         }
     }
-    flatpak.map(|dir| dir.display().to_string()).next()
+    None
 }
 
 /// The families the remedies are written for, chosen by `ID` and `ID_LIKE`.
@@ -600,6 +600,31 @@ fn battery(roots: &Roots, performance: &[String]) -> Check {
 
 #[cfg(feature = "measure")]
 fn measuring(user: &User, distribution: &Distribution) -> Check {
+    if let Some(steam) = &user.flatpak_steam {
+        let native = match &user.mangohud {
+            Some(found) => format!("MangoHud is installed ({found}); "),
+            None => String::new(),
+        };
+        return match &steam.extension {
+            Some(extension) => Check::fine(format!(
+                "{native}Steam is installed as a Flatpak, and MangoHud's Flatpak extension \
+                 with it ({})",
+                extension.display()
+            )),
+            None => Check::hint(
+                format!(
+                    "{native}Steam is installed as a Flatpak, but MangoHud's Flatpak extension \
+                     ({}) is not, which games in Flatpak Steam need",
+                    crate::measure::flatpak::EXTENSION
+                ),
+                remedy(
+                    "Install the extension; then turn it on with MANGOHUD=1 %command% in a \
+                     game's launch options:",
+                    Some(steam.install_extension()),
+                ),
+            ),
+        };
+    }
     if let Some(found) = &user.mangohud {
         return Check::fine(format!("MangoHud is installed ({found})"));
     }
@@ -1586,6 +1611,8 @@ mod tests {
             #[cfg(feature = "measure")]
             mangohud: Some("/usr/bin/mangohud".to_string()),
             #[cfg(feature = "measure")]
+            flatpak_steam: None,
+            #[cfg(feature = "measure")]
             measurements: Ok(Vec::new()),
             #[cfg(feature = "measure")]
             effective: BTreeMap::new(),
@@ -1630,6 +1657,52 @@ mod tests {
             verdict,
             summary: "no difference larger than the noise between cache and frequency".to_string(),
         }
+    }
+
+    #[cfg(feature = "measure")]
+    #[test]
+    fn steam_as_a_flatpak_needs_mangohud_s_flatpak_extension() {
+        let distribution = Distribution::parse("ID=bazzite\nID_LIKE=fedora\n");
+        let steam = crate::measure::flatpak::Steam {
+            user: false,
+            extension: None,
+            shares_config: true,
+            persists_home: true,
+            app_dir: PathBuf::from("/home/alice/.var/app/com.valvesoftware.Steam"),
+        };
+        // the program on the host does not reach a game in the sandbox
+        let user = User {
+            flatpak_steam: Some(steam.clone()),
+            ..player()
+        };
+        let check = measuring(&user, &distribution);
+        assert_eq!(check.outcome, Outcome::Hint);
+        assert!(
+            check.found.starts_with(
+                "MangoHud is installed (/usr/bin/mangohud); Steam is installed as a Flatpak, but"
+            ),
+            "{}",
+            check.found
+        );
+        assert_eq!(
+            check.remedy.unwrap().copy.as_deref(),
+            Some("flatpak install flathub org.freedesktop.Platform.VulkanLayer.MangoHud")
+        );
+        let extension = "/var/lib/flatpak/runtime/org.freedesktop.Platform.VulkanLayer.MangoHud";
+        let user = User {
+            mangohud: None,
+            flatpak_steam: Some(crate::measure::flatpak::Steam {
+                extension: Some(PathBuf::from(extension)),
+                ..steam
+            }),
+            ..player()
+        };
+        let check = measuring(&user, &distribution);
+        assert_eq!(check.outcome, Outcome::Fine);
+        assert_eq!(
+            check.found,
+            format!("Steam is installed as a Flatpak, and MangoHud's Flatpak extension with it ({extension})")
+        );
     }
 
     #[test]
@@ -2096,6 +2169,27 @@ mod tests {
         assert!(measured
             .found
             .contains("no difference larger than the noise"));
+
+        // held at 60 FPS: said as such, and nothing is proposed for the profile
+        let mut capped = measurement("427520", Verdict::Capped(60));
+        capped.summary = measure::capped_summary(60);
+        let user = User {
+            measurements: Ok(vec![capped]),
+            ..player()
+        };
+        let measured = tip(&advice(&tree, &user), "measured").clone();
+        assert_eq!(measured.outcome, Outcome::Fine);
+        assert!(
+            measured.found.contains("a steady 60 FPS in every stretch"),
+            "{}",
+            measured.found
+        );
+        assert!(measured.remedy.is_none());
+        // and so it is kept in measurements.json
+        assert_eq!(
+            serde_json::to_value(Verdict::Capped(60)).unwrap(),
+            serde_json::json!({"capped": 60})
+        );
 
         let user = User {
             measurements: Err("measurements.json: expected value".to_string()),

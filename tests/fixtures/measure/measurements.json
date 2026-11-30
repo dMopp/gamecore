@@ -1,0 +1,368 @@
+[
+  {
+    "game": "wow.exe",
+    "name": "World of Warcraft",
+    "when": 1796150100,
+    "setting": "x3d_mode",
+    "a": {
+      "label": "cache",
+      "settings": {
+        "x3d_mode": "cache"
+      }
+    },
+    "b": {
+      "label": "frequency",
+      "settings": {
+        "x3d_mode": "frequency"
+      }
+    },
+    "settle": 5,
+    "duration": 20,
+    "log": "/home/alice/mangologs/Wow.exe_2026-11-30_20-15-02.csv",
+    "stretches": [
+      {
+        "round": 0,
+        "side": "a",
+        "figures": {
+          "frames": 2942,
+          "seconds": 20.003034833999997,
+          "mean": 6.801494070020405,
+          "p99": 6.967144,
+          "p999": 6.969796,
+          "every_frame": true
+        }
+      },
+      {
+        "round": 0,
+        "side": "b",
+        "figures": {
+          "frames": 3075,
+          "seconds": 19.999572228,
+          "mean": 6.506006881357743,
+          "p99": 6.665486327499999,
+          "p999": 6.6686745125,
+          "every_frame": true
+        }
+      },
+      {
+        "round": 1,
+        "side": "b",
+        "figures": {
+          "frames": 3072,
+          "seconds": 19.999702623,
+          "mean": 6.512427398750002,
+          "p99": 6.672242850000001,
+          "p999": 6.675108570000001,
+          "every_frame": true
+        }
+      },
+      {
+        "round": 1,
+        "side": "a",
+        "figures": {
+          "frames": 2933,
+          "seconds": 19.996553908000003,
+          "mean": 6.820061503059655,
+          "p99": 6.987909023999999,
+          "p999": 6.990603082,
+          "every_frame": true
+        }
+      },
+      {
+        "round": 2,
+        "side": "a",
+        "figures": {
+          "frames": 2932,
+          "seconds": 20.003839121000002,
+          "mean": 6.824937523667112,
+          "p99": 6.995149119999999,
+          "p999": 6.997777591999999,
+          "every_frame": true
+        }
+      },
+      {
+        "round": 2,
+        "side": "b",
+        "figures": {
+          "frames": 3062,
+          "seconds": 19.999186538,
+          "mean": 6.533530138128662,
+          "p99": 6.6930688499999995,
+          "p999": 6.695616524999998,
+          "every_frame": true
+        }
+      },
+      {
+        "round": 3,
+        "side": "b",
+        "figures": {
+          "frames": 3060,
+          "seconds": 19.998979388,
+          "mean": 6.5377214438610975,
+          "p99": 6.699368974999999,
+          "p999": 6.701821099999999,
+          "every_frame": true
+        }
+      },
+      {
+        "round": 3,
+        "side": "a",
+        "figures": {
+          "frames": 2922,
+          "seconds": 19.993800733,
+          "mean": 6.844878278194385,
+          "p99": 7.014681439999999,
+          "p999": 7.018242192,
+          "every_frame": true
+        }
+      }
+    ],
+    "comparisons": [
+      {
+        "measure": "mean",
+        "a": [
+          6.801494070020405,
+          6.820061503059655,
+          6.824937523667112,
+          6.844878278194385
+        ],
+        "b": [
+          6.506006881357743,
+          6.512427398750002,
+          6.533530138128662,
+          6.5377214438610975
+        ],
+        "a_mean": 6.82284284373539,
+        "b_mean": 6.522421465524376,
+        "a_spread": 0.26129066178628474,
+        "b_spread": 0.23863905753577588,
+        "change": -4.403077389914337,
+        "margin": 0.18351247744148375,
+        "rounds": 4,
+        "verdict": {
+          "better": "b"
+        }
+      },
+      {
+        "measure": "p99",
+        "a": [
+          6.967144,
+          6.987909023999999,
+          6.995149119999999,
+          7.014681439999999
+        ],
+        "b": [
+          6.665486327499999,
+          6.672242850000001,
+          6.6930688499999995,
+          6.699368974999999
+        ],
+        "a_mean": 6.991220895999998,
+        "b_mean": 6.682541750624999,
+        "a_spread": 0.2808393399492885,
+        "b_spread": 0.2429778849493429,
+        "change": -4.415124597031179,
+        "margin": 0.16806155641657733,
+        "rounds": 4,
+        "verdict": {
+          "better": "b"
+        }
+      },
+      {
+        "measure": "p999",
+        "a": [
+          6.969796,
+          6.990603082,
+          6.997777591999999,
+          7.018242192
+        ],
+        "b": [
+          6.6686745125,
+          6.675108570000001,
+          6.695616524999998,
+          6.701821099999999
+        ],
+        "a_mean": 6.994104716499999,
+        "b_mean": 6.685305176875,
+        "a_spread": 0.28586965619423665,
+        "b_spread": 0.23802618549804105,
+        "change": -4.415002441700693,
+        "margin": 0.1760932342402717,
+        "rounds": 4,
+        "verdict": {
+          "better": "b"
+        }
+      }
+    ],
+    "verdict": {
+      "better": "b"
+    },
+    "summary": "x3d_mode = frequency measured better: 4.4 % shorter mean frame time, larger than the noise between rounds; B against A −4.4 % (95 % interval −4.6 % to −4.2 %, 4 rounds)"
+  },
+  {
+    "game": "427520",
+    "name": "Factorio",
+    "when": 1796153700,
+    "setting": "vm.compaction_proactiveness",
+    "a": {
+      "label": "0",
+      "settings": {
+        "sysctl": {
+          "vm.compaction_proactiveness": "0"
+        }
+      }
+    },
+    "b": {
+      "label": "keep",
+      "settings": {
+        "sysctl": {
+          "vm.compaction_proactiveness": "keep"
+        }
+      }
+    },
+    "settle": 5,
+    "duration": 20,
+    "log": "/home/alice/mangologs/Wow.exe_2026-11-30_20-15-02.csv",
+    "stretches": [
+      {
+        "round": 0,
+        "side": "a",
+        "figures": {
+          "frames": 2500,
+          "seconds": 19.996791118,
+          "mean": 8.001993247999994,
+          "p99": 8.19704,
+          "p999": 8.19972,
+          "every_frame": true
+        }
+      },
+      {
+        "round": 0,
+        "side": "b",
+        "figures": {
+          "frames": 2501,
+          "seconds": 20.000947377,
+          "mean": 8.00031243502597,
+          "p99": 8.19564,
+          "p999": 8.19952,
+          "every_frame": true
+        }
+      },
+      {
+        "round": 1,
+        "side": "b",
+        "figures": {
+          "frames": 2500,
+          "seconds": 19.997976066,
+          "mean": 8.002363632000003,
+          "p99": 8.19536,
+          "p999": 8.19964,
+          "every_frame": true
+        }
+      },
+      {
+        "round": 1,
+        "side": "a",
+        "figures": {
+          "frames": 2502,
+          "seconds": 20.000539517,
+          "mean": 7.996946794564325,
+          "p99": 8.19596,
+          "p999": 8.19896,
+          "every_frame": true
+        }
+      },
+      {
+        "round": 2,
+        "side": "a",
+        "figures": {
+          "frames": 2501,
+          "seconds": 19.998727449,
+          "mean": 7.999442910835657,
+          "p99": 8.19692,
+          "p999": 8.19964,
+          "every_frame": true
+        }
+      },
+      {
+        "round": 2,
+        "side": "b",
+        "figures": {
+          "frames": 2502,
+          "seconds": 20.002487311,
+          "mean": 7.997772086330923,
+          "p99": 8.19628,
+          "p999": 8.19988,
+          "every_frame": true
+        }
+      }
+    ],
+    "comparisons": [
+      {
+        "measure": "mean",
+        "a": [
+          8.001993247999994,
+          7.996946794564325,
+          7.999442910835657
+        ],
+        "b": [
+          8.00031243502597,
+          8.002363632000003,
+          7.997772086330923
+        ],
+        "a_mean": 7.999460984466658,
+        "b_mean": 8.000149384452298,
+        "a_spread": 0.03154306608469686,
+        "b_spread": 0.02875085447226619,
+        "change": 0.008614876701460661,
+        "margin": 0.12719986899891902,
+        "rounds": 3,
+        "verdict": "same"
+      },
+      {
+        "measure": "p99",
+        "a": [
+          8.19704,
+          8.19596,
+          8.19692
+        ],
+        "b": [
+          8.19564,
+          8.19536,
+          8.19628
+        ],
+        "a_mean": 8.19664,
+        "b_mean": 8.19576,
+        "a_spread": 0.007221812150810168,
+        "b_spread": 0.005754109989820199,
+        "change": -0.010735942212944433,
+        "margin": 0.013661219091342817,
+        "rounds": 3,
+        "verdict": "same"
+      },
+      {
+        "measure": "p999",
+        "a": [
+          8.19972,
+          8.19896,
+          8.19964
+        ],
+        "b": [
+          8.19952,
+          8.19964,
+          8.19988
+        ],
+        "a_mean": 8.199440000000001,
+        "b_mean": 8.19968,
+        "a_spread": 0.0050931802703174925,
+        "b_spread": 0.0022354900166648623,
+        "change": 0.0029271949690638805,
+        "margin": 0.013332005353161628,
+        "rounds": 3,
+        "verdict": "same"
+      }
+    ],
+    "verdict": "same",
+    "summary": "no difference larger than the noise between 0 and keep; B against A +0.0 % (95 % interval −0.1 % to +0.1 %, 3 rounds)"
+  }
+]

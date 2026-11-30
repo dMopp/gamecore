@@ -8,8 +8,10 @@
 # What is expected is written down in docs/. The note on a scenario names the page and the
 # section there that it checks.
 
+import base64
 import json
 import re
+import struct
 import time
 import tomllib
 from collections.abc import Callable
@@ -250,8 +252,13 @@ def wait_knobs(expected: dict[str, str]) -> None:
 
 
 def scan() -> dict[str, list[str]]:
-    """`gamecore scan`, split into its sections: games, excluded, windows."""
-    names = {"Games running now": "games", "Not games": "excluded", "Windows programs": "windows"}
+    """`gamecore scan`, split into its sections: games, excluded, steam, windows."""
+    names = {
+        "Games running now": "games",
+        "Not games, by Steam": "steam",
+        "Not games": "excluded",
+        "Windows programs": "windows",
+    }
     sections: dict[str, list[str]] = {short: [] for short in names.values()}
     current = ""
     for line in machine.succeed("gamecore scan").splitlines():
@@ -470,6 +477,60 @@ def ignored(s: Scenario) -> None:
     end_game(witness)
     wait_restored()
     s.check(traces("stop", "4343") == [], "a stop command ran for the ignored program")
+
+def steam_app_info(apps: dict[int, str]) -> bytes:
+    """Steam's app info cache `appinfo.vdf` of version 41 with these apps and their types."""
+    strings: list[str] = []
+
+    def key(name: str) -> bytes:
+        if name not in strings:
+            strings.append(name)
+        return struct.pack("<I", strings.index(name))
+
+    body = b""
+    for appid, kind in apps.items():
+        blob = (
+            b"\x00" + key("appinfo")
+            + b"\x02" + key("appid") + struct.pack("<I", appid)
+            + b"\x00" + key("common")
+            + b"\x01" + key("type") + kind.encode() + b"\x00"
+            + b"\x08\x08\x08"
+        )
+        entry = struct.pack("<IIQ", 2, 0, 0) + b"\x00" * 20 + struct.pack("<I", 1) + b"\x00" * 20 + blob
+        body += struct.pack("<II", appid, len(entry)) + entry
+    body += struct.pack("<I", 0)
+    table = struct.pack("<I", len(strings)) + b"".join(s.encode() + b"\x00" for s in strings)
+    return struct.pack("<IIq", 0x07564429, 1, 16 + len(body)) + body + table
+
+
+@scenario("c3", "An app Steam calls a tool is no game: read from the player's 0700 home, named by 'gamecore scan'", "docs/games.md: Steam apps that are no games")
+def steam_tool(s: Scenario) -> None:
+    cache = "/home/alice/.local/share/Steam/appcache"
+    data = base64.b64encode(steam_app_info({250820: "Tool", 4242: "Game"})).decode()
+    machine.succeed(
+        f"install -d -o alice -g users -m 700 /home/alice/.local /home/alice/.local/share "
+        f"/home/alice/.local/share/Steam {cache}; "
+        f"echo {data} | base64 -d > {cache}/appinfo.vdf; "
+        f"chown alice {cache}/appinfo.vdf; chmod 600 {cache}/appinfo.vdf; chmod 700 /home/alice"
+    )
+    try:
+        tool, _ = start_game("steam", "250820")
+        line = scan_line("steam", "250820")
+        s.check("Steam: Tool" in line, f"'gamecore scan' does not name 250820 as a Steam tool: {scan()}")
+        s.check(scan_line("games", "250820") == "", f"'gamecore scan' lists 250820 as a game: {scan()}")
+        # the exception 4242 starts afterwards: once it is in the status, the service has polled
+        # since then and has seen 250820 while doing so
+        witness, _ = start_game("steam", "4242")
+        wait_for("witness '4242' is listed in 'gamecore status'", lambda: "4242" in (games() or {}))
+        time.sleep(1.5)
+        s.check("250820" not in (games() or {}), f"status lists the Steam tool: {games()}")
+        s.check(knobs() == BASE, f"knobs changed: {knobs()} instead of {BASE}")
+        s.check(traces("start", "250820") == [], "a start command ran for the Steam tool")
+        end_game(tool)
+        end_game(witness)
+        wait_restored()
+    finally:
+        machine.succeed("rm -rf /home/alice/.local/share/Steam/appcache")
 
 # --- Restart of the service while a game is running ---------------------------------------------
 
@@ -1168,10 +1229,13 @@ def advice(s: Scenario) -> None:
     tips = {tip["id"]: tip for tip in found["tips"]}
     machine.log(f"q: outcomes in the VM: { {id: tip['outcome'] for id, tip in tips.items()} }")
     expected = ["ntsync", "fd-limit", "max-map-count", "cpufreq-driver", "nvidia-modeset",
-                "resizable-bar", "competitors", "background-load", "battery"]
-    # the package is built without the feature measure: no tips about measuring (the system
-    # test measure has them)
+                "resizable-bar", "competitors", "background-load", "battery", "measuring", "measured"]
     s.require(list(tips) == expected, f"tips {list(tips)} instead of {expected}")
+    # the VM has no MangoHud, and alice has measured nothing
+    s.check(tips["measuring"]["outcome"] == "hint", f"measuring: {tips['measuring']}")
+    copy = (tips["measuring"]["remedy"] or {}).get("copy")
+    s.check(copy == "environment.systemPackages = [ pkgs.mangohud ];", f"measuring: {copy!r}")
+    s.check(tips["measured"]["outcome"] == "not-applicable", f"measured: {tips['measured']}")
     for id, tip in tips.items():
         s.check(tip["sources"] and all(source["url"].startswith("https://") for source in tip["sources"]),
                 f"{id} has no source")

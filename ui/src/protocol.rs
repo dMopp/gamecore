@@ -724,6 +724,10 @@ pub struct ProcessGame {
     pub by: String,
     pub regex: Option<String>,
     pub ignored: bool,
+    /// "Application" or "Tool" when that is why it is no game: Steam calls the app so.
+    pub steam_type: Option<String>,
+    /// The app's title from its manifest, with `steam_type`.
+    pub title: Option<String>,
     pub running: bool,
     pub layers: Vec<Origin>,
 }

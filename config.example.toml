@@ -12,6 +12,7 @@ poll_interval = 3     # seconds between two looks at the running processes
 grace = 5             # seconds a game may be gone before it counts as ended
 min_uid = 1000        # only processes of regular users are looked at
 detect_steam = true   # every game Steam starts counts, listed below or not
+steam_non_games = true # but not what Steam itself calls an application or a tool
 
 # Settings GameCore writes although its hardware detection says they have no effect on this
 # machine - for a machine the detection gets wrong. Names as in the profiles: "x3d_mode",

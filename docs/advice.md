@@ -46,6 +46,8 @@ machine where every tip has a hint.)
 | `competitors` | falcond or auto-cpufreq runs: they switch what GameCore switches | [falcond](https://github.com/PikaOS-Linux/falcond), [auto-cpufreq](https://github.com/AdnanHodzic/auto-cpufreq) |
 | `background-load` | a btrfs balance is running right now | [btrfs documentation](https://btrfs.readthedocs.io/en/latest/Balance.html) |
 | `battery` | a laptop runs on battery and a profile asks for `power_profile = "performance"`, its own or inherited from `[default]` or the built-in default | [kernel ABI](https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-class-power) |
+| `measuring` | neither the `mangohud` program nor its Vulkan layer is found for this user, so [`gamecore measure`](measuring.md) has nothing to read; or Steam is installed as a Flatpak and MangoHud's Flatpak extension (`org.freedesktop.Platform.VulkanLayer.MangoHud`) is not | [MangoHud README](https://github.com/flightlessmango/MangoHud#readme) |
+| `measured` | a [measurement](measuring.md) of yours found a value better by more than the noise, and the game's profile (as the running daemon has it) does not have it yet | your own measurement, `~/.local/state/gamecore/measurements.json` |
 
 The `battery` tip reads the configuration as well – the one named with `--config`, else
 `/etc/gamecore/config.toml` and the daemon's own file – to know which profiles ask for the

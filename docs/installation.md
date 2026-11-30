@@ -28,7 +28,7 @@ On NixOS the module writes the file, and `nixos-rebuild` checks it and reloads t
 ```nix
 # flake.nix
 inputs.gamecore = {
-  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.1.0-beta.1.tar.gz";
+  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.1.0-beta.2.tar.gz";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 
@@ -73,7 +73,7 @@ packages:
 
 ```nix
 # flake.nix: without inputs.nixpkgs.follows
-inputs.gamecore.url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.1.0-beta.1.tar.gz";
+inputs.gamecore.url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.1.0-beta.2.tar.gz";
 
 # configuration, next to the settings above
 services.gamecore = {
@@ -116,7 +116,7 @@ example with every setting commented out.
 Two packages: `gamecore` (daemon and command line) and `gamecore-ui` (the window).
 
 ```bash
-sudo pacman -U https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.1/gamecore-0.1.0beta.1-1-x86_64.pkg.tar.zst https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.1/gamecore-ui-0.1.0beta.1-1-x86_64.pkg.tar.zst
+sudo pacman -U https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore-0.1.0beta.2-1-x86_64.pkg.tar.zst https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore-ui-0.1.0beta.2-1-x86_64.pkg.tar.zst
 sudo systemctl enable --now gamecore
 gamecore-ui                       # or "GameCore" in the application menu
 ```
@@ -145,7 +145,7 @@ sudo rm -r /var/lib/gamecore      # the profiles made in the window, if there ar
 Two packages: `gamecore` (daemon and command line) and `gamecore-ui` (the window).
 
 ```bash
-sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.1/gamecore-0.1.0.beta.1-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.1/gamecore-ui-0.1.0.beta.1-1.fc45.x86_64.rpm
+sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore-0.1.0.beta.2-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore-ui-0.1.0.beta.2-1.fc45.x86_64.rpm
 sudo systemctl enable --now gamecore
 gamecore-ui                       # or "GameCore" in the application menu
 ```
@@ -167,9 +167,9 @@ sudo rm -r /var/lib/gamecore      # the profiles made in the window, if there ar
 after a reboot:
 
 ```bash
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.1/gamecore-0.1.0.beta.1-1.fc45.x86_64.rpm
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.1/gamecore-ui-0.1.0.beta.1-1.fc45.x86_64.rpm
-rpm-ostree install "$PWD"/gamecore-0.1.0.beta.1-1.fc45.x86_64.rpm "$PWD"/gamecore-ui-0.1.0.beta.1-1.fc45.x86_64.rpm
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore-0.1.0.beta.2-1.fc45.x86_64.rpm
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore-ui-0.1.0.beta.2-1.fc45.x86_64.rpm
+rpm-ostree install "$PWD"/gamecore-0.1.0.beta.2-1.fc45.x86_64.rpm "$PWD"/gamecore-ui-0.1.0.beta.2-1.fc45.x86_64.rpm
 systemctl reboot
 sudo systemctl enable --now gamecore
 ```
@@ -185,9 +185,9 @@ Two packages: `gamecore` (daemon and command line) and `gamecore-ui` (the window
 Debian 13 or Ubuntu 24.04 or newer; Debian 12 has no libadwaita the window can use.
 
 ```bash
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.1/gamecore_0.1.0.beta.1-1_amd64.deb
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.1/gamecore-ui_0.1.0.beta.1-1_amd64.deb
-sudo apt install ./gamecore_0.1.0.beta.1-1_amd64.deb ./gamecore-ui_0.1.0.beta.1-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore_0.1.0.beta.2-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore-ui_0.1.0.beta.2-1_amd64.deb
+sudo apt install ./gamecore_0.1.0.beta.2-1_amd64.deb ./gamecore-ui_0.1.0.beta.2-1_amd64.deb
 systemctl status gamecore         # the package enables and starts the service
 gamecore-ui                       # or "GameCore" in the application menu
 ```

@@ -400,6 +400,8 @@ pub struct Config {
     pub min_uid: u32,
     #[serde(default = "yes")]
     pub detect_steam: bool,
+    #[serde(default = "yes")]
+    pub steam_non_games: bool,
     #[serde(default)]
     pub force_settings: Vec<String>,
     /// What the configuration says free settings are for, by name.

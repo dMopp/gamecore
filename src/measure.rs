@@ -14,6 +14,9 @@
 //! frame in milliseconds, `elapsed` the nanoseconds since logging began. Columns are found by
 //! name, so a release with more or fewer columns reads the same.
 
+pub mod control;
+pub mod flatpak;
+pub mod reload;
 pub mod run;
 
 use std::collections::BTreeMap;
@@ -291,10 +294,78 @@ pub enum Verdict {
     Same,
     /// Fewer than two complete rounds: the noise cannot be told.
     Undecided,
+    /// Every stretch ran at the same steady frame rate, this many FPS: a frame-rate limit or
+    /// V-Sync held the game, and hid any difference (`capped`). Only of a whole measurement.
+    Capped(u32),
 }
 
 /// A difference smaller than this many percent is not worth acting on, even when it is real.
 pub const WORTH: f64 = 1.0;
+
+/// Frame rates a limit or V-Sync commonly holds a game at: refresh rates of displays and the
+/// usual limits of games and MangoHud (`fps_limit`).
+pub const COMMON_RATES: [u32; 25] = [
+    24, 25, 30, 40, 45, 48, 50, 60, 72, 75, 90, 100, 120, 144, 165, 170, 175, 180, 200, 240, 280,
+    300, 360, 480, 500,
+];
+/// A mean frame time this close to 1000/N ms, in percent, is N frames per second. (59.94 Hz,
+/// the refresh rate of many displays, is 0.1 % from 60.)
+pub const CAP_CLOSE: f64 = 0.5;
+/// Stretch means that differ by less than this, in percent, come from a held frame rate: a
+/// calm scene of a game that runs free scatters by a few tenths of a percent between rounds.
+/// (The first real measurement, held at 60 FPS, scattered by 0.005 %.)
+pub const CAP_STEADY: f64 = 0.02;
+/// A single stretch this close to 1000/N ms, in percent, is worth a note while the
+/// measurement goes on.
+pub const CAP_EARLY: f64 = 0.2;
+
+/// The common frame rate `mean` (a frame time in ms) is within `close` percent of.
+pub fn common_rate(mean: f64, close: f64) -> Option<u32> {
+    COMMON_RATES.into_iter().find(|rate| {
+        let held = 1000.0 / f64::from(*rate);
+        ((mean - held) / held * 100.0).abs() <= close
+    })
+}
+
+/// The frame rate the game was held at in every stretch, if it was: all means within
+/// `CAP_CLOSE` of the same common rate, or all within `CAP_STEADY` of each other. A measurement
+/// of a capped game says nothing: both values reach the cap, whatever they would do without.
+pub fn capped(stretches: &[Stretch]) -> Option<u32> {
+    let means: Vec<f64> = stretches
+        .iter()
+        .filter_map(|stretch| stretch.figures.as_ref().map(|figures| figures.mean))
+        .collect();
+    if means.len() < 2 {
+        return None;
+    }
+    if let Some(rate) = common_rate(means[0], CAP_CLOSE) {
+        if means
+            .iter()
+            .all(|mean| common_rate(*mean, CAP_CLOSE) == Some(rate))
+        {
+            return Some(rate);
+        }
+    }
+    let low = means.iter().copied().fold(f64::INFINITY, f64::min);
+    let high = means.iter().copied().fold(0.0, f64::max);
+    ((high / low - 1.0) * 100.0 < CAP_STEADY).then(|| (1000.0 / mean(&means)).round() as u32)
+}
+
+/// What a capped measurement says.
+pub fn capped_summary(rate: u32) -> String {
+    format!(
+        "the game ran at a steady {rate} FPS in every stretch, probably a frame-rate limit or \
+         V-Sync; turn it off and measure again – a capped game hides any difference"
+    )
+}
+
+/// The note after the first stretch when it ran at a common frame rate.
+pub fn capped_note(rate: u32) -> String {
+    format!(
+        "Note: the first stretch ran at a steady {rate} FPS – probably a frame-rate limit or \
+         V-Sync, which hides any difference. Ctrl+C stops; turn it off and measure again."
+    )
+}
 
 /// The comparison of one figure between A and B.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -499,6 +570,7 @@ pub fn summary(setting: &str, labels: (&str, &str), comparison: Option<&Comparis
             "one complete round only: the noise cannot be told, so nothing can be said; {}",
             interval(c)
         ),
+        Verdict::Capped(rate) => capped_summary(rate),
     }
 }
 
@@ -570,52 +642,145 @@ pub fn mangohud_options(text: &str, separator: char) -> BTreeMap<String, String>
 /// The folders MangoHud may write its log to, as far as this user's configuration and the
 /// game's environment tell: `output_folder` of every MangoHud configuration file in
 /// `config_dir` (`~/.config/MangoHud`), of `MANGOHUD_CONFIGFILE` and `MANGOHUD_CONFIG` in
-/// `env`, and the home directory, which MangoHud takes when no folder is set. Only read.
+/// `env`, and the home directory, which MangoHud takes when no folder is set. With Steam as a
+/// Flatpak (`steam`) also what MangoHud in it is told – the configuration it reads, and the
+/// environment of a game that runs in it (`FLATPAK_ID`) – and its home directory, each where
+/// it is on the host (`flatpak::Steam::on_host`). Only read.
 pub fn log_folders(
     config_dir: &Path,
     env: &[BTreeMap<String, String>],
     home: &Path,
+    steam: Option<&flatpak::Steam>,
 ) -> Vec<PathBuf> {
     let mut folders = Vec::new();
-    let mut add = |options: &BTreeMap<String, String>| {
-        if let Some(folder) = options.get("output_folder").filter(|f| !f.is_empty()) {
-            let folder = match folder.strip_prefix("~/") {
+    let named = |options: &BTreeMap<String, String>| {
+        options
+            .get("output_folder")
+            .filter(|f| !f.is_empty())
+            .map(|folder| match folder.strip_prefix("~/") {
                 Some(rest) => home.join(rest),
                 None => PathBuf::from(folder),
-            };
-            if !folders.contains(&folder) {
-                folders.push(folder);
+            })
+    };
+    let mut add = |folder: PathBuf| {
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    };
+    let conf_files = |dir: &Path| {
+        let mut files: Vec<PathBuf> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "conf"))
+            .collect();
+        files.sort();
+        files
+    };
+    for vars in env {
+        // a game in Flatpak Steam names paths as the sandbox has them
+        let sandboxed = steam.filter(|_| {
+            vars.get("FLATPAK_ID")
+                .is_some_and(|id| id == flatpak::STEAM)
+        });
+        let on_host = |path: PathBuf| match sandboxed {
+            Some(steam) => steam.on_host(&path, home),
+            None => path,
+        };
+        if let Some(folder) = vars
+            .get("MANGOHUD_CONFIG")
+            .and_then(|inline| named(&mangohud_options(inline, ',')))
+        {
+            add(on_host(folder));
+        }
+        if let Some(file) = vars.get("MANGOHUD_CONFIGFILE") {
+            if let Ok(text) = fs::read_to_string(on_host(PathBuf::from(file))) {
+                if let Some(folder) = named(&mangohud_options(&text, '\n')) {
+                    add(on_host(folder));
+                }
+            }
+        }
+    }
+    for file in conf_files(config_dir) {
+        if let Ok(text) = fs::read_to_string(&file) {
+            if let Some(folder) = named(&mangohud_options(&text, '\n')) {
+                add(folder);
+            }
+        }
+    }
+    if let Some(steam) = steam {
+        for file in conf_files(&steam.config_dir(config_dir)) {
+            if let Ok(text) = fs::read_to_string(&file) {
+                if let Some(folder) = named(&mangohud_options(&text, '\n')) {
+                    add(steam.on_host(&folder, home));
+                }
+            }
+        }
+    }
+    add(home.to_path_buf());
+    if let Some(steam) = steam {
+        add(steam.on_host(home, home));
+    }
+    folders
+}
+
+/// Every value of MangoHud's option `key` the game may have: from `MANGOHUD_CONFIG` and
+/// `MANGOHUD_CONFIGFILE` of its environment, the configuration files of `config_dir`, and of
+/// the folder Flatpak Steam reads (`steam`). Only read.
+pub fn configured(
+    config_dir: &Path,
+    env: &[BTreeMap<String, String>],
+    home: &Path,
+    steam: Option<&flatpak::Steam>,
+    key: &str,
+) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut add = |options: BTreeMap<String, String>| {
+        if let Some(value) = options.get(key).filter(|value| !value.is_empty()) {
+            if !values.contains(value) {
+                values.push(value.clone());
             }
         }
     };
     for vars in env {
+        let sandboxed = steam.filter(|_| {
+            vars.get("FLATPAK_ID")
+                .is_some_and(|id| id == flatpak::STEAM)
+        });
         if let Some(inline) = vars.get("MANGOHUD_CONFIG") {
-            add(&mangohud_options(inline, ','));
+            add(mangohud_options(inline, ','));
         }
         if let Some(file) = vars.get("MANGOHUD_CONFIGFILE") {
+            let file = match sandboxed {
+                Some(steam) => steam.on_host(Path::new(file), home),
+                None => PathBuf::from(file),
+            };
             if let Ok(text) = fs::read_to_string(file) {
-                add(&mangohud_options(&text, '\n'));
+                add(mangohud_options(&text, '\n'));
             }
         }
     }
-    let mut files: Vec<PathBuf> = fs::read_dir(config_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "conf"))
-        .collect();
-    files.sort();
-    for file in files {
-        if let Ok(text) = fs::read_to_string(&file) {
-            add(&mangohud_options(&text, '\n'));
+    let mut dirs = vec![config_dir.to_path_buf()];
+    if let Some(steam) = steam {
+        dirs.push(steam.config_dir(config_dir));
+    }
+    for dir in dirs {
+        let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "conf"))
+            .collect();
+        files.sort();
+        for file in files {
+            if let Ok(text) = fs::read_to_string(&file) {
+                add(mangohud_options(&text, '\n'));
+            }
         }
     }
-    let home = home.to_path_buf();
-    if !folders.contains(&home) {
-        folders.push(home);
-    }
-    folders
+    values
 }
 
 /// The log MangoHud is writing now: of the CSV files in `folders` (not the `_summary.csv` it

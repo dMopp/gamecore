@@ -20,6 +20,9 @@ rustPlatform.buildRustPackage {
       # a test checks that every section the window links to is there
       ../docs/troubleshooting.md
       ../docs/games.md
+      ../docs/measuring.md
+      # the results file of gamecore measure, as the daemon writes it
+      ../tests/fixtures/measure
       ../data/io.github.dmopp.GameCore.desktop
       ../data/icons
     ];

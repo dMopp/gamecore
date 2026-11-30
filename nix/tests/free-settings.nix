@@ -9,6 +9,11 @@
 #   socket      the socket refuses free settings in every form; an override keeps them
 #   refused     a sysctl of the service's own network namespace and a file without write
 #               permission are not available and not written
+#   capability  a sysctl whose handler asks for CAP_SYS_ADMIN is said to be not available
+#               before a game wants it, found out by the service without changing it
+#   one file    two names of one file (/sys/block and /sys/class/block) are one setting:
+#               the first game keeps it, one value is put back, also after kill -9; a
+#               profile that names it twice is refused by `gamecore check`
 #
 # All of it under the hardened unit of the module: that the unit lets the daemon write below
 # /sys and /proc/sys is part of what is tested.
@@ -79,6 +84,11 @@ in
           "net.exe".sysctl."net.core.somaxconn" = 1234;
           # a sysfs file that cannot be written at all (mode 0444)
           "ro.exe".sysfs."/sys/kernel/mm/transparent_hugepage/hpage_pmd_size" = "4096";
+          # its handler asks for CAP_SYS_ADMIN, which the service does not keep
+          "numa.exe".sysctl."kernel.numa_balancing" = 1;
+          # one file of the disk by two names
+          "ra1.exe".sysfs."/sys/block/vda/queue/read_ahead_kb" = 1024;
+          "ra2.exe".sysfs."/sys/class/block/vda/queue/read_ahead_kb" = 2048;
         };
       };
     };

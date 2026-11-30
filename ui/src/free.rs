@@ -32,6 +32,10 @@ pub struct FreeInfo {
     pub docs: Option<String>,
     /// The configuration's own words (`[descriptions]`).
     pub description: Option<String>,
+    /// Why the service cannot use the setting on this machine, whatever the value: no such
+    /// file, no write permission, a capability or namespace the service lacks. None where it
+    /// can, and where nobody asked the service (a configuration file read directly).
+    pub unavailable: Option<String>,
 }
 
 impl FreeInfo {
@@ -54,6 +58,16 @@ impl FreeInfo {
         let about = self.about.as_deref()?;
         let end = about.find(". ").map_or(about.len(), |end| end + 1);
         Some(about[..end].to_string())
+    }
+
+    /// Why the setting cannot be used here, as a sentence: "Not available here: needs
+    /// CAP_SYS_ADMIN, which the service does not have."
+    pub fn unavailable_text(&self) -> Option<String> {
+        let why = self.unavailable.as_deref()?.trim_end_matches('.');
+        Some(match why.strip_prefix("not available here: ") {
+            Some(rest) => format!("Not available here: {rest}."),
+            None => format!("Not available here: {why}."),
+        })
     }
 
     /// The page to read more on: the kernel documentation, else the first source.
@@ -158,6 +172,8 @@ pub fn of_config(config: &Config) -> BTreeMap<String, FreeInfo> {
                 sources: known.map(|k| k.sources.clone()).unwrap_or_default(),
                 docs: kernel_docs_link(&name),
                 description: config.descriptions.get(&name).cloned(),
+                // only the service can tell
+                unavailable: None,
             };
             (name, info)
         })
@@ -198,6 +214,27 @@ pub fn set_in<'a>(layer: &'a Layer, name: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn why_a_setting_cannot_be_used_is_one_sentence() {
+        let info = |why: &str| FreeInfo {
+            unavailable: Some(why.to_string()),
+            ..FreeInfo::default()
+        };
+        assert_eq!(
+            info("not available here: needs CAP_SYS_ADMIN, which the service does not have")
+                .unavailable_text()
+                .as_deref(),
+            Some("Not available here: needs CAP_SYS_ADMIN, which the service does not have.")
+        );
+        assert_eq!(
+            info("there is no such file here")
+                .unavailable_text()
+                .as_deref(),
+            Some("Not available here: there is no such file here.")
+        );
+        assert_eq!(FreeInfo::default().unavailable_text(), None);
+    }
 
     #[test]
     fn the_window_says_the_same_as_the_daemon_without_a_daemon() {

@@ -161,6 +161,9 @@ pub struct Overview {
     /// What the wine template's list does to the programs running now; only while it is
     /// in use.
     pub template: Option<TemplateNote>,
+    /// The apps running now that are no games because Steam calls them an application or a
+    /// tool; only while there are such.
+    pub steam: Option<SteamNote>,
     /// How many hints the Advice page has; None while the advice could not be read. Only
     /// the number: the tips themselves are on their page.
     pub advice: Option<usize>,
@@ -205,6 +208,8 @@ pub struct Pages {
     pub hardware: HardwarePage,
     pub advice: AdvicePage,
     pub profiles: Profiles,
+    /// The Benchmark page; shown only with the build feature `measure`.
+    pub bench: crate::bench::BenchPage,
 }
 
 /// The settings a profile can set, in the order they are shown.
@@ -489,7 +494,17 @@ fn free_about(name: &str, support: &Machine) -> String {
         .unwrap_or_else(|| "A free setting of the configuration file.".to_string())
 }
 
+/// Why the service cannot use a free setting on this machine, as the daemon says it: a
+/// sentence, or None where it can or nobody asked the daemon.
+fn free_unavailable(name: &str, support: &Machine) -> Option<String> {
+    support
+        .free
+        .get(name)
+        .and_then(crate::free::FreeInfo::unavailable_text)
+}
+
 /// A row for a free setting: `value` as a profile writes it, `subtitle` where it is from.
+/// One the service cannot use here says so before a game wants it.
 fn free_row(name: &str, value: &str, subtitle: &str, support: &Machine) -> Row {
     let mut row = Row::new(
         name,
@@ -499,6 +514,11 @@ fn free_row(name: &str, value: &str, subtitle: &str, support: &Machine) -> Row {
     row.code = true;
     row.pill = pill(config::free_kind(name), Tone::Neutral);
     row.link = free_link(name, support);
+    if let Some(why) = free_unavailable(name, support) {
+        row.pill = pill("Not available here", Tone::Warning);
+        row.help = Some(help::SETTING);
+        append(&mut row.subtitle, &why);
+    }
     row
 }
 
@@ -919,6 +939,7 @@ pub fn pages(snapshot: &Snapshot, now: u64) -> Pages {
         hardware: hardware_page(&snapshot.hardware),
         advice: advice_page(&snapshot.advice),
         profiles: profiles(snapshot, &support),
+        bench: crate::bench::page(snapshot, &support),
     }
 }
 
@@ -1108,6 +1129,7 @@ fn overview(
         template: list
             .and_then(|list| template_note(list, processes))
             .filter(|note| note.state.in_use()),
+        steam: processes.and_then(|processes| steam_note(processes, editing)),
         gamemode: status
             .gamemode
             .as_ref()
@@ -1494,6 +1516,14 @@ fn setting_row(name: &str, setting: &SettingStatus, support_of: &Machine) -> Row
         }
     }
     if free {
+        if let Some(why) = free_unavailable(name, support_of) {
+            // over the kind of the setting, not over what GameCore is doing with it
+            if row.pill == pill(config::free_kind(name), Tone::Neutral) {
+                row.pill = pill("Not available here", Tone::Warning);
+            }
+            row.help = Some(help::SETTING);
+            append(&mut row.subtitle, &why);
+        }
         append(&mut row.subtitle, &free_about(name, support_of));
     }
     row
@@ -2260,6 +2290,94 @@ pub fn pattern_preview(pattern: &str, style: PreviewStyle) -> String {
 /// The template whose list of non-games the window speaks about.
 pub const WINE_TEMPLATE: &str = "wine";
 
+/// The section of `docs/games.md` about Steam apps that are no games. A test makes sure it is
+/// a heading of the file.
+pub const STEAM_NON_GAMES: &str = "steam-apps-that-are-no-games";
+
+/// Where `docs/games.md` speaks about Steam apps that are no games, in the version of this
+/// program.
+pub fn steam_docs() -> String {
+    format!(
+        "https://github.com/dMopp/gamecore/blob/v{}/docs/games.md#{STEAM_NON_GAMES}",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// One app running now that Steam calls an application or a tool.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SteamApp {
+    /// The AppId, the key a game profile for it would have.
+    pub key: String,
+    /// Its title where its manifest gives one, else "Steam app <AppId>".
+    pub title: String,
+    pub row: Row,
+}
+
+/// What the window says about the apps running now that Steam says are no games.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SteamNote {
+    pub title: String,
+    pub text: String,
+    pub apps: Vec<SteamApp>,
+    /// Whether a game profile can be made for one of them from here.
+    pub editing: Editing,
+    pub link: String,
+}
+
+/// The apps among `processes` that are no games because Steam calls them an application or a
+/// tool, one each. None when there are none.
+pub fn steam_note(processes: &[Process], editing: &Editing) -> Option<SteamNote> {
+    let mut found: BTreeMap<String, (String, Option<String>, usize)> = BTreeMap::new();
+    for process in processes {
+        let Some(game) = &process.game else { continue };
+        let Some(kind) = game.steam_type.as_ref().filter(|_| game.ignored) else {
+            continue;
+        };
+        let entry = found
+            .entry(game.key.clone())
+            .or_insert((kind.clone(), game.title.clone(), 0));
+        entry.2 += 1;
+    }
+    if found.is_empty() {
+        return None;
+    }
+    let apps = found
+        .into_iter()
+        .map(|(key, (kind, title, count))| {
+            let title = title.unwrap_or_else(|| format!("Steam app {key}"));
+            let processes = if count == 1 {
+                String::new()
+            } else {
+                format!(" \u{00b7} {count} processes")
+            };
+            let row = Row::new(
+                &title,
+                format!("Steam: {kind}"),
+                format!(
+                    "AppId {key} \u{00b7} Steam calls it {} {}{processes}",
+                    if kind.starts_with(['A', 'a']) {
+                        "an"
+                    } else {
+                        "a"
+                    },
+                    kind.to_lowercase()
+                ),
+            );
+            SteamApp { key, title, row }
+        })
+        .collect();
+    Some(SteamNote {
+        title: "Steam apps that are no games".to_string(),
+        text: "Steam starts them like games, but calls them an application or a tool, so they \
+               get no settings and no start or stop command. A game profile for one makes it a \
+               game."
+            .to_string(),
+        apps,
+        editing: editing.clone(),
+        link: steam_docs(),
+    })
+}
+
 /// The section of `docs/games.md` that says where the lists come from and what to do when a
 /// launcher is missing. A test makes sure it is a heading of the file.
 pub const TEMPLATE_LISTS: &str =
@@ -2558,6 +2676,15 @@ fn detection_rows(config: &Config) -> Vec<Row> {
             "detect_steam",
         ),
         Row::new(
+            "Apps Steam calls an application or a tool",
+            if config.steam_non_games {
+                "No games"
+            } else {
+                "Games like the rest"
+            },
+            "steam_non_games",
+        ),
+        Row::new(
             "Look at the processes every",
             format!("{} s", config.poll_interval),
             "poll_interval",
@@ -2755,6 +2882,39 @@ mod tests {
         [games.3493540.sysctl]
         "vm.compaction_proactiveness" = "keep"
     "#;
+
+    #[test]
+    fn a_free_setting_the_service_cannot_use_says_so_before_a_game_wants_it() {
+        let mut status: serde_json::Value = serde_json::from_str(STATUS_WITH_GAME).unwrap();
+        status["settings"]["vm.compaction_proactiveness"] = serde_json::json!({"current": "20"});
+        let mut snapshot = snapshot(&status.to_string(), FREE_CONFIG);
+        let list = snapshot.profiles.as_mut().unwrap();
+        list.free
+            .get_mut("vm.compaction_proactiveness")
+            .unwrap()
+            .unavailable = Some(
+            "not available here: needs CAP_SYS_ADMIN, which the service does not have".to_string(),
+        );
+        let pages = pages(&snapshot, 1795951026);
+        let said = "Not available here: needs CAP_SYS_ADMIN, which the service does not have.";
+        // in the profile ...
+        let general = row(&pages.profiles.general, "vm.compaction_proactiveness");
+        assert_eq!(general.pill, pill("Not available here", Tone::Warning));
+        assert!(general.subtitle.contains(said), "{}", general.subtitle);
+        // ... and among the settings right now, with its value all the same
+        let now = row(&pages.overview.settings, "vm.compaction_proactiveness");
+        assert_eq!(now.value, "20");
+        assert_eq!(now.pill, pill("Not available here", Tone::Warning));
+        assert!(now.subtitle.contains(said), "{}", now.subtitle);
+        // a setting the service can use is shown as before
+        let card = pages
+            .profiles
+            .games
+            .iter()
+            .find(|card| card.rows.iter().any(|row| row.title == THP))
+            .expect("the game profile");
+        assert_eq!(row(&card.rows, THP).pill, pill("sysfs", Tone::Neutral));
+    }
 
     #[test]
     fn free_settings_are_shown_with_their_name_and_where_they_are_set() {
@@ -3755,6 +3915,76 @@ mod tests {
     }
 
     #[test]
+    fn apps_steam_says_are_no_games_are_named_with_the_reason() {
+        let steam = |key: &str, kind: Option<&str>, title: Option<&str>, ignored: bool| {
+            serde_json::json!({"key": key, "by": "steam", "regex": null, "ignored": ignored,
+                               "steam_type": kind, "title": title, "running": !ignored,
+                               "layers": []})
+        };
+        let processes = [
+            process(
+                "reaper",
+                steam(
+                    "431960",
+                    Some("Application"),
+                    Some("Wallpaper Engine"),
+                    true,
+                ),
+            ),
+            process("reaper", steam("250820", Some("Tool"), None, true)),
+            process("reaper", steam("250820", Some("Tool"), None, true)),
+            // a game, and an app a game profile takes out: not Steam's doing
+            process("reaper", steam("1942280", None, None, false)),
+            process("reaper", steam("228980", None, None, true)),
+        ];
+        let note = steam_note(&processes, &Editing::Allowed).unwrap();
+        let rows: Vec<(&str, &str, &str, &str)> = note
+            .apps
+            .iter()
+            .map(|app| {
+                (
+                    app.key.as_str(),
+                    app.row.title.as_str(),
+                    app.row.value.as_str(),
+                    app.row.subtitle.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "250820",
+                    "Steam app 250820",
+                    "Steam: Tool",
+                    "AppId 250820 \u{00b7} Steam calls it a tool \u{00b7} 2 processes"
+                ),
+                (
+                    "431960",
+                    "Wallpaper Engine",
+                    "Steam: Application",
+                    "AppId 431960 \u{00b7} Steam calls it an application"
+                ),
+            ]
+        );
+        assert_eq!(note.apps[1].title, "Wallpaper Engine");
+        assert!(note
+            .link
+            .ends_with("docs/games.md#steam-apps-that-are-no-games"));
+        // the button follows the right to change profiles
+        let denied = Editing::Denied("no".to_string());
+        assert_eq!(steam_note(&processes, &denied).unwrap().editing, denied);
+        // nothing of the kind running: no note
+        assert_eq!(steam_note(&processes[3..], &Editing::Allowed), None);
+        // a daemon from before the field: no note either
+        let older = [process(
+            "reaper",
+            serde_json::json!({"key": "431960", "by": "steam", "ignored": true, "layers": []}),
+        )];
+        assert_eq!(steam_note(&older, &Editing::Allowed), None);
+    }
+
+    #[test]
     fn the_running_programs_the_list_decides_are_named_with_the_profile() {
         let list = wine_list(&ALL_WINE, &[]);
         let regex = |name: &str, ignored: bool| {
@@ -4113,6 +4343,13 @@ mod tests {
                 .iter()
                 .any(|heading| heading == TEMPLATE_LISTS),
             "docs/games.md has no heading for #{TEMPLATE_LISTS}"
+        );
+        // and the one about Steam apps that are no games
+        assert!(
+            anchors(include_str!("../../docs/games.md"))
+                .iter()
+                .any(|heading| heading == STEAM_NON_GAMES),
+            "docs/games.md has no heading for #{STEAM_NON_GAMES}"
         );
         // the anchor rule itself, on headings with punctuation
         assert_eq!(

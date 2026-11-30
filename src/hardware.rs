@@ -61,6 +61,10 @@ pub struct Hardware {
     /// Mains or battery, on a machine with a battery; None on one without.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub power: Option<Power>,
+    /// The free settings of the configuration that cannot be used here, by name, with why:
+    /// no such file, no write permission, or a capability or namespace the service lacks.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub free: BTreeMap<String, String>,
 }
 
 /// Where a machine with a battery takes its power from (`/sys/class/power_supply`).
@@ -527,6 +531,7 @@ fn detect_asking(
         cpu,
         settings,
         power: power_supply(&roots.sys),
+        free: BTreeMap::new(),
     };
     let pin = pin_setting(&hardware.core_sets());
     hardware.settings.insert(PIN_CORES.to_string(), pin);
@@ -811,6 +816,12 @@ impl Hardware {
                 _ => continue,
             };
             out.push_str(&format!("  {:<22} {:<15} -> {forcing}\n", "", ""));
+        }
+        if !self.free.is_empty() {
+            out.push_str("\nFree settings of the configuration that are not used here:\n");
+        }
+        for (name, why) in &self.free {
+            out.push_str(&format!("  {name}\n    {why}\n"));
         }
         out
     }

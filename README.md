@@ -41,7 +41,9 @@ what has been tried, and how:
 | Free settings (`sysfs`, `sysctl`) | **Real hardware, briefly:** `vm.compaction_proactiveness` set to `0` in two sessions of a minute or two (Oaken Tower, World of Warcraft) and put back when the last game ended. A `sysfs` file, several games, restart, `kill -9`, reload and the hardened service refusing what it must not write: **virtual machine only** (system test `free-settings`) |
 | Priorities, CPU weight and pinning (`nice`, `io_priority`, `cpu_weight`, `pin_cores`) | **Virtual machine only:** system test `cores-priorities` – every thread and child of a sham game set from the hardened service, several games, restart, `kill -9`, a new profile through the socket; `cpu_weight` measured there (the game's unit with weight 1000 got 91 % of a contested CPU, 50 % without). **Real hardware, briefly:** on the development machine `nice`, `pin_cores` and `cpu_weight` were set for a sham game in a scope of its own and put back. Never with a real game ([details](docs/priorities.md#what-has-been-tried)) |
 | A quieter background (`units`, `inhibit_idle`) | `inhibit_idle`: **real hardware, briefly** – on the development machine, for a sham game, the desktop's idle service reported the inhibitor taken when the game started and released when it ended. `units` frozen and stopped, timers firing during the game, restart, `kill -9`: **virtual machine only** (system test `quiet`) |
-| Optimisation advice (`gamecore advice`) | **Real hardware:** the first eight checks run on the development machine, where none of them finds anything to improve – so no tip has been shown for a real problem yet. The tips themselves: **tests and a virtual machine** (`vm`, scenario "Advice"); the ninth, `battery`, on the Intel laptop as well, and in tests against the files of a ThinkPad and a hand-made one on battery |
+| A/B measurement (`gamecore measure`) | **Real hardware, briefly:** World of Warcraft under Proton on the development machine – `scx_scheduler` (`scx_lavd` in `gaming` against `scx_pandemonium`) at a frame rate held at 60 FPS, the run that led to the verdict `capped`, and `x3d_mode` (cache against frequency) twice, with no difference larger than the noise. Both `x3d_mode` runs were started from the window's Benchmark page after its "Set up…" had written MangoHud's settings. MangoHud's control socket never answered under Proton: in the first run the log, started by hand, could not be stopped; in the second, having MangoHud reload its settings started and stopped it and left the file as it was. The profile back after the end, Ctrl+C, `kill -9` and a restart: **virtual machine** (system test `measure`). The countdown: **tests only**. Flatpak Steam: **tests only**, after Flatpak's sources ([what was tried](docs/measuring.md#what-was-tried)) |
+| Steam apps that are no games (`steam_non_games`) | **Real hardware:** the app info cache of the development machine read (1041 apps, of them 172 tools and 8 applications), the same as an independent reader found. Telling them apart while Steam runs: **virtual machine** (`vm`) and tests |
+| Optimisation advice (`gamecore advice`) | **Real hardware:** the first eight checks run on the development machine, where none of them finds anything to improve – so no tip has been shown for a real problem yet. The tips themselves: **tests and a virtual machine** (`vm`, scenario "Advice"); the ninth, `battery`, on the Intel laptop as well, and in tests against the files of a ThinkPad and a hand-made one on battery; `measuring` and `measured` with [the measurement](docs/measuring.md) |
 | `disable_split_lock` | **Virtual machine only.** The 9950X3D is a processor on which it has no effect, so it was never written on real hardware |
 | Power profile through the CPU governor (no power-profiles-daemon) | **Tests only**, against stand-in files |
 | The service's life: start, reload, restart, crash, stop; start and stop commands as the playing user | **Virtual machines:** NixOS system tests ([`nix/tests`](nix/tests)) |
@@ -69,7 +71,7 @@ binary cache for NixOS and what each package sets up are in
 
 ```nix
 inputs.gamecore = {
-  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.1.0-beta.1.tar.gz";
+  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.1.0-beta.2.tar.gz";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 
@@ -84,23 +86,23 @@ services.gamecore = {
 **Arch-based** (CachyOS, Garuda, EndeavourOS):
 
 ```bash
-sudo pacman -U https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.1/gamecore-0.1.0beta.1-1-x86_64.pkg.tar.zst https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.1/gamecore-ui-0.1.0beta.1-1-x86_64.pkg.tar.zst
+sudo pacman -U https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore-0.1.0beta.2-1-x86_64.pkg.tar.zst https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore-ui-0.1.0beta.2-1-x86_64.pkg.tar.zst
 sudo systemctl enable --now gamecore
 ```
 
 **Fedora-based** (Fedora, Nobara; Bazzite: [layered](docs/installation.md#fedora-based-fedora-nobara-bazzite)):
 
 ```bash
-sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.1/gamecore-0.1.0.beta.1-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.1/gamecore-ui-0.1.0.beta.1-1.fc45.x86_64.rpm
+sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore-0.1.0.beta.2-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore-ui-0.1.0.beta.2-1.fc45.x86_64.rpm
 sudo systemctl enable --now gamecore
 ```
 
 **Debian-based** (Debian 13, Ubuntu 24.04 or newer, PikaOS); the package starts the service:
 
 ```bash
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.1/gamecore_0.1.0.beta.1-1_amd64.deb
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.1/gamecore-ui_0.1.0.beta.1-1_amd64.deb
-sudo apt install ./gamecore_0.1.0.beta.1-1_amd64.deb ./gamecore-ui_0.1.0.beta.1-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore_0.1.0.beta.2-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore-ui_0.1.0.beta.2-1_amd64.deb
+sudo apt install ./gamecore_0.1.0.beta.2-1_amd64.deb ./gamecore-ui_0.1.0.beta.2-1_amd64.deb
 ```
 
 **From source**, on any distribution with systemd: `cargo build --release` here and in
@@ -170,6 +172,8 @@ Everyone can look; changing a profile is for root and the administrators' group
 - [Free settings](docs/free-settings.md) – files below `/sys` and sysctls per game.
 - [Quiet while playing](docs/quiet.md) – systemd units paused and no screen blanking while a
   game runs.
+- [Measuring a setting](docs/measuring.md) – `gamecore measure`: which of two values suits a
+  game better, by MangoHud's frame times.
 - [Optimisation advice](docs/advice.md) – `gamecore advice`: what else could be set up.
 - [The window](docs/window.md) – its pages and keys.
 - [Commands](docs/commands.md) – the command line and what it prints.

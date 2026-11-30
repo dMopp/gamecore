@@ -64,6 +64,7 @@ These keys stand before the first table and exist in this file only:
 | `grace` | Seconds a game may be gone before it counts as ended (0 to 3600) | `5` |
 | `min_uid` | Only processes of users with this uid or above are looked at | `1000` |
 | `detect_steam` | Every game Steam starts counts, whether a profile names it or not | `true` |
+| `steam_non_games` | An app Steam itself calls an application or a tool (Wallpaper Engine, SteamVR) is no game, unless a game profile names its AppId; see [Steam apps that are no games](games.md#steam-apps-that-are-no-games) | `true` |
 | `force_settings` | Settings written although the detection sees no effect; see [Forcing a setting](hardware.md#forcing-a-setting) | `[]` |
 | `write_group` | The group whose members may change profiles through the socket, besides root; see [Who may do what](service.md#who-may-do-what) | `"wheel"` |
 | `descriptions` | Words of your own for free settings, shown in the window; see [Free settings](free-settings.md) | none |
@@ -144,8 +145,8 @@ daemon is the only one that writes it.
   profile for instance by an entry with `ignore = true`.
 - Regex profiles of both files are tried in one order: highest `priority` first; on a tie
   the daemon's file before the declarative one; within a file its order.
-- `force_settings`, `poll_interval`, `grace`, `min_uid`, `detect_steam`, `write_group` and
-  `descriptions` are declarative only. [Free settings](free-settings.md) are a choice here:
+- `force_settings`, `poll_interval`, `grace`, `min_uid`, `detect_steam`, `steam_non_games`,
+  `write_group` and `descriptions` are declarative only. [Free settings](free-settings.md) are a choice here:
   among the settings and values the declarative file names.
 - A change takes effect at once, as a reload does: a running game continues under its new
   profile, only the settings that differ are written, no start or stop command runs for it.

@@ -20,7 +20,14 @@ fn verdict(config: &Config, argv: &[&str]) -> String {
         uid: 1000,
         argv: argv.iter().map(|part| part.to_string()).collect(),
     };
-    match scanner::classify(&proc, &config.process_names(), &config.steam_ids(), config) {
+    let steam = crate::steamapps::SteamApps::none();
+    match scanner::classify(
+        &proc,
+        &config.process_names(),
+        &config.steam_ids(),
+        config,
+        &steam,
+    ) {
         None => "nothing".to_string(),
         Some(hit) if hit.ignored => {
             format!(
@@ -37,11 +44,12 @@ const LISTS: [&str; 2] = ["wine-system", "wine-launchers"];
 
 /// Every entry of a list that is not a plain name. A new one needs a line here, and with it a
 /// thought about what else it could match: `(list, entry, what it is for)`.
-const FAMILIES: [(&str, &str, &str); 10] = [
+const FAMILIES: [(&str, &str, &str); 15] = [
     (
         "wine-system",
-        ".*crash_?(handler|report|reporter|pad).*",
-        "UnityCrashHandler64, CrashReportClient, crashpad_handler, EACrashReporter",
+        ".*crash_?(handler|pad|report|reporter|sender).*",
+        "UnityCrashHandler64, CrashReportClient, crashpad_handler, EACrashReporter, \
+         CrashSender1403 (Foundation), CrashSender (BeamNG.drive)",
     ),
     (
         "wine-system",
@@ -68,11 +76,36 @@ const FAMILIES: [(&str, &str, &str); 10] = [
         ".*uninstall.*",
         "Blizzard Uninstaller, EAUninstall",
     ),
+    (
+        "wine-system",
+        "dotnet-runtime-.*",
+        "dotnet-runtime-8.0.12-win-x64, the .NET runtime installers Winetricks downloads",
+    ),
     ("wine-system", "dotnetfx.*", "dotnetfx35 and its setups"),
+    (
+        "wine-system",
+        r"msxml\d.*",
+        "msxml6-kb2957482-enu-amd64, the MSXML installers Winetricks downloads",
+    ),
+    (
+        "wine-system",
+        r"ndp\d.*",
+        "ndp48-x86-x64-allos-enu, the .NET Framework installers Winetricks downloads",
+    ),
+    (
+        "wine-system",
+        "physx_.*_systemsoftware",
+        "PhysX_9.23.1019_SystemSoftware, the PhysX installer Winetricks downloads",
+    ),
     (
         "wine-system",
         r"unins\d*",
         "unins000, the uninstaller of Inno Setup",
+    ),
+    (
+        "wine-system",
+        "windowsdesktop-runtime-.*",
+        "windowsdesktop-runtime-8.0.12-win-x64, the .NET desktop runtime installers of Winetricks",
     ),
     (
         "wine-launchers",
@@ -829,4 +862,65 @@ fn the_programs_of_a_steam_game_are_ignored_wherever_the_library_lies() {
     ] {
         assert_eq!(verdict(&config, &[program]), "game game.exe", "{program}");
     }
+}
+
+#[test]
+fn redistributables_anti_cheat_helpers_and_crash_reporters_are_no_games() {
+    let config = wine();
+    // the installers Winetricks (src/winetricks) downloads for the runtimes games ask for
+    assert_ignored(
+        &config,
+        "wine-system",
+        &[
+            "dotnet-runtime-8.0.12-win-x64.exe",
+            "dotnetfx35.exe",
+            "dotnetfx45_full_x86_x64.exe",
+            "gfwlivesetupmin.exe",
+            "msedgewebview2.exe",
+            "MicrosoftEdgeWebview2Setup.exe",
+            "msxml6-kb2957482-enu-amd64.exe",
+            "ndp48-x86-x64-allos-enu.exe",
+            "ndp1.1sp1-kb867460-x86.exe",
+            "oalinst.exe",
+            "PhysX_9.23.1019_SystemSoftware.exe",
+            "vcredist_x64.exe",
+            "VC_redist.x86.exe",
+            "windowsdesktop-runtime-9.0.7-win-x86.exe",
+            "directx_Jun2010_redist.exe",
+        ],
+    );
+    // what lies in the folders of installed games on a real machine
+    assert_ignored(
+        &config,
+        "wine-system",
+        &[
+            r"C:\Games\Foundation\CrashSender1403.exe",
+            r"C:\Games\BeamNG.drive\Bin64\CrashSender.exe",
+            r"C:\Games\BeamNG.drive\Bin64\vc_redist.x64.exe",
+            r"C:\Games\WoT HEAT\EasyAntiCheat\EasyAntiCheat_EOS_Setup.exe",
+            r"C:\Games\WoT HEAT\start_protected_game.exe",
+            r"C:\Games\Among Us\UnityCrashHandler64.exe",
+            r"C:\Games\Among Us\crashpad_handler.exe",
+            r"C:\Games\Foo\_CommonRedist\DirectX\Jun2010\DXSETUP.exe",
+            r"C:\Games\Foo\Engine\Extras\Redist\en-us\UEPrereqSetup_x64.exe",
+        ],
+    );
+    // BattlEye and EasyAntiCheat start many games through a program of the game's own name
+    // (DayZ_BE.exe, 7DaysToDie_EAC.exe); those stay games, the lists name no such family
+    for (program, game) in [
+        ("DayZ_BE.exe", "dayz_be.exe"),
+        ("EscapeFromTarkov_BE.exe", "escapefromtarkov_be.exe"),
+        ("7DaysToDie_EAC.exe", "7daystodie_eac.exe"),
+        ("NavalActionCrashSender.exe", ""),
+    ] {
+        let verdict = verdict(&config, &[program]);
+        if game.is_empty() {
+            // a crash sender is taken out although a list of games names it as one
+            assert_eq!(verdict, "ignored by regex \"wine-system\"", "{program}");
+        } else {
+            assert_eq!(verdict, format!("game {game}"), "{program}");
+        }
+    }
+    // `dotnet.exe` runs .NET programs, games among them: not on the list
+    assert_eq!(verdict(&config, &["dotnet.exe"]), "game dotnet.exe");
 }

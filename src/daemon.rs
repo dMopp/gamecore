@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{is_appid, Config, Profile, X3dMode};
 use crate::knobs::{self, Tuner};
 use crate::profile::{Layer, PowerProfile, Resolved, Why};
+use crate::steamapps::SteamApps;
 #[cfg(feature = "measure")]
 use crate::tasks;
 use crate::tasks::{CoreSets, GameSetting, GameWish, Tasks};
@@ -378,6 +379,8 @@ pub struct Daemon {
     config: Config,
     names: BTreeSet<String>,
     steam_ids: BTreeSet<String>,
+    /// What Steam calls the apps it starts, from the players' app info caches.
+    steam_apps: SteamApps,
     tuner: Tuner,
     /// The settings of the games' own threads.
     tasks: Tasks,
@@ -445,6 +448,11 @@ impl Daemon {
         Daemon {
             names: config.process_names(),
             steam_ids: config.steam_ids(),
+            // the tests never read a real home directory
+            #[cfg(not(test))]
+            steam_apps: SteamApps::new(),
+            #[cfg(test)]
+            steam_apps: SteamApps::none(),
             config,
             tuner,
             tasks,
@@ -512,7 +520,9 @@ impl Daemon {
                     .pids
                     .iter()
                     .filter_map(|pid| scanner::read_proc(&self.proc_root, *pid, config.min_uid))
-                    .filter_map(|proc| scanner::classify(&proc, &names, &steam_ids, config))
+                    .filter_map(|proc| {
+                        scanner::classify(&proc, &names, &steam_ids, config, &self.steam_apps)
+                    })
                     .find(|hit| hit.key == *key);
                 let running = still_running(&self.proc_root, game);
                 let after = match &hit {
@@ -544,6 +554,17 @@ impl Daemon {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// What Steam calls the apps it starts.
+    pub fn steam_apps(&self) -> &SteamApps {
+        &self.steam_apps
+    }
+
+    /// For tests: the Steam directories of the players under `homes`.
+    #[cfg(test)]
+    pub fn set_steam_apps(&mut self, steam_apps: SteamApps) {
+        self.steam_apps = steam_apps;
     }
 
     /// The settings that do nothing on this machine (`Hardware::without_effect`), as found at
@@ -661,7 +682,7 @@ impl Daemon {
         let known: BTreeSet<&str> = self.tuner.names().collect();
         for name in touched
             .iter()
-            .filter(|name| !known.contains(name.as_str()) && !theirs(name))
+            .filter(|name| !known.contains(self.tuner.key(name)) && !theirs(name))
         {
             refused.insert(name.clone(), "not available here, not written".to_string());
         }
@@ -868,7 +889,15 @@ impl Daemon {
     fn regex_for(&self, key: &str, pids: &[u32]) -> Option<usize> {
         pids.iter()
             .filter_map(|pid| scanner::read_proc(&self.proc_root, *pid, self.config.min_uid))
-            .filter_map(|proc| scanner::classify(&proc, &self.names, &self.steam_ids, &self.config))
+            .filter_map(|proc| {
+                scanner::classify(
+                    &proc,
+                    &self.names,
+                    &self.steam_ids,
+                    &self.config,
+                    &self.steam_apps,
+                )
+            })
             .find(|hit| hit.key == key && !hit.ignored)
             .and_then(|hit| hit.regex)
     }
@@ -877,7 +906,13 @@ impl Daemon {
     pub fn tick(&mut self, now: Instant) {
         let procs = scanner::read_procs(&self.proc_root, self.config.min_uid);
         let gamemoded = scanner::gamemode_daemons(&procs);
-        let found = scanner::detect(&procs, &self.names, &self.steam_ids, &self.config);
+        let found = scanner::detect(
+            &procs,
+            &self.names,
+            &self.steam_ids,
+            &self.config,
+            &self.steam_apps,
+        );
         if std::mem::take(&mut self.review) {
             self.drop_former_games(&found);
         }
@@ -1405,8 +1440,11 @@ impl Daemon {
         let mut by_age: Vec<&ActiveGame> = self.active.values().collect();
         by_age.sort_by_key(|game| game.seq);
         for game in by_age.into_iter().filter(|game| !game.profile.ignore) {
+            // names that lead to one file are one setting: the oldest game has its way
             for (name, value) in &game.profile.free {
-                wanted.entry(name.clone()).or_insert_with(|| value.clone());
+                wanted
+                    .entry(self.tuner.key(name).to_string())
+                    .or_insert_with(|| value.clone());
             }
         }
         // An override has the last word on the settings it names, over every game: what the
@@ -1415,8 +1453,9 @@ impl Daemon {
             let Some(game) = self.active.get(key).filter(|game| !game.profile.ignore) else {
                 continue;
             };
-            let wishes = game.profile.with(&held.layer).wishes();
+            let wishes = self.tuner.keyed(game.profile.with(&held.layer).wishes());
             for name in held.layer.settings() {
+                let name = self.tuner.key(&name).to_string();
                 match wishes.get(&name) {
                     Some(value) => wanted.insert(name, value.clone()),
                     None => wanted.remove(&name),
@@ -1441,19 +1480,34 @@ impl Daemon {
             .map(|(_, game)| game)
             .collect();
         others.sort_by_key(|game| game.seq);
+        let wishes = |game: &ActiveGame| self.tuner.keyed(game.profile.wishes());
         game.profile
             .wishes()
             .into_iter()
             .filter(|(name, _)| name != knobs::SCHED_EXT)
             .filter_map(|(name, value)| {
-                let winner = wanted.get(&name).filter(|winner| **winner != value)?;
+                let key = self.tuner.key(&name);
+                let winner = wanted.get(key).filter(|winner| **winner != value)?;
                 let other = others
                     .iter()
-                    .find(|other| other.profile.wishes().get(&name) == Some(winner))?;
+                    .find(|other| wishes(other).get(key) == Some(winner))?;
                 let remark = format!("{winner} of {} wins", other.label);
                 Some((name, remark))
             })
             .collect()
+    }
+
+    /// The name of the file the free setting `name` leads to, where another name of the
+    /// configuration leads to it as well; else `name` (see [`Tuner::set_free`]).
+    pub fn free_file(&self, name: &str) -> String {
+        self.tuner.key(name).to_string()
+    }
+
+    /// The free settings of the configuration that cannot be used on this machine, with why
+    /// (see [`Knob::unavailable`]): asked of the service itself, so that what only shows
+    /// there - its namespaces, its capabilities - is said before a game wants the setting.
+    pub fn free_unavailable(&mut self) -> BTreeMap<String, String> {
+        self.tuner.free_unavailable()
     }
 
     /// Name and current value of each free setting the daemon looks after; None where the
@@ -2574,6 +2628,119 @@ mod tests {
         assert!(!f.daemon.status().settings.contains_key(THP));
     }
 
+    /// Two games, each with its own way to the scheduler of one disk.
+    const SAME_FILE: &str = r#"
+        grace = 0
+        min_uid = 0
+        [default]
+        x3d_mode = "keep"
+        disable_split_lock = false
+        power_profile = "keep"
+        [games."first.exe".sysfs]
+        "/sys/block/sda/queue/scheduler" = "none"
+        [games."second.exe".sysfs]
+        "/sys/class/block/sda/queue/scheduler" = "kyber"
+    "#;
+    const SCHEDULER: &str = "/sys/devices/pci0/block/sda/queue/scheduler";
+
+    impl Fixture {
+        /// `with_free`, and a disk whose scheduler is reached by `/sys/block` and
+        /// `/sys/class/block` as well as by its device.
+        fn with_disk(config: &str) -> Fixture {
+            let mut f = Fixture::with_free(config);
+            let sys = f.dir.path().join("free/sys");
+            let queue = sys.join(&SCHEDULER[5..]).parent().unwrap().to_path_buf();
+            fs::create_dir_all(&queue).unwrap();
+            fs::write(queue.join("scheduler"), "[mq-deadline] kyber none\n").unwrap();
+            fs::create_dir_all(sys.join("block")).unwrap();
+            fs::create_dir_all(sys.join("class/block")).unwrap();
+            std::os::unix::fs::symlink("../devices/pci0/block/sda", sys.join("block/sda")).unwrap();
+            std::os::unix::fs::symlink("../../devices/pci0/block/sda", sys.join("class/block/sda"))
+                .unwrap();
+            // the files came after the start: as a reload would see them
+            f.daemon.set_config(Config::parse(config).unwrap());
+            f
+        }
+
+        fn scheduler(&self) -> String {
+            let file = self.dir.path().join("free/sys").join(&SCHEDULER[5..]);
+            crate::free::shown(&fs::read_to_string(file).unwrap())
+        }
+
+        /// The settings the daemon left a value to put back for, by name.
+        fn to_restore(&self) -> Vec<String> {
+            // the file goes once nothing is left to put back
+            let Ok(text) = fs::read_to_string(self.dir.path().join("restore.json")) else {
+                return Vec::new();
+            };
+            let left: BTreeMap<String, serde_json::Value> = serde_json::from_str(&text).unwrap();
+            left.into_keys().collect()
+        }
+    }
+
+    #[test]
+    fn names_that_lead_to_one_file_are_one_setting_and_the_first_game_keeps_it() {
+        let mut f = Fixture::with_disk(SAME_FILE);
+        fake_proc(&f.proc(), 500, &[r"C:\first.exe"]);
+        f.tick_at(0);
+        assert_eq!(f.scheduler(), "none");
+        fake_proc(&f.proc(), 501, &[r"C:\second.exe"]);
+        f.tick_at(1);
+        assert_eq!(f.scheduler(), "none", "the first game keeps the file");
+        // one setting, by the file's own name, with the value from before the first game
+        let status = f.daemon.status();
+        assert_eq!(
+            status.settings[SCHEDULER].restore.as_deref(),
+            Some("mq-deadline")
+        );
+        assert!(!status
+            .settings
+            .contains_key("/sys/block/sda/queue/scheduler"));
+        assert!(!status
+            .settings
+            .contains_key("/sys/class/block/sda/queue/scheduler"));
+        assert_eq!(f.to_restore(), [SCHEDULER]);
+        // the second game says why its value is not there
+        let outdone = f.daemon.outdone("second.exe");
+        let remark = &outdone["/sys/class/block/sda/queue/scheduler"];
+        assert!(
+            remark.starts_with("none of ") && remark.ends_with(" wins"),
+            "{remark}"
+        );
+
+        end_proc(&f.proc(), 500);
+        f.tick_at(2);
+        assert_eq!(f.scheduler(), "kyber");
+        assert_eq!(
+            f.daemon.status().settings[SCHEDULER].restore.as_deref(),
+            Some("mq-deadline"),
+            "still the value from before any game"
+        );
+        end_proc(&f.proc(), 501);
+        f.tick_at(3);
+        assert_eq!(f.scheduler(), "mq-deadline");
+        assert!(f.to_restore().is_empty());
+    }
+
+    #[test]
+    fn a_killed_daemon_puts_a_file_back_once_whatever_name_set_it() {
+        let mut f = Fixture::with_disk(SAME_FILE);
+        fake_proc(&f.proc(), 501, &[r"C:\second.exe"]);
+        f.tick_at(0);
+        fake_proc(&f.proc(), 500, &[r"C:\first.exe"]);
+        f.tick_at(1);
+        assert_eq!(f.scheduler(), "kyber");
+        assert_eq!(f.to_restore(), [SCHEDULER]);
+        // kill -9; both games end meanwhile
+        end_proc(&f.proc(), 500);
+        end_proc(&f.proc(), 501);
+        f.daemon = start_daemon(f.dir.path(), SAME_FILE, f.start + Duration::from_secs(5));
+        assert_eq!(f.scheduler(), "mq-deadline");
+        f.tick_at(6);
+        assert_eq!(f.scheduler(), "mq-deadline");
+        assert!(f.to_restore().is_empty());
+    }
+
     #[test]
     fn a_free_setting_whose_file_cannot_be_written_is_not_available_here() {
         use std::os::unix::fs::PermissionsExt;
@@ -3166,6 +3333,49 @@ mod tests {
         f.daemon.shutdown();
         assert_eq!(f.settings(), triple(IDLE.0, IDLE.1, IDLE.2));
         assert!(!f.dir.path().join("status.json").exists());
+    }
+
+    #[test]
+    fn an_app_steam_calls_a_tool_changes_nothing() {
+        let mut f = Fixture::new(CONFIG);
+        let cache = f.dir.path().join("home/.local/share/Steam/appcache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(
+            cache.join("appinfo.vdf"),
+            crate::steamapps::fixture::single(41, &[(250820, Some("Tool")), (1, Some("Game"))]),
+        )
+        .unwrap();
+        let home = f.dir.path().join("home");
+        f.daemon
+            .set_steam_apps(SteamApps::with_homes(move |_| Some(home.clone())));
+        // SteamVR, started by Steam like a game
+        fake_proc(
+            &f.proc(),
+            500,
+            &[
+                "/steam/reaper",
+                "SteamLaunch",
+                "AppId=250820",
+                "--",
+                "vrstartup.sh",
+            ],
+        );
+        f.tick_at(0);
+        assert!(f.daemon.active_keys().is_empty());
+        assert_eq!(f.settings(), triple(IDLE.0, IDLE.1, IDLE.2));
+        // a game beside it is a game
+        fake_proc(
+            &f.proc(),
+            501,
+            &["/steam/reaper", "SteamLaunch", "AppId=1", "--", "game"],
+        );
+        f.tick_at(3);
+        assert_eq!(f.daemon.active_keys(), ["1"]);
+        // a game profile for the tool makes it a game, from the next look on
+        f.daemon
+            .set_config(Config::parse(&format!("{CONFIG}\n[games.250820]")).unwrap());
+        f.tick_at(6);
+        assert_eq!(f.daemon.active_keys(), ["1", "250820"]);
     }
 
     #[test]

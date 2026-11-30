@@ -169,13 +169,13 @@ in
 
         # --- Least privilege -------------------------------------------------------------
         # The daemon stays root: it reads /proc/<pid>/environ of the players' processes and
-        # Steam's app manifest in their homes, and writes root-owned files in /sys and
-        # /proc/sys. Everything else root could do is taken away below. docs/service.md,
+        # Steam's app manifest and app info cache in their homes, and writes root-owned files
+        # in /sys and /proc/sys. Everything else root could do is taken away below. docs/service.md,
         # "What the service is allowed to do", gives the reason for every line and for every
         # option that is deliberately not set.
 
         # Of root's capabilities three are left: reading files regardless of their owner (the
-        # manifest in a home that is 0700, environ files that are 0400), reading the
+        # manifest and app info cache in a home that is 0700, environ files that are 0400), reading the
         # environment of another user's process, and setting the priorities and cores of
         # another user's threads (nice, io_priority, pin_cores). Writing sysfs and sysctl
         # needs none: the files belong to root. Changing user is systemd's job

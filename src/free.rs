@@ -344,6 +344,9 @@ pub struct FreeKnob {
     /// A sysctl that belongs to a namespace (`net.*` to the network namespace): `/proc` and
     /// the namespace, so that a write that would not reach the system is refused.
     namespace: Option<(PathBuf, &'static str)>,
+    /// What the kernel answered when the service tried the sysctl with a write of no bytes
+    /// ([`kernel_refuses`]): None until it was tried, which happens once per knob.
+    tried: Option<Option<String>>,
 }
 
 /// Sysctls that exist once per namespace rather than once per system, by the start of their
@@ -383,6 +386,155 @@ fn other_namespace(proc: &Path, ns: &str) -> Option<String> {
     })
 }
 
+/// Sysctls whose handler in the kernel asks for a capability before it takes a write, with
+/// that capability and where the kernel asks (Linux 7.3.6). Root alone is not enough for them,
+/// and the service keeps only the capabilities of [`SERVICE_CAPABILITIES`].
+///
+/// Found by the handlers of `struct ctl_table` that call `capable()` or one of its kin
+/// (`grep` for `int write` handlers with `capable(` in their body), and the tables that use
+/// them. Sysctls of `net.*` are left out: the service has a network namespace of its own,
+/// which [`NAMESPACED`] covers already.
+const CAPABLE: [(&str, &str, &str); 15] = [
+    (
+        "kernel.apparmor_display_secid_mode",
+        "CAP_MAC_ADMIN",
+        "security/apparmor/lsm.c:2443",
+    ),
+    (
+        "kernel.apparmor_restrict_unprivileged_unconfined",
+        "CAP_MAC_ADMIN",
+        "security/apparmor/lsm.c:2443",
+    ),
+    (
+        "kernel.bpf_stats_enabled",
+        "CAP_SYS_ADMIN",
+        "kernel/bpf/syscall.c:6719",
+    ),
+    (
+        "kernel.dmesg_restrict",
+        "CAP_SYS_ADMIN",
+        "kernel/printk/sysctl.c:16",
+    ),
+    (
+        "kernel.kptr_restrict",
+        "CAP_SYS_ADMIN",
+        "kernel/printk/sysctl.c:16",
+    ),
+    (
+        "kernel.ns_last_pid",
+        "CAP_CHECKPOINT_RESTORE",
+        "kernel/pid_namespace.c:294",
+    ),
+    (
+        "kernel.numa_balancing",
+        "CAP_SYS_ADMIN",
+        "kernel/sched/core.c:4687",
+    ),
+    (
+        "kernel.sched_energy_aware",
+        "CAP_SYS_ADMIN",
+        "kernel/sched/topology.c:280",
+    ),
+    (
+        "kernel.sched_schedstats",
+        "CAP_SYS_ADMIN",
+        "kernel/sched/core.c:4756",
+    ),
+    ("kernel.tainted", "CAP_SYS_ADMIN", "kernel/panic.c:103"),
+    (
+        "kernel.task_delayacct",
+        "CAP_SYS_ADMIN",
+        "kernel/delayacct.c:65",
+    ),
+    (
+        "kernel.unprivileged_bpf_disabled",
+        "CAP_SYS_ADMIN",
+        "kernel/bpf/syscall.c:6747",
+    ),
+    (
+        "kernel.unprivileged_userns_apparmor_policy",
+        "CAP_MAC_ADMIN",
+        "security/apparmor/lsm.c:2443",
+    ),
+    (
+        "kernel.yama.ptrace_scope",
+        "CAP_SYS_PTRACE",
+        "security/yama/yama_lsm.c:437",
+    ),
+    (
+        "vm.mmap_min_addr",
+        "CAP_SYS_RAWIO",
+        "security/min_addr.c:35",
+    ),
+];
+
+/// The capabilities the service keeps (`CapabilityBoundingSet=` of `data/gamecore.service`
+/// and of the NixOS module).
+pub const SERVICE_CAPABILITIES: [&str; 3] =
+    ["CAP_DAC_READ_SEARCH", "CAP_SYS_PTRACE", "CAP_SYS_NICE"];
+
+/// The capability the kernel asks for before it takes a write of the sysctl `name`, where
+/// GameCore knows one ([`CAPABLE`]).
+pub fn capability(name: &str) -> Option<&'static str> {
+    (Kind::of(name)? == Kind::Sysctl).then_some(())?;
+    let name = sysctl_name(name).ok()?;
+    CAPABLE
+        .iter()
+        .find(|(known, _, _)| *known == name)
+        .map(|(_, capability, _)| *capability)
+}
+
+/// Why the service could not write the sysctl `name` for want of a capability.
+fn without_capability(capability: &str) -> String {
+    format!("not available here: needs {capability}, which the service does not have")
+}
+
+/// Why the service as it is packaged cannot write `name`, for `gamecore check` and
+/// `gamecore hardware`, which run outside the service and cannot try: a sysctl whose handler
+/// asks for a capability the service does not keep.
+pub fn packaged_without(name: &str) -> Option<String> {
+    let capability = capability(name)?;
+    (!SERVICE_CAPABILITIES.contains(&capability)).then(|| without_capability(capability))
+}
+
+/// Does the kernel take a write of the sysctl at `path` from this process? A write of no
+/// bytes asks without changing anything: procfs hands it to the sysctl's handler as any write
+/// (`proc_sys_call_handler` in fs/proc/proc_sysctl.c has no shortcut for it, nor `vfs_write`),
+/// the handlers that want a capability ask for it first (`if (write && !capable(...))`), and
+/// the parsers (`proc_dointvec` and its kin) take nothing from an empty buffer. No value is
+/// read and written back, so nothing that changes the value meanwhile is undone.
+///
+/// Only a file that can be read is tried: a sysctl that can only be written (`drop_caches`,
+/// `compact_memory`) is an action rather than a setting, and its handler acts on any write.
+/// Some handlers of settings act on any write as well, after the value is parsed
+/// (`vm.compaction_proactiveness` wakes kcompactd when it is not 0, mm/compaction.c:2984), so
+/// each sysctl is tried once per knob, not every time it is asked about.
+fn kernel_refuses(path: &Path, name: &str) -> Option<String> {
+    use std::os::unix::io::AsRawFd;
+    let mode = fs::metadata(path).ok()?.permissions().mode();
+    if mode & 0o400 == 0 {
+        return None;
+    }
+    let file = OpenOptions::new().write(true).open(path).ok()?;
+    // SAFETY: a write of no bytes from a valid pointer to an open file.
+    let written = unsafe { libc::write(file.as_raw_fd(), [0u8; 1].as_ptr().cast(), 0) };
+    if written >= 0 {
+        return None;
+    }
+    refused_write(&io::Error::last_os_error(), name)
+}
+
+/// What a refused write of the sysctl `name` says: a kernel that answers EPERM to root wants
+/// a capability. Any other error is left to the write itself.
+fn refused_write(error: &io::Error, name: &str) -> Option<String> {
+    (error.raw_os_error() == Some(libc::EPERM)).then(|| match capability(name) {
+        Some(capability) => without_capability(capability),
+        None => "not available here: the kernel does not let GameCore write it (it asks for \
+                 a capability the service does not have)"
+            .to_string(),
+    })
+}
+
 /// The knob of a free setting by its name, below the trees of `roots`. None: the name is no
 /// valid name of a free setting.
 pub fn knob_under(name: &str, roots: &Roots) -> Option<FreeKnob> {
@@ -396,6 +548,7 @@ pub fn knob_under(name: &str, roots: &Roots) -> Option<FreeKnob> {
                 root: roots.sys.clone(),
                 shown_root: "/sys",
                 namespace: None,
+                tried: None,
             })
         }
         Kind::Sysctl => {
@@ -413,9 +566,18 @@ pub fn knob_under(name: &str, roots: &Roots) -> Option<FreeKnob> {
                 root,
                 shown_root: "/proc/sys",
                 namespace,
+                tried: None,
             })
         }
     }
+}
+
+/// The name of the file the free setting `name` leads to below the trees of `roots`, once
+/// symbolic links are followed (`/sys/block/sda/queue/scheduler` leads to
+/// `/sys/devices/.../block/sda/queue/scheduler`). None where it leads to no file.
+pub fn file_name(name: &str, roots: &Roots) -> Option<String> {
+    let mut knob = knob_under(name, roots)?;
+    knob.same_file()
 }
 
 /// The knob of a free setting on this machine.
@@ -503,7 +665,8 @@ impl FreeKnob {
         Ok(real)
     }
 
-    /// Why the setting cannot be used here, in words; None where it can.
+    /// Why the setting cannot be used here, in words; None where it can. What only shows
+    /// inside the service - its namespaces, its capabilities - is left to [`Knob::unavailable`].
     pub fn trouble(&mut self) -> Option<String> {
         if fs::symlink_metadata(&self.path).is_err() {
             return Some("there is no such file here".to_string());
@@ -512,6 +675,55 @@ impl FreeKnob {
             Err(error) => Some(error),
             Ok(path) => not_writable(&path),
         }
+    }
+
+    /// Why the file at `path`, which is there and below its root, cannot be written by the
+    /// service: no write permission, a namespace of its own, a capability the kernel asks for.
+    fn hindrance(&mut self, path: &Path) -> Option<String> {
+        if let Some(why) = not_writable(path) {
+            return Some(why);
+        }
+        if let Some(why) = self
+            .namespace
+            .as_ref()
+            .and_then(|(proc, ns)| other_namespace(proc, ns))
+        {
+            return Some(why);
+        }
+        // the kernel's own checks matter for root alone: nobody else gets that far. Tried
+        // once: the answer does not change while the service runs, and a handler that acts
+        // on any write should act no more often than a write of the value would make it.
+        if self.shown_root == "/proc/sys" && as_root() {
+            if self.tried.is_none() {
+                self.tried = Some(kernel_refuses(path, &self.name()));
+            }
+            return self.tried.clone().flatten();
+        }
+        None
+    }
+
+    /// The name of this setting, as a profile writes it.
+    fn name(&self) -> String {
+        self.name_of(&self.path, &self.root).unwrap_or_default()
+    }
+
+    /// The name of the file at `path` below `root` (both as the machine has them), in the
+    /// spelling of this kind of setting.
+    fn name_of(&self, path: &Path, root: &Path) -> Option<String> {
+        let rest = path.strip_prefix(root).ok()?;
+        let parts: Vec<String> = rest
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        Some(if self.shown_root == "/proc/sys" {
+            parts
+                .iter()
+                .map(|part| part.replace('.', "/"))
+                .collect::<Vec<_>>()
+                .join(".")
+        } else {
+            format!("{}/{}", self.shown_root, parts.join("/"))
+        })
     }
 }
 
@@ -546,17 +758,26 @@ impl Knob for FreeKnob {
             Err(_) if !as_root() => {}
             Err(error) => return Err(error.to_string()),
         }
-        if let Some(why) = not_writable(&path) {
-            return Err(why);
+        match self.hindrance(&path) {
+            Some(why) => Err(why),
+            None => Ok(()),
         }
-        if let Some(why) = self
-            .namespace
-            .as_ref()
-            .and_then(|(proc, ns)| other_namespace(proc, ns))
-        {
-            return Err(why);
+    }
+
+    fn unavailable(&mut self) -> Option<String> {
+        if let Some(trouble) = self.trouble() {
+            return Some(trouble);
         }
-        Ok(())
+        self.hindrance(&self.resolve().ok()?)
+    }
+
+    /// The name of the file the name leads to once symbolic links are followed: below `/sys`
+    /// many paths lead to one file (`/sys/block/sda/...` and `/sys/class/block/sda/...` to
+    /// `/sys/devices/.../sda/...`).
+    fn same_file(&mut self) -> Option<String> {
+        let real = self.resolve().ok()?;
+        let root = fs::canonicalize(&self.root).ok()?;
+        self.name_of(&real, &root)
     }
 }
 
@@ -801,6 +1022,80 @@ mod tests {
         let mut alias = knob_under("/sys/kernel/mode", &roots).unwrap();
         assert!(alias.offers("cache").unwrap_err().contains("'x3d_mode'"));
         assert!(alias.write("cache").is_err());
+    }
+
+    #[test]
+    fn names_that_lead_to_one_file_have_the_files_own_name() {
+        let (_dir, roots) = tree();
+        let queue = roots.sys.join("devices/pci0/block/sda/queue");
+        fs::create_dir_all(&queue).unwrap();
+        fs::write(queue.join("scheduler"), "[mq-deadline] kyber none\n").unwrap();
+        fs::create_dir_all(roots.sys.join("block")).unwrap();
+        fs::create_dir_all(roots.sys.join("class/block")).unwrap();
+        std::os::unix::fs::symlink("../devices/pci0/block/sda", roots.sys.join("block/sda"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            "../../devices/pci0/block/sda",
+            roots.sys.join("class/block/sda"),
+        )
+        .unwrap();
+        let file = "/sys/devices/pci0/block/sda/queue/scheduler";
+        for name in [
+            "/sys/block/sda/queue/scheduler",
+            "/sys/class/block/sda/queue/scheduler",
+            file,
+        ] {
+            assert_eq!(file_name(name, &roots).as_deref(), Some(file), "{name}");
+        }
+        // a sysctl by its dotted name, a dot of the file name as '/'
+        fs::write(
+            roots.proc.join("sys/net/ipv4/conf/eth0.100/forwarding"),
+            "0",
+        )
+        .unwrap();
+        let sysctl = "net.ipv4.conf.eth0/100.forwarding";
+        assert_eq!(file_name(sysctl, &roots).as_deref(), Some(sysctl));
+        // no file, no name
+        assert_eq!(file_name("/sys/block/sdb/queue/scheduler", &roots), None);
+    }
+
+    #[test]
+    fn a_sysctl_that_asks_for_a_capability_the_service_lacks_is_named_with_it() {
+        assert_eq!(capability("kernel.numa_balancing"), Some("CAP_SYS_ADMIN"));
+        assert_eq!(capability("vm.mmap_min_addr"), Some("CAP_SYS_RAWIO"));
+        assert_eq!(capability("vm.swappiness"), None);
+        assert_eq!(capability("/sys/kernel/mm/ksm/run"), None);
+        assert_eq!(
+            packaged_without("kernel.sched_schedstats").as_deref(),
+            Some("not available here: needs CAP_SYS_ADMIN, which the service does not have")
+        );
+        // the service keeps CAP_SYS_PTRACE: Yama's setting is no matter of capabilities
+        assert_eq!(packaged_without("kernel.yama.ptrace_scope"), None);
+        assert_eq!(packaged_without("vm.compaction_proactiveness"), None);
+
+        // what the service learns from its own try
+        let eperm = io::Error::from_raw_os_error(libc::EPERM);
+        assert_eq!(
+            refused_write(&eperm, "kernel.numa_balancing").as_deref(),
+            Some("not available here: needs CAP_SYS_ADMIN, which the service does not have")
+        );
+        assert!(refused_write(&eperm, "kernel.something_new")
+            .unwrap()
+            .contains("asks for a capability the service does not have"));
+        let eacces = io::Error::from_raw_os_error(libc::EACCES);
+        assert_eq!(refused_write(&eacces, "kernel.numa_balancing"), None);
+    }
+
+    #[test]
+    fn a_readable_sysctl_is_tried_with_a_write_of_nothing_that_leaves_it_alone() {
+        let (_dir, roots) = tree();
+        let file = roots.proc.join("sys/vm/compaction_proactiveness");
+        fs::write(&file, "20\n").unwrap();
+        assert_eq!(kernel_refuses(&file, "vm.compaction_proactiveness"), None);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "20\n");
+        // a sysctl that can only be written is an action: never tried
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o200)).unwrap();
+        assert_eq!(kernel_refuses(&file, "vm.compaction_proactiveness"), None);
     }
 
     #[test]

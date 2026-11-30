@@ -6,15 +6,15 @@
 # Run from the top of the source tree, e.g. in debian:13 after setup-debian.sh test.
 set -eu
 
-# Both ways a build can be made: as released (no features), and with the A/B measurement, which
-# is built in only with the feature `measure` (planned for 0.1.0-beta.2).
+# Both ways a build can be made: as released (default features, the A/B measurement among them),
+# and without the feature `measure` (`--no-default-features`), which leaves the measurement out.
 echo "== daemon"
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
-echo "== daemon, feature measure"
-cargo clippy --all-targets --locked --features measure -- -D warnings
-cargo test --locked --features measure
+echo "== daemon, without the feature measure"
+cargo clippy --all-targets --locked --no-default-features -- -D warnings
+cargo test --locked --no-default-features
 
 echo "== window"
 (
@@ -22,9 +22,9 @@ echo "== window"
     cargo fmt --check
     cargo clippy --all-targets --locked -- -D warnings
     cargo test --locked
-    echo "== window, feature measure"
-    cargo clippy --all-targets --locked --features measure -- -D warnings
-    cargo test --locked --features measure
+    echo "== window, without the feature measure"
+    cargo clippy --all-targets --locked --no-default-features -- -D warnings
+    cargo test --locked --no-default-features
 )
 
 echo "== versions"

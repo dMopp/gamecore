@@ -41,6 +41,17 @@ pub trait Knob {
     fn offers(&mut self, _value: &str) -> Result<(), String> {
         Ok(())
     }
+    /// Why the setting cannot be used on this machine whatever the value, in words; None
+    /// where it can. Asked to say so before a game wants it (`gamecore hardware`, the window);
+    /// `offers` says the same when a value is to be written.
+    fn unavailable(&mut self) -> Option<String> {
+        None
+    }
+    /// The file this knob writes, by a name of the same kind, where other names may lead to
+    /// the same file (symbolic links below `/sys`). None: there is no other way to it.
+    fn same_file(&mut self) -> Option<String> {
+        None
+    }
     /// The configuration lists the setting in `force_settings`: a knob that judges by a
     /// detection of its own (whether a program is installed) takes the value anyway.
     fn set_forced(&mut self, _forced: bool) {}
@@ -886,8 +897,11 @@ pub struct Tuner {
     knobs: Vec<(String, Box<dyn Knob>)>,
     /// How many of `knobs`, from the start, are the built-in ones; the others are free.
     fixed: usize,
-    /// The free settings the configuration names (`set_free`).
+    /// The free settings the configuration names (`set_free`), by the name of their knob.
     free: BTreeSet<String>,
+    /// Names of free settings that lead to the same file as another name the configuration
+    /// uses, with the name of their common knob: the file's own name (`set_free`).
+    alias: BTreeMap<String, String>,
     make: MakeKnob,
     state_file: Option<PathBuf>,
     dry_run: bool,
@@ -927,6 +941,7 @@ impl Tuner {
             fixed: knobs.len(),
             knobs,
             free: BTreeSet::new(),
+            alias: BTreeMap::new(),
             make: Box::new(crate::free::knob),
             state_file,
             dry_run,
@@ -951,12 +966,70 @@ impl Tuner {
     /// The free settings the configuration names now. A knob is made for each that has none;
     /// one that is not named any more goes once nothing of it is left to put back, which
     /// is at the next `apply` for one that is set at this moment.
+    ///
+    /// Names that lead to the same file (symbolic links below `/sys`) share one knob, named
+    /// after the file itself, so that one value is remembered and put back for the file, and
+    /// the game that started first has its way whichever name it used. A name no other leads
+    /// along with keeps a knob of its own name.
     pub fn set_free(&mut self, names: BTreeSet<String>) {
+        let mut files: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for name in &names {
-            self.knob(name);
+            let file = self
+                .knob(name)
+                .and_then(|index| self.knobs[index].1.same_file())
+                .unwrap_or_else(|| name.clone());
+            files.entry(file).or_default().push(name.clone());
         }
-        self.free = names;
+        self.alias.clear();
+        let mut keys = BTreeSet::new();
+        for (file, group) in files {
+            if let [name] = group.as_slice() {
+                keys.insert(name.clone());
+                continue;
+            }
+            for name in group.into_iter().filter(|name| *name != file) {
+                self.alias.insert(name, file.clone());
+            }
+            self.knob(&file);
+            keys.insert(file);
+        }
+        self.free = keys;
         self.prune();
+    }
+
+    /// The name of the knob for the setting `name`: the file's own name for a free setting
+    /// that shares its file with another name ([`Tuner::set_free`]), else `name`.
+    pub fn key<'a>(&'a self, name: &'a str) -> &'a str {
+        self.alias.get(name).map_or(name, String::as_str)
+    }
+
+    /// `wishes` by the names of their knobs. Where two names of one profile lead to the same
+    /// file, the first by name has its way (the configuration refuses such a profile, but a
+    /// file can change under a running daemon).
+    pub fn keyed(&self, wishes: BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mut keyed = BTreeMap::new();
+        for (name, value) in wishes {
+            keyed.entry(self.key(&name).to_string()).or_insert(value);
+        }
+        keyed
+    }
+
+    /// Per free setting the configuration names, why it cannot be used on this machine;
+    /// settings that can be used are left out. By the names the configuration uses.
+    pub fn free_unavailable(&mut self) -> BTreeMap<String, String> {
+        let mut names: Vec<String> = self.free.iter().cloned().collect();
+        names.extend(self.alias.keys().cloned());
+        let mut unavailable = BTreeMap::new();
+        for name in names {
+            let key = self.key(&name).to_string();
+            let Some(index) = self.knob(&key) else {
+                continue;
+            };
+            if let Some(why) = self.knobs[index].1.unavailable() {
+                unavailable.insert(name, why);
+            }
+        }
+        unavailable
     }
 
     /// The index of the knob called `name`, made first for a free setting that has none yet.
@@ -1004,7 +1077,7 @@ impl Tuner {
     /// and what it writes for a wish it takes another value for: a game that is about to
     /// start asks for them, and what is said about it should already know (`not_written`).
     pub fn probe(&mut self, wishes: &BTreeMap<String, String>) {
-        for (name, value) in wishes {
+        for (name, value) in &self.keyed(wishes.clone()) {
             if self.left_alone.contains(name) {
                 continue;
             }
@@ -1036,7 +1109,9 @@ impl Tuner {
     pub fn not_written(&self, wishes: &BTreeMap<String, String>) -> BTreeMap<String, String> {
         wishes
             .iter()
-            .filter_map(|(name, value)| {
+            .filter_map(|(asked, value)| {
+                // said by the name asked for, looked up by the name of its knob
+                let name = &self.key(asked).to_string();
                 // the machine lacking it comes before a refusal: a knob may refuse a value
                 // for that very reason, and the line should read the same before and after
                 let why = if self.left_alone.contains(name) {
@@ -1064,7 +1139,7 @@ impl Tuner {
                         format!("not set here: {}", skipped.reason)
                     }
                 };
-                Some((name.clone(), why))
+                Some((asked.clone(), why))
             })
             .collect()
     }

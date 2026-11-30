@@ -15,6 +15,9 @@ gamecore hardware [--json] [--config FILE] [--root DIR]
 gamecore advice [--json] [--all] [--root DIR]
                                            what else could be set up for games here
 gamecore advice hide|unhide ID             do not show a tip, or show it again
+gamecore measure [--game KEY] [--rounds N] [--settle S] [--duration S] [--log FILE] [--delay S] [--json] SETTING [A B]
+                                           switch a setting of the running game back and forth
+                                           and compare MangoHud's frame times
 gamecore call [--socket PATH] [--follow] METHOD [PARAMS]
                                            ask the running daemon through its socket
 ```
@@ -124,6 +127,11 @@ only reads and changes nothing; run it as the user who plays, since some tips ar
 user. `hide ID` and `unhide ID` hide a hint and bring it back, `--all` shows the hidden ones
 too, `--json` prints everything, and `--root DIR` reads another tree, such as one from
 [`tests/fixtures/advice`](../tests/fixtures/advice).
+
+## `gamecore measure`
+
+Switches one setting of the running game back and forth and compares the frame times
+MangoHud logs; it has a page of its own: [Measuring a setting](measuring.md).
 
 ## `gamecore call`
 

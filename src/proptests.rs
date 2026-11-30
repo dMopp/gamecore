@@ -11,6 +11,7 @@ use crate::config::{
 };
 use crate::profile::{self, Layer, Origin, RegexProfile, RegexProfiles, Target};
 use crate::scanner::{self, Proc};
+use crate::steamapps;
 
 // ---------------------------------------------------------------------------------------------
 // generators
@@ -368,6 +369,7 @@ fn config_line() -> impl Strategy<Value = String> {
         Just("grace"),
         Just("min_uid"),
         Just("detect_steam"),
+        Just("steam_non_games"),
         Just("name"),
         Just("pattern"),
         Just("target"),
@@ -679,7 +681,13 @@ proptest! {
         }
         let config = Config::parse(&text).unwrap();
         let proc = Proc { pid: 1, uid: 1000, argv: vec![r"C:\Game.exe".to_string()] };
-        let hit = scanner::classify(&proc, &config.process_names(), &config.steam_ids(), &config);
+        let hit = scanner::classify(
+            &proc,
+            &config.process_names(),
+            &config.steam_ids(),
+            &config,
+            &crate::steamapps::SteamApps::none(),
+        );
 
         let expected = match (game_ignore, matches) {
             // listed: a game unless the game profile itself says ignore
@@ -811,7 +819,13 @@ proptest! {
         let proc = Proc { pid: 1, uid: 1000, argv };
         if !proc.argv.is_empty() {
             let hit =
-                scanner::classify(&proc, &config.process_names(), &config.steam_ids(), &config);
+                scanner::classify(
+                    &proc,
+                    &config.process_names(),
+                    &config.steam_ids(),
+                    &config,
+                    &crate::steamapps::SteamApps::none(),
+                );
             if let Some(hit) = hit {
                 let _ = config.resolve(&hit.key, hit.regex);
             }
@@ -874,7 +888,13 @@ fn a_scan_with_very_many_profiles_stays_fast() {
     let names = config.process_names();
     let steam_ids = config.steam_ids();
     let scanning = Instant::now();
-    let found = scanner::detect(&procs, &names, &steam_ids, &config);
+    let found = scanner::detect(
+        &procs,
+        &names,
+        &steam_ids,
+        &config,
+        &crate::steamapps::SteamApps::none(),
+    );
     let scanning = scanning.elapsed();
     // 20 processes of each kind, two per game
     for kind in ["listed-", "game-"] {
@@ -1011,5 +1031,96 @@ proptest! {
         let back = ProfileSet::parse(&text);
         prop_assert!(back.is_ok(), "{:?}\n{}", back.err(), text);
         prop_assert_eq!(back.unwrap().to_toml(), text);
+    }
+}
+
+/// One app of a made-up app info cache: AppId and the type Steam gives it.
+fn steam_app() -> impl Strategy<Value = (u32, Option<&'static str>)> {
+    (
+        1u32..5_000_000,
+        prop_oneof![
+            Just(Some("Game")),
+            Just(Some("game")),
+            Just(Some("Application")),
+            Just(Some("Tool")),
+            Just(Some("Demo")),
+            Just(Some("Config")),
+            Just(Some("DLC")),
+            Just(None),
+        ],
+    )
+}
+
+proptest! {
+    /// Whatever lies in the place of Steam's app info cache, reading it ends without a panic.
+    #[test]
+    fn any_bytes_as_an_app_info_cache_are_read_without_a_panic(
+        bytes in proptest::collection::vec(any::<u8>(), 0..512),
+        version in 39u8..=42,
+    ) {
+        // with the right magic number, so that the reading gets past the first check
+        let mut magic = bytes.clone();
+        if magic.len() >= 4 {
+            magic[..4].copy_from_slice(&(0x0756_4400u32 | u32::from(version)).to_le_bytes());
+        }
+        for data in [&bytes, &magic] {
+            let _ = steamapps::parse(data);
+            let _ = steamapps::parse_shard(data);
+        }
+    }
+
+    /// Every version reads back what was written, whatever the apps.
+    #[test]
+    fn every_version_of_the_cache_reads_back_its_apps(
+        apps in proptest::collection::btree_map(1u32..5_000_000, steam_app().prop_map(|a| a.1), 0..40),
+        version in 39u8..=41,
+    ) {
+        let apps: Vec<(u32, Option<&str>)> = apps.into_iter().collect();
+        let table = steamapps::parse(&steamapps::fixture::single(version, &apps)).unwrap();
+        let flags: Vec<(u32, u32)> = apps
+            .iter()
+            .map(|(appid, kind)| {
+                let flag = match kind {
+                    Some("Application") => 2,
+                    Some("Tool") => 4,
+                    Some("Demo") => 8,
+                    _ => 1,
+                };
+                (*appid, flag)
+            })
+            .collect();
+        let shard = steamapps::parse_shard(&steamapps::fixture::shard(0, &flags)).unwrap();
+        for (appid, kind) in &apps {
+            let expected = match kind {
+                Some("Application") => Some(steamapps::AppType::Application),
+                Some("Tool") => Some(steamapps::AppType::Tool),
+                _ => None,
+            };
+            prop_assert_eq!(table.get(*appid), Some(expected));
+            prop_assert_eq!(shard.get(*appid), Some(expected));
+        }
+    }
+
+    /// A cache cut short or with bytes changed is read without a panic and in bounded time.
+    #[test]
+    fn a_damaged_cache_is_read_without_a_panic(
+        apps in proptest::collection::vec(steam_app(), 1..10),
+        version in 39u8..=41,
+        cut in any::<prop::sample::Index>(),
+        changes in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..8),
+    ) {
+        let mut data = steamapps::fixture::single(version, &apps);
+        for (at, byte) in changes {
+            let at = at.index(data.len());
+            data[at] = byte;
+        }
+        let shard = steamapps::fixture::shard(3, &[(1, 2), (2, 4), (3, 1)]);
+        let mut damaged_shard = shard.clone();
+        damaged_shard.truncate(cut.index(shard.len() + 1));
+        let started = Instant::now();
+        let _ = steamapps::parse(&data[..cut.index(data.len() + 1)]);
+        let _ = steamapps::parse(&data);
+        let _ = steamapps::parse_shard(&damaged_shard);
+        prop_assert!(started.elapsed().as_secs() < 1);
     }
 }

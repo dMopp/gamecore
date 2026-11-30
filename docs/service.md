@@ -124,7 +124,7 @@ x3d_mode: cache -> frequency (restored)
 ## What the service is allowed to do
 
 The daemon runs as root, because it reads the environment of the players' game processes and
-Steam's app manifest in their homes and writes root-owned files in `/sys` and `/proc/sys`.
+Steam's app manifest and app info cache in their homes and writes root-owned files in `/sys` and `/proc/sys`.
 Everything else root could do is taken away. `systemd-analyze security gamecore` rates the unit
 1.8 (OK) – 1.6 before the three calls of `@resources` for priorities and cores, which it
 weighs 0.2; with only `NoNewPrivileges=` and `ProtectSystem=full` it was 9.1 (UNSAFE). What is
@@ -132,10 +132,10 @@ left of the rating is the list under "not set" below.
 
 | Option | Value | Why |
 |---|---|---|
-| `CapabilityBoundingSet=` | `CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_SYS_NICE` | reading files regardless of owner (manifest in a `0700` home, `/proc/<pid>/environ` is `0400`), reading another user's process environment, and setting the priorities and cores of another user's threads (see below). Writing sysfs and sysctl needs none: the files belong to root and their kernel handlers check no capability |
+| `CapabilityBoundingSet=` | `CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_SYS_NICE` | reading files regardless of owner (manifest and app info cache in a `0700` home, `/proc/<pid>/environ` is `0400`), reading another user's process environment, and setting the priorities and cores of another user's threads (see below). Writing the files and sysctls of the built-in settings needs none: they belong to root and their kernel handlers check no capability (a few sysctls a free setting might name do, see below) |
 | `NoNewPrivileges=` | `true` | nothing the daemon starts gains privileges |
 | `ProtectSystem=` | `strict` | everything read-only except `/run/gamecore` (`RuntimeDirectory=`), `/var/lib/gamecore` (`StateDirectory=`, the daemon's own profiles), `/sys`, `/proc`, `/dev` |
-| `ProtectHome=` | `read-only` | the manifest is only read |
+| `ProtectHome=` | `read-only` | the manifest and the app info cache are only read |
 | `PrivateTmp=`, `PrivateDevices=` | `true` | the daemon uses neither `/tmp` nor a device besides `/dev/null` |
 | `ProtectControlGroups=`, `ProtectKernelModules=`, `ProtectKernelLogs=`, `ProtectClock=`, `ProtectHostname=` | `true` | none of it is the daemon's business |
 | `PrivateNetwork=`, `IPAddressDeny=any`, `RestrictAddressFamilies=AF_UNIX` | | no network. Unix sockets remain: the system bus (`busctl`, for power-profiles-daemon and scx_loader), systemd (`systemd-run`, readiness), user lookups, and the daemon's own socket in `/run/gamecore` |
@@ -186,9 +186,13 @@ from working, deliberately:
   change the service's copy, not the system's; GameCore sees that its namespace differs from
   that of process 1 and does not write them.
 - The capabilities: a sysctl whose kernel handler asks for `CAP_SYS_ADMIN`
-  (`kernel.kptr_restrict`, `kernel.dmesg_restrict`) fails with "Operation not permitted",
-  said once in the log. None of these is a setting for games; opening the unit for them would
-  give every free setting – and every bug – more than it needs.
+  (`kernel.numa_balancing`, `kernel.sched_schedstats`, `kernel.kptr_restrict`,
+  `kernel.dmesg_restrict`, …) or another capability the unit does not keep would fail with
+  "Operation not permitted". The service tries each sysctl with a write of no bytes, which
+  changes nothing, and marks such a setting *not available here: needs CAP_SYS_ADMIN, which
+  the service does not have* in `gamecore status`, `gamecore hardware` and the window before
+  a game wants it. Opening the unit for them would give every free setting – and every bug –
+  more than it needs: `CAP_SYS_ADMIN` is nearly root without a sandbox.
 
 Choosing free settings in the window does not widen this either: the daemon writes only files
 and values the declarative file names, whoever asks. A member of the write group can switch
@@ -202,7 +206,7 @@ Deliberately **not** set:
 | `User=`, `DynamicUser=`, `PrivateUsers=` | the daemon must be the real root: the files it writes in `/sys` and `/proc/sys` belong to root, and it reads other users' files and processes |
 | `ProtectKernelTunables=` | makes `/proc/sys` and `/sys` read-only – exactly what the daemon is there to write |
 | `ProtectProc=`, `ProcSubset=` | it must see every user's processes, and `/proc/sys` |
-| `ProtectHome=yes` / `tmpfs` | would hide the manifest; `read-only` is as far as it goes |
+| `ProtectHome=yes` / `tmpfs` | would hide the manifest and the app info cache; `read-only` is as far as it goes |
 | `CAP_SETUID`, `CAP_SETGID` | changing to the player is systemd's job (`systemd-run --uid=`). The fallback that starts a command directly only applies when `systemd-run` cannot be started; then the change of user fails and the command does not run – never as root |
 | `UMask=0077` | `status.json` is meant to be readable by everyone (`gamecore status`); the one private file, `games.json`, is created `0600` explicitly |
 | `RootDirectory=`, `RootImage=` | the daemon works on the host's `/proc`, `/sys`, homes and bus |
@@ -238,6 +242,10 @@ recorded when the client connected (`SO_PEERCRED`, `SO_PEERGROUPS`).
 - **Whoever may edit `/etc/gamecore/config.toml`** decides everything, as with any
   configuration file of a system service – free settings included, which have the daemon
   write files below `/sys` and `/proc/sys`. They exist in that file only.
+- **A measurement** ([`gamecore measure`](measuring.md)) needs the same right: it switches
+  settings of a running game through the socket, for as long as its connection stays open,
+  and only to values a profile could have (free settings: values the declarative file gives
+  them).
 - **Start and stop commands** run as the user who plays the game, never as root. Whoever may
   write a profile can therefore have a command run as any user who plays.
 

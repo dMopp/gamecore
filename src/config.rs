@@ -70,6 +70,7 @@ pub struct Document {
     grace: Duration,
     min_uid: u32,
     detect_steam: bool,
+    steam_non_games: bool,
     force_settings: BTreeSet<String>,
     write_group: String,
     descriptions: BTreeMap<String, String>,
@@ -87,6 +88,9 @@ pub struct Config {
     pub min_uid: u32,
     /// Treat every game Steam starts as a game, listed or not.
     pub detect_steam: bool,
+    /// An app that Steam itself calls an application or a tool is no game, unless a game
+    /// profile names it (`steamapps`).
+    pub steam_non_games: bool,
     /// What a game gets that no regex profile matches and that has no profile of its own.
     pub default: Profile,
     /// The general profile in effect.
@@ -254,6 +258,7 @@ struct RawConfig {
     grace: Option<f64>,
     min_uid: Option<u32>,
     detect_steam: Option<bool>,
+    steam_non_games: Option<bool>,
     force_settings: Option<Vec<SettingName>>,
     write_group: Option<String>,
     descriptions: Option<BTreeMap<String, String>>,
@@ -452,6 +457,7 @@ impl Document {
             ("grace", raw.grace.is_some()),
             ("min_uid", raw.min_uid.is_some()),
             ("detect_steam", raw.detect_steam.is_some()),
+            ("steam_non_games", raw.steam_non_games.is_some()),
             ("force_settings", raw.force_settings.is_some()),
             ("write_group", raw.write_group.is_some()),
             ("descriptions", raw.descriptions.is_some()),
@@ -546,6 +552,7 @@ impl Document {
             grace: Duration::from_secs_f64(grace),
             min_uid: raw.min_uid.unwrap_or(1000),
             detect_steam: raw.detect_steam.unwrap_or(true),
+            steam_non_games: raw.steam_non_games.unwrap_or(true),
             force_settings: raw
                 .force_settings
                 .unwrap_or_default()
@@ -764,6 +771,33 @@ impl ProfileSet {
 /// Per free setting the values a profile outside the declarative file may choose.
 pub type Choices = BTreeMap<String, BTreeSet<String>>;
 
+/// The free settings of a layer whose names lead to the same file as an earlier name of the
+/// layer, each said in words. `file` gives the name of the file a name leads to on this
+/// machine ([`free::file_name`]); a name it knows nothing of stands for itself.
+pub fn same_files(layer: &Layer, file: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let mut first: BTreeMap<String, &String> = BTreeMap::new();
+    let mut twice = Vec::new();
+    for name in layer.free.keys() {
+        let real = file(name).unwrap_or_else(|| name.clone());
+        match first.get(&real) {
+            Some(earlier) => {
+                let kind = free::Kind::of(name).map_or("", free::Kind::table);
+                twice.push((
+                    name.clone(),
+                    format!(
+                        "{kind} \"{earlier}\" and \"{name}\" lead to the same file here ({real}); \
+                         a profile names a file once"
+                    ),
+                ));
+            }
+            None => {
+                first.insert(real, name);
+            }
+        }
+    }
+    twice
+}
+
 /// The free settings of a layer that are no choice of `choices`, each said in words.
 pub fn unchosen(layer: &Layer, choices: &Choices) -> Vec<String> {
     let mut wrong = Vec::new();
@@ -893,6 +927,7 @@ impl Config {
             grace: document.grace,
             min_uid: document.min_uid,
             detect_steam: document.detect_steam,
+            steam_non_games: document.steam_non_games,
             default: profile::resolve("default", "default", false, &[]).profile,
             general: Layer::default(),
             regex: RegexProfiles::default(),
@@ -974,6 +1009,45 @@ impl Config {
         self.games = self.declared.games.clone();
         self.games.extend(state.games.clone());
         self.state = state;
+    }
+
+    /// One name per file in every profile, on the machine `file` looks at (see
+    /// [`same_files`]): a declarative profile that names a file twice is an error; in a
+    /// profile of the daemon's own file the later names are taken out and named in `refused`,
+    /// as a value the declarative file does not offer is.
+    pub fn one_name_per_file(
+        &mut self,
+        file: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<(), String> {
+        for (place, layer) in self.declared.tables() {
+            if let Some((_, why)) = same_files(layer, file).into_iter().next() {
+                return Err(format!("{place}: {why}"));
+            }
+        }
+        let mut state = self.state.clone();
+        let mut dropped = Vec::new();
+        let mut drop = |place: String, layer: &mut Layer| {
+            for (name, why) in same_files(layer, file) {
+                layer.free.remove(&name);
+                dropped.push(format!("{place}: {why}"));
+            }
+        };
+        if let Some(layer) = &mut state.general {
+            drop("default".to_string(), layer);
+        }
+        for rule in &mut state.regex {
+            drop(format!("regex \"{}\"", rule.name), &mut rule.layer);
+        }
+        for (key, game) in &mut state.games {
+            drop(format!("games.{key}"), &mut game.layer);
+        }
+        if !dropped.is_empty() {
+            let refused = std::mem::take(&mut self.refused);
+            self.overlay(state);
+            self.refused = refused;
+            self.refused.extend(dropped);
+        }
+        Ok(())
     }
 
     pub fn load(path: &str) -> Result<Config, String> {
@@ -1726,6 +1800,62 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_names_a_file_once_whatever_way_leads_to_it() {
+        // on this machine both ways lead to the same file of the device
+        let file = |name: &str| {
+            name.ends_with("sda/queue/scheduler")
+                .then(|| "/sys/devices/pci0/block/sda/queue/scheduler".to_string())
+        };
+        let twice = r#"
+            [games."wow.exe".sysfs]
+            "/sys/block/sda/queue/scheduler" = "none"
+            "/sys/class/block/sda/queue/scheduler" = "kyber"
+        "#;
+        let mut config = Config::parse(twice).unwrap();
+        assert_eq!(
+            config.one_name_per_file(&file).unwrap_err(),
+            "games.wow.exe: sysfs \"/sys/block/sda/queue/scheduler\" and \
+             \"/sys/class/block/sda/queue/scheduler\" lead to the same file here \
+             (/sys/devices/pci0/block/sda/queue/scheduler); a profile names a file once"
+        );
+        // where they are two files, nothing is wrong
+        let mut elsewhere = Config::parse(twice).unwrap();
+        elsewhere.one_name_per_file(&|_| None).unwrap();
+
+        // in two profiles each is fine: the first game keeps the file
+        let apart = r#"
+            [games."wow.exe".sysfs]
+            "/sys/block/sda/queue/scheduler" = "none"
+            [games."hots.exe".sysfs]
+            "/sys/class/block/sda/queue/scheduler" = "kyber"
+        "#;
+        let mut config = Config::parse(apart).unwrap();
+        config.one_name_per_file(&file).unwrap();
+        assert!(config.refused.is_empty());
+
+        // the daemon's own file may choose both: the later name is taken out, with a warning
+        let state = ProfileSet::parse(
+            "[games.\"new.exe\".sysfs]\n\"/sys/block/sda/queue/scheduler\" = \"none\"\n\
+             \"/sys/class/block/sda/queue/scheduler\" = \"kyber\"",
+        )
+        .unwrap();
+        let mut config = Config::new(Document::parse(apart).unwrap(), state);
+        assert!(config.refused.is_empty(), "{:?}", config.refused);
+        config.one_name_per_file(&file).unwrap();
+        assert_eq!(config.refused.len(), 1, "{:?}", config.refused);
+        assert!(config.refused[0].starts_with(
+            "games.new.exe: sysfs \"/sys/block/sda/queue/scheduler\" and \
+             \"/sys/class/block/sda/queue/scheduler\" lead to the same file here"
+        ));
+        let new = config.resolve("new.exe", None);
+        assert_eq!(
+            new.profile.free.keys().collect::<Vec<_>>(),
+            ["/sys/block/sda/queue/scheduler"]
+        );
+        assert!(config.state.games["new.exe"].layer.free.len() == 1);
+    }
+
+    #[test]
     fn descriptions_say_what_a_free_setting_is_for_in_the_declarative_file_only() {
         let config = Config::parse(
             "[descriptions]\n\"vm.compaction_proactiveness\" = \"  Off while  playing \"\n\
@@ -2404,6 +2534,7 @@ mod tests {
             ("grace = 1", "grace"),
             ("min_uid = 0", "min_uid"),
             ("detect_steam = false", "detect_steam"),
+            ("steam_non_games = false", "steam_non_games"),
             ("force_settings = []", "force_settings"),
         ] {
             let error = ProfileSet::parse(text).unwrap_err();

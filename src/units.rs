@@ -335,6 +335,10 @@ impl UnitKnob {
 }
 
 impl Knob for UnitKnob {
+    fn unavailable(&mut self) -> Option<String> {
+        self.trouble()
+    }
+
     fn read(&mut self) -> Option<String> {
         self.state()
             .map_err(|reason| crate::log::debug(|| format!("{}: {reason}", self.name)))

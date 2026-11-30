@@ -65,6 +65,11 @@ game that keeps more threads busy than the pinned cores offer loses the rest. So
 - **off unless set**, and meant for a game where a measurement has shown a gain over the cache
   mode alone – without one there is no evidence that it helps on Linux.
 
+`gamecore measure pin_cores cache keep` is that measurement: it switches the running game
+between pinned and not pinned and compares the frame times
+([Measuring a setting](measuring.md)). `nice`, `io_priority` and `cpu_weight` can be measured
+the same way, for example `gamecore measure cpu_weight 1000 keep`.
+
 `"cache"` and `"p-cores"` stand for the CPUs `gamecore hardware` lists for them; where the
 machine has no such cores the setting is passed over with a remark, as is a list with a CPU
 that is not online. The service needs two rights for this that it had not had before ([What the service needs for it](#what-the-service-needs-for-it)).

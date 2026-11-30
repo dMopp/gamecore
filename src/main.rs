@@ -19,6 +19,7 @@ mod proptests;
 mod scanner;
 mod script;
 mod socket;
+mod steamapps;
 mod store;
 mod tasks;
 #[cfg(test)]
@@ -41,6 +42,7 @@ use config::Config;
 use daemon::{Daemon, SettingStatus, Status};
 use knobs::Tuner;
 
+use steamapps::{AppType, SteamApps};
 use store::{Store, DEFAULT_CONFIG};
 
 const DEFAULT_RUNTIME_DIR: &str = "/run/gamecore";
@@ -570,7 +572,17 @@ fn check(args: &[String]) -> Result<(), String> {
         .map(String::as_str)
         .or(options.config.as_deref())
         .unwrap_or(DEFAULT_CONFIG);
-    let config = Config::load(path)?;
+    let mut config = Config::load(path)?;
+    let roots = match &options.root {
+        Some(root) => hardware::Roots::under(Path::new(root)),
+        None => hardware::Roots::system(),
+    };
+    // two names of one file in a profile are a mistake on any machine that has the file
+    if !options.no_hardware {
+        config
+            .one_name_per_file(&|name| free::file_name(name, &roots))
+            .map_err(|error| format!("{path}: {error}"))?;
+    }
     print!("{}", check_report(path, &config));
     // A profile that uses a setting this machine cannot apply gets a note, not an error: one
     // configuration is shared between machines, so what does not fit here may be exactly right
@@ -584,10 +596,6 @@ fn check(args: &[String]) -> Result<(), String> {
         let power = found.value_notes(knobs::POWER_PROFILE, &power_profiles_used(&config));
         let (schedulers, modes) = scx_used(&config);
         let schedulers = found.value_notes(knobs::SCHED_EXT, &schedulers);
-        let roots = match &options.root {
-            Some(root) => hardware::Roots::under(Path::new(root)),
-            None => hardware::Roots::system(),
-        };
         let free = free_notes(&config, &roots);
         let pin = found.pin_notes(&pin_used(&config));
         for note in found
@@ -644,11 +652,10 @@ fn free_notes(config: &Config, roots: &hardware::Roots) -> Vec<String> {
         let Some(mut knob) = free::knob_under(&name, roots) else {
             continue;
         };
-        // `check` runs outside the service and cannot see its namespaces
-        if let Some(option) = free::namespaced(&name) {
+        // `check` runs outside the service and cannot see its namespaces or capabilities
+        if let Some(why) = packaged_without(&name) {
             notes.push(format!(
-                "note: {kind} {name} is skipped by the service as it is packaged: it runs with \
-                 {option}, in a namespace of its own, where this sysctl does not reach the system"
+                "note: {kind} {name} is skipped by the service as it is packaged: {why}"
             ));
             continue;
         }
@@ -682,6 +689,20 @@ fn free_notes(config: &Config, roots: &hardware::Roots) -> Vec<String> {
             for_root.push(name);
         }
     }
+    // names in different profiles that lead to one file are one setting
+    let mut files: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for name in free_used(config).into_keys() {
+        if let Some(file) = free::file_name(&name, roots) {
+            files.entry(file).or_default().push(name);
+        }
+    }
+    for (file, names) in files.into_iter().filter(|(_, names)| names.len() > 1) {
+        notes.push(format!(
+            "note: {} lead to the same file here ({file}): one setting, the game that started \
+             first keeps it",
+            names.join(" and ")
+        ));
+    }
     if !for_root.is_empty() {
         notes.push(format!(
             "note: checked without root: root can write {} here; whether the sandbox of the \
@@ -691,6 +712,20 @@ fn free_notes(config: &Config, roots: &hardware::Roots) -> Vec<String> {
         ));
     }
     notes
+}
+
+/// Why the service as it is packaged does not write the free setting `name`, whatever the
+/// machine: a sysctl of a namespace the service has of its own, or one whose handler asks
+/// for a capability the service does not keep. `check` and `hardware` run outside the
+/// service and cannot try.
+fn packaged_without(name: &str) -> Option<String> {
+    if let Some(option) = free::namespaced(name) {
+        return Some(format!(
+            "it runs with {option}, in a namespace of its own, where this sysctl does not \
+             reach the system"
+        ));
+    }
+    free::packaged_without(name)
 }
 
 /// What `gamecore check` says about one unit of the table `units` on this machine: it is not
@@ -1021,8 +1056,35 @@ fn hardware_for(options: &Options, system_config: &Path) -> Result<hardware::Har
     };
     if let Some(config) = config {
         found.force(&config.force_settings);
+        let roots = match &options.root {
+            Some(root) => hardware::Roots::under(Path::new(root)),
+            None => hardware::Roots::system(),
+        };
+        found.free = free_unavailable(&config, &roots);
     }
     Ok(found)
+}
+
+/// The files and sysctls of the configuration the service could not use on the machine below
+/// `roots`, with why, as `gamecore hardware` shows them. Run outside the service, it goes by
+/// how the service is packaged for what only shows inside it ([`packaged_without`]).
+fn free_unavailable(config: &Config, roots: &hardware::Roots) -> BTreeMap<String, String> {
+    config
+        .free_names()
+        .into_iter()
+        .filter(|name| free::Kind::of(name) != Some(free::Kind::Unit))
+        .filter_map(|name| {
+            let why = match packaged_without(&name) {
+                Some(why) if why.starts_with("not available here") => why,
+                Some(why) => format!(
+                    "not available here: the service {}",
+                    why.strip_prefix("it ").unwrap_or(&why)
+                ),
+                None => free::knob_under(&name, roots)?.trouble()?,
+            };
+            Some((name, why))
+        })
+        .collect()
 }
 
 fn scan(args: &[String]) -> Result<(), String> {
@@ -1033,7 +1095,7 @@ fn scan(args: &[String]) -> Result<(), String> {
         println!("note: configuration: {}\n", store.files());
     }
     let procs = scanner::read_procs(Path::new("/proc"), config.min_uid);
-    print!("{}", scan_report(&config, &procs));
+    print!("{}", scan_report(&config, &procs, &SteamApps::new()));
     if options.all {
         // a uid without a passwd entry may be anyone's
         let logs_in = |uid| user::lookup(uid).is_none_or(|user| user.logs_in());
@@ -1078,15 +1140,24 @@ fn ignored_by(config: &Config, key: &str, regex: Option<usize>) -> String {
 
 /// What `gamecore scan` prints: the games among `procs`, what the configuration takes out,
 /// and every Windows program, each with the rule that decided.
-fn scan_report(config: &Config, procs: &[scanner::Proc]) -> String {
+fn scan_report(config: &Config, procs: &[scanner::Proc], steam: &SteamApps) -> String {
     let names = config.process_names();
     let steam_ids = config.steam_ids();
 
     // unlike the daemon, also keep what the configuration says is no game
     let mut games: BTreeMap<String, (Option<usize>, Vec<u32>)> = BTreeMap::new();
     let mut ignored: BTreeMap<String, (Option<usize>, Vec<u32>)> = BTreeMap::new();
+    // and what Steam says is no game: its type, the uid to look up the title, the pids
+    let mut steam_typed: BTreeMap<String, (AppType, u32, Vec<u32>)> = BTreeMap::new();
     for proc in procs {
-        if let Some(hit) = scanner::classify(proc, &names, &steam_ids, config) {
+        if let Some(hit) = scanner::classify(proc, &names, &steam_ids, config, steam) {
+            if let Some(kind) = hit.steam_type {
+                let entry = steam_typed
+                    .entry(hit.key)
+                    .or_insert((kind, proc.uid, Vec::new()));
+                entry.2.push(proc.pid);
+                continue;
+            }
             let group = if hit.ignored {
                 &mut ignored
             } else {
@@ -1118,6 +1189,24 @@ fn scan_report(config: &Config, procs: &[scanner::Proc]) -> String {
     for (key, (regex, pids)) in &ignored {
         let by = ignored_by(config, key, *regex);
         out.push_str(&format!("  {key:<28} pids {:<18} {by}\n", join(pids)));
+    }
+
+    if !steam_typed.is_empty() {
+        out.push_str(
+            "\nNot games, by Steam (an application or a tool; a game profile or \
+             steam_non_games = false makes it a game):\n",
+        );
+    }
+    for (key, (kind, uid, pids)) in &steam_typed {
+        let title = user::lookup(*uid)
+            .and_then(|user| scanner::steam_app_name(&user.home, key))
+            .map(|title| format!(", {title}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "  {key:<28} pids {:<18} Steam: {}{title}\n",
+            join(pids),
+            kind.as_str()
+        ));
     }
 
     out.push_str("\nWindows programs running now (a name from here can be a key in [games]):\n");
@@ -2076,7 +2165,7 @@ Settings:
             ),
             proc(14, &["bash"]),
         ];
-        let report = scan_report(&config, &procs);
+        let report = scan_report(&config, &procs, &SteamApps::none());
         let expected = r#"Games running now:
   hots.exe                     pids 12                 x3d_mode=frequency, split-lock mitigation off
                                profile: [default] < regex "wine"
@@ -2094,7 +2183,7 @@ Windows programs running now (a name from here can be a key in [games]):
 "#;
         assert_eq!(report, expected);
 
-        let nothing = scan_report(&Config::parse("").unwrap(), &procs[..3]);
+        let nothing = scan_report(&Config::parse("").unwrap(), &procs[..3], &SteamApps::none());
         assert!(
             nothing.starts_with("Games running now:\n  (none)\n\nWindows"),
             "{nothing}"
@@ -2146,6 +2235,7 @@ Windows programs running now (a name from here can be a key in [games]):
             &config.process_names(),
             &config.steam_ids(),
             config,
+            &SteamApps::none(),
         );
         match hit {
             None => "nothing".to_string(),
@@ -2329,6 +2419,7 @@ Windows programs running now (a name from here can be a key in [games]):
                 &config.process_names(),
                 &config.steam_ids(),
                 &config,
+                &SteamApps::none(),
             );
             found.keys().cloned().collect::<Vec<_>>()
         };
@@ -2342,7 +2433,7 @@ Windows programs running now (a name from here can be a key in [games]):
 
         // without that, the shortcut already counts while nothing but the launcher runs
         let config = Config::parse(&template).unwrap();
-        let report = scan_report(&config, &procs[..3]);
+        let report = scan_report(&config, &procs[..3], &SteamApps::none());
         assert!(
             report.starts_with("Games running now:\n  3053792318 "),
             "{report}"
@@ -2350,7 +2441,7 @@ Windows programs running now (a name from here can be a key in [games]):
         // with the Steam side taken out, only the game counts, not the open launcher
         let config =
             Config::parse(&format!("{template}\n[games.3053792318]\nignore = true")).unwrap();
-        let report = scan_report(&config, &procs[..3]);
+        let report = scan_report(&config, &procs[..3], &SteamApps::none());
         assert!(
             report.starts_with("Games running now:\n  (none)\n"),
             "{report}"
@@ -2616,6 +2707,115 @@ Windows programs running now (a name from here can be a key in [games]):
     }
 
     #[test]
+    fn check_and_hardware_name_a_sysctl_whose_capability_the_service_lacks() {
+        let config = Config::parse(
+            r#"
+            [default.sysctl]
+            "kernel.numa_balancing" = 0
+            "vm.compaction_proactiveness" = 0
+            "vm.missing" = 1
+            "net.core.somaxconn" = 1024
+            "#,
+        )
+        .unwrap();
+        let dir = crate::testutil::TempDir::new("check-free-capability");
+        let roots = hardware::Roots::under(dir.path());
+        for (file, value) in [
+            ("kernel/numa_balancing", "1"),
+            ("vm/compaction_proactiveness", "20"),
+            ("net/core/somaxconn", "4096"),
+        ] {
+            let path = roots.proc.join("sys").join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, value).unwrap();
+        }
+        let needs = "not available here: needs CAP_SYS_ADMIN, which the service does not have";
+        let notes = free_notes(&config, &roots);
+        assert!(
+            notes.contains(&format!(
+                "note: sysctl kernel.numa_balancing is skipped by the service as it is \
+                 packaged: {needs}"
+            )),
+            "{notes:?}"
+        );
+        assert_eq!(
+            free_unavailable(&config, &roots),
+            BTreeMap::from([
+                ("kernel.numa_balancing".to_string(), needs.to_string()),
+                (
+                    "net.core.somaxconn".to_string(),
+                    "not available here: the service runs with PrivateNetwork=, in a namespace \
+                     of its own, where this sysctl does not reach the system"
+                        .to_string()
+                ),
+                (
+                    "vm.missing".to_string(),
+                    "there is no such file here".to_string()
+                ),
+            ])
+        );
+        let mut found = hardware::detect_tree(&roots);
+        found.free = free_unavailable(&config, &roots);
+        let text = found.describe();
+        assert!(
+            text.contains(&format!(
+                "\nFree settings of the configuration that are not used here:\n  \
+                 kernel.numa_balancing\n    {needs}\n"
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn check_refuses_a_profile_that_names_one_file_twice_on_this_machine() {
+        let dir = crate::testutil::TempDir::new("check-same-file");
+        let sys = dir.path().join("sys");
+        let queue = sys.join("devices/pci0/block/sda/queue");
+        std::fs::create_dir_all(&queue).unwrap();
+        std::fs::write(queue.join("scheduler"), "[mq-deadline] kyber none\n").unwrap();
+        std::fs::create_dir_all(sys.join("block")).unwrap();
+        std::os::unix::fs::symlink("../devices/pci0/block/sda", sys.join("block/sda")).unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            "[default.sysfs]\n\"/sys/block/sda/queue/scheduler\" = \"none\"\n\
+             \"/sys/devices/pci0/block/sda/queue/scheduler\" = \"kyber\"\n",
+        )
+        .unwrap();
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let (config, root) = (config.to_str().unwrap(), dir.path().to_str().unwrap());
+        let error = check(&args(&[config, "--root", root])).unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "{config}: default: sysfs \"/sys/block/sda/queue/scheduler\" and \
+                 \"/sys/devices/pci0/block/sda/queue/scheduler\" lead to the same file here \
+                 (/sys/devices/pci0/block/sda/queue/scheduler); a profile names a file once"
+            )
+        );
+        // without looking at the machine there is nothing to tell
+        assert!(check(&args(&[config, "--no-hardware"])).is_ok());
+
+        // in two profiles they are one setting, which a note says
+        let apart = Config::parse(
+            "[default.sysfs]\n\"/sys/block/sda/queue/scheduler\" = \"none\"\n\
+             [games.1.sysfs]\n\"/sys/devices/pci0/block/sda/queue/scheduler\" = \"kyber\"\n",
+        )
+        .unwrap();
+        let notes = free_notes(&apart, &hardware::Roots::under(dir.path()));
+        assert!(
+            notes.contains(
+                &"note: /sys/block/sda/queue/scheduler and \
+                  /sys/devices/pci0/block/sda/queue/scheduler lead to the same file here \
+                  (/sys/devices/pci0/block/sda/queue/scheduler): one setting, the game that \
+                  started first keeps it"
+                    .to_string()
+            ),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
     fn check_by_a_user_names_a_wrong_value_and_what_root_could_not_write() {
         use std::os::unix::fs::PermissionsExt;
         let config = Config::parse(
@@ -2799,7 +2999,7 @@ regex profiles, the first that matches applies:
                 ("README.md", 1),
                 ("docs/configuration.md", 1),
                 ("docs/free-settings.md", 2),
-                ("docs/games.md", 6),
+                ("docs/games.md", 7),
                 ("docs/hardware.md", 1),
                 ("docs/measuring.md", 1),
                 ("docs/priorities.md", 1),
@@ -2919,6 +3119,38 @@ regex profiles, the first that matches applies:
             page("docs/games.md").concat()
         );
         let config = Config::parse(&adjusted).unwrap();
+        // the first makes Wallpaper Engine a game although Steam calls it an application
+        let home = testutil::TempDir::new("steam");
+        let cache = home.path().join(".local/share/Steam/appcache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("appinfo.vdf"),
+            steamapps::fixture::single(41, &[(431960, Some("Application"))]),
+        )
+        .unwrap();
+        let dir = home.path().to_path_buf();
+        let steam = SteamApps::with_homes(move |_| Some(dir.clone()));
+        let wallpaper = proc(1, &["reaper", "SteamLaunch", "AppId=431960", "--", "x"]);
+        let classify = |config: &Config| {
+            let hit = scanner::classify(
+                &wallpaper,
+                &config.process_names(),
+                &config.steam_ids(),
+                config,
+                &steam,
+            )
+            .unwrap();
+            (hit.ignored, hit.steam_type)
+        };
+        assert_eq!(
+            classify(&Config::parse("").unwrap()),
+            (true, Some(AppType::Application))
+        );
+        assert_eq!(classify(&config), (false, None));
+        assert_eq!(
+            classify(&Config::parse("steam_non_games = false").unwrap()),
+            (false, None)
+        );
         // the last block takes out the Steam side of a non-Steam shortcut
         assert_eq!(
             verdict(&config, &SHORTCUT_REAPER),

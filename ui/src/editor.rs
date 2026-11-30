@@ -857,8 +857,13 @@ pub fn open(
             .selected(selected)
             .subtitle_lines(4)
             .build();
-        if let Some(short) = info.short() {
-            row.set_subtitle(&short);
+        // what the service cannot use here is said before anyone chooses it
+        let subtitle: Vec<String> = [info.unavailable_text(), info.short()]
+            .into_iter()
+            .flatten()
+            .collect();
+        if !subtitle.is_empty() {
+            row.set_subtitle(&subtitle.join("\n"));
         }
         if let Some(summary) = info.summary() {
             row.set_tooltip_text(Some(&summary));

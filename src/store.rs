@@ -113,7 +113,11 @@ impl Store {
                 ProfileSet::default()
             }
         };
-        let config = Config::new(document, state);
+        let mut config = Config::new(document, state);
+        let roots = crate::hardware::Roots::system();
+        config
+            .one_name_per_file(&|name| crate::free::file_name(name, &roots))
+            .map_err(|error| format!("{}: {error}", self.config_path()))?;
         // a free setting the declarative file does not offer (any more) is not used
         for refused in &config.refused {
             log::warn(format!(

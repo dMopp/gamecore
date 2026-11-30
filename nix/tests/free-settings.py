@@ -277,3 +277,95 @@ with subtest("refused: a network sysctl and a file without write permission are 
     assert values() == IDLE
     # nothing went wrong on the way
     assert not lines(r"cannot set"), lines(r"cannot set")
+
+with subtest("capability: a sysctl that needs CAP_SYS_ADMIN is not available, said beforehand"):
+    NUMA = "kernel.numa_balancing"
+    NEEDS = "not available here: needs CAP_SYS_ADMIN, which the service does not have"
+    before = machine.succeed(f"sysctl -n {NUMA}").strip()
+    # the service found it out itself: a write of no bytes, answered with EPERM
+    assert result("bob", "profiles.list")["free"][NUMA]["unavailable"] == NEEDS
+    assert result("bob", "hardware")["free"][NUMA] == NEEDS
+    assert machine.succeed(f"sysctl -n {NUMA}").strip() == before, "the try changed the value"
+    # outside the service: by the list from the kernel sources
+    checked = machine.succeed(f"gamecore check {CONFIG}")
+    assert f"note: sysctl {NUMA} is skipped by the service as it is packaged: {NEEDS}" in checked, checked
+    described = machine.succeed("gamecore hardware")
+    assert "Free settings of the configuration that are not used here:" in described, described
+    assert f"  {NUMA}\n    {NEEDS}\n" in described, described
+    hardware = json.loads(machine.succeed("gamecore hardware --json"))
+    assert hardware["free"][NUMA] == NEEDS, hardware["free"]
+    # a game that wants it: skipped with the same words, nothing written, nothing failed
+    start_game("numa")
+    wait_for("skipped with the reason", lambda: "skipped" in settings().get(NUMA, {}), 10)
+    assert settings()[NUMA]["skipped"] == {"value": "1", "reason": NEEDS}, settings()[NUMA]
+    assert settings()[NUMA]["set"] is None
+    end_game("numa")
+    assert machine.succeed(f"sysctl -n {NUMA}").strip() == before
+    assert not lines(r"Operation not permitted"), lines(r"Operation not permitted")
+    assert not lines(rf"cannot set {NUMA}"), lines(rf"cannot set {NUMA}")
+
+with subtest("one file: two names of one file are one setting, the first game keeps it"):
+    BLOCK = "/sys/block/vda/queue/read_ahead_kb"
+    CLASS = "/sys/class/block/vda/queue/read_ahead_kb"
+    FILE = machine.succeed(f"readlink -f {BLOCK}").strip()
+    assert FILE.startswith("/sys/devices/") and FILE == machine.succeed(f"readlink -f {CLASS}").strip(), FILE
+    checked = machine.succeed(f"gamecore check {CONFIG}")
+    assert f"note: {BLOCK} and {CLASS} lead to the same file here ({FILE}): one setting, the game that started first keeps it" in checked, checked
+    ahead = lambda: machine.succeed(f"cat {FILE}").strip()
+    ORIGINAL = ahead()
+    assert ORIGINAL not in ("1024", "2048"), ORIGINAL
+
+    def left_over() -> list[str]:
+        status, text = machine.execute("cat /run/gamecore/restore.json")
+        return sorted(json.loads(text)) if status == 0 else []
+
+    start_game("ra1")
+    wait_for("ra1.exe: 1024", lambda: ahead() == "1024", 5)
+    start_game("ra2")
+    time.sleep(2)
+    assert ahead() == "1024", "the second game took the file over"
+    state = settings()
+    # one setting, by the file's own path, with the value from before the first game
+    assert state[FILE]["restore"] == ORIGINAL, state[FILE]
+    assert BLOCK not in state and CLASS not in state, sorted(state)
+    # [default] gives the games vm.compaction_proactiveness as well
+    assert [name for name in left_over() if name.startswith("/sys/")] == [FILE], left_over()
+    second = next(game for game in result("bob", "status")["games"] if game["key"] == "ra2.exe")
+    assert f"{CLASS}=2048" in second["profile"], second
+    assert lines(rf"^game started: ra2\.exe .*{re.escape(CLASS)}=2048 \(1024 of ra1\.exe wins\)"), journal()[-2000:]
+    end_game("ra1")
+    wait_for("ra2.exe now: 2048", lambda: ahead() == "2048", 5)
+    assert settings()[FILE]["restore"] == ORIGINAL, "the value to return to changed"
+    end_game("ra2")
+    wait_for("back to what it was", lambda: ahead() == ORIGINAL, 5)
+    assert left_over() == []
+
+    # kill -9 while the second name holds it: the new daemon puts the file back once
+    start_game("ra2")
+    wait_for("ra2.exe: 2048", lambda: ahead() == "2048", 5)
+    old = main_pid()
+    machine.succeed(f"kill -9 {old}")
+    wait_for("systemd started a new daemon", lambda: main_pid() not in ("0", old), 20)
+    wait_for(
+        "the new daemon put the file back, by its own path",
+        lambda: len(lines(rf"^restoring {re.escape(FILE)} to '{ORIGINAL}' \(left over from a previous run\)$")) == 1,
+    )
+    wait_for("set again for the running game", lambda: ahead() == "2048", 10)
+    end_game("ra2")
+    wait_for("back to what it was", lambda: ahead() == ORIGINAL, 5)
+    wait_for("nothing left over", lambda: left_over() == [], 5)
+    assert not lines(rf"^restoring {re.escape(BLOCK)}|^restoring {re.escape(CLASS)}"), lines(r"^restoring ")
+
+    # a profile that names the file twice: an error of the configuration on this machine
+    twice = f'[games."ra.exe".sysfs]\n"{BLOCK}" = 1024\n"{CLASS}" = 2048\n'
+    machine.succeed(f"cat > /tmp/twice.toml <<'TOML'\n{twice}TOML")
+    status, output = machine.execute("gamecore check /tmp/twice.toml 2>&1")
+    assert status != 0, output
+    assert f'games.ra.exe: sysfs "{BLOCK}" and "{CLASS}" lead to the same file here ({FILE}); a profile names a file once' in output, output
+    # and through the socket
+    status, output = call(
+        "alice",
+        "profiles.check",
+        {"profile": {"kind": "game", "key": "ra1.exe", "sysfs": {BLOCK: "1024", CLASS: "2048"}}},
+    )
+    assert status == 1 and "a profile names a file once" in output, output

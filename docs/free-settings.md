@@ -51,13 +51,38 @@ services.gamecore.settings.default = {
   such as `always [madvise] never`, has the marked word as its value and takes only its
   words: any other is passed over with a remark, as a power profile the machine lacks.
 - **Not available here:** a file that does not exist, cannot be written at all or is read-only
-  for the service, and a sysctl that belongs to one of the service's own namespaces (`net.*`,
-  `kernel.hostname`, `kernel.domainname`, see
+  for the service, a sysctl that belongs to one of the service's own namespaces (`net.*`,
+  `kernel.hostname`, `kernel.domainname`), and a sysctl whose handler in the kernel asks for a
+  capability the service does not keep – `CAP_SYS_ADMIN` for `kernel.numa_balancing`,
+  `kernel.sched_schedstats`, `kernel.sched_energy_aware`, `kernel.task_delayacct`,
+  `kernel.dmesg_restrict`, `kernel.kptr_restrict` and a few more (see
   [What the service is allowed to do](service.md#what-the-service-is-allowed-to-do)). Nothing is
-  written then; `gamecore status` and the window say why. `gamecore check` lists the free
-  settings of a configuration and notes those that do not fit the machine. `force_settings`
-  does not apply to free settings: GameCore's detection does not judge them, so there is
-  nothing to force.
+  written then. `gamecore status`, `gamecore hardware` and the window say why before a game
+  wants the setting, in words such as *not available here: needs CAP_SYS_ADMIN, which the
+  service does not have*. `gamecore check` lists the free settings of a configuration and
+  notes those that do not fit the machine. `force_settings` does not apply to free settings:
+  GameCore's detection does not judge them, so there is nothing to force.
+- **How the capability is found out.** The service tries each sysctl once with a write of no
+  bytes: the kernel hands it to the sysctl's handler like any write, the handlers that want a
+  capability ask for it before anything else, and the value stays as it is – nothing is read
+  and written back, so nothing someone set meanwhile is undone. A handler that acts on every
+  write acts once then, as on any write (`vm.compaction_proactiveness` wakes the compaction
+  thread when it is not 0). That answers for the kernel that runs and for the sandbox the
+  service really has. Sysctls that can only be written
+  (`vm.drop_caches`, `vm.compact_memory`) are actions, not settings, and are never tried.
+  `gamecore check` and `gamecore hardware` run outside the service and cannot try; they go by
+  a list taken from the kernel sources (Linux 7.3: the handlers that call `capable()`, with
+  file and line in `src/free.rs`) and by the capabilities the service is packaged with.
+- **One file, one setting.** Below `/sys` many paths lead to the same file:
+  `/sys/block/sda/queue/scheduler`, `/sys/class/block/sda/queue/scheduler` and the path below
+  `/sys/devices/…` are one file. GameCore follows the symbolic links and treats names that
+  lead to one file as one setting, by the file's own path: the game that started first has
+  its way, whichever name its profile uses, and one value is remembered and put back for the
+  file. A profile that names one file twice is a mistake of the configuration on a machine
+  where both names lead to it: the daemon does not load it, and `gamecore check` says which
+  names they are. `profiles.set` and `profiles.import` refuse such a profile; one in the
+  daemon's own file keeps the first name, and the others are taken out with a warning in
+  the log.
 - **New ones only in the declarative file; elsewhere a choice.** Which files and sysctls there
   are, and which values they can get, only `/etc/gamecore/config.toml` (on NixOS
   `services.gamecore.settings`) decides. A profile made in the window, through the socket

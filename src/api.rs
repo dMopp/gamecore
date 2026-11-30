@@ -390,9 +390,9 @@ fn profile_json(profile: &Profile) -> Value {
 }
 
 /// Per free setting of the declarative file: its kind, the values a profile of the second
-/// layer may choose besides "keep", what GameCore says about it, and the configuration's own
-/// description.
-fn free_json(config: &Config) -> Value {
+/// layer may choose besides "keep", what GameCore says about it, the configuration's own
+/// description, and why it cannot be used here (`unavailable`, from [`Daemon::free_unavailable`]).
+fn free_json(config: &Config, unavailable: &BTreeMap<String, String>) -> Value {
     config
         .declared
         .free_choices()
@@ -407,6 +407,7 @@ fn free_json(config: &Config) -> Value {
                 "sources": explained.sources,
                 "docs": explained.docs,
                 "description": config.descriptions.get(&name),
+                "unavailable": unavailable.get(&name),
             });
             (name, entry)
         })
@@ -563,6 +564,7 @@ impl Service {
             }
             "hardware" => {
                 params.done()?;
+                cx.hardware.free = cx.daemon.free_unavailable();
                 Ok(serde_json::to_value(fresh(cx.scx, cx.hardware)).unwrap_or_default())
             }
             "profiles.list" => {
@@ -626,6 +628,7 @@ impl Service {
     }
 
     fn list(&self, cx: &mut Context) -> Value {
+        let unavailable = cx.daemon.free_unavailable();
         let config = cx.daemon.config();
         let (declared, state) = (&config.declared, &config.state);
         let mut profiles = Vec::new();
@@ -670,7 +673,7 @@ impl Service {
             "profiles": profiles,
             "regex_order": regex_order(config),
             "templates": templates_json(),
-            "free": free_json(config),
+            "free": free_json(config, &unavailable),
         })
     }
 
@@ -734,7 +737,7 @@ impl Service {
                     return error(ErrorKind::NotFound, format!("no process {pid}"));
                 };
                 let (names, steam_ids) = (config.process_names(), config.steam_ids());
-                match scanner::classify(&proc, &names, &steam_ids, config) {
+                match scanner::classify(&proc, &names, &steam_ids, config, cx.daemon.steam_apps()) {
                     Some(hit) => {
                         let resolved = config.resolve(&hit.key, hit.regex);
                         let running = cx.daemon.active(&hit.key).is_some();
@@ -919,24 +922,33 @@ impl<'a> Describer<'a> {
         });
         let cmdline = proc.argv.join(" ");
         let shown: String = cmdline.chars().take(SHOWN_CMDLINE).collect();
-        let game = scanner::classify(proc, &self.names, &self.steam_ids, config).map(|hit| {
-            let by = if scanner::steam_appid(&proc.argv).is_some() {
-                "steam"
-            } else if config.games.contains_key(&hit.key) {
-                "profile"
-            } else {
-                "regex"
-            };
-            let rule = hit.regex.and_then(|index| config.regex.get(index));
-            json!({
-                "key": hit.key,
-                "by": by,
-                "regex": rule.map(|rule| rule.name.as_str()),
-                "ignored": hit.ignored,
-                "running": !hit.ignored && self.daemon.active(&hit.key).is_some(),
-                "layers": config.resolve(&hit.key, hit.regex).why.layers,
-            })
-        });
+        let steam = self.daemon.steam_apps();
+        let game =
+            scanner::classify(proc, &self.names, &self.steam_ids, config, steam).map(|hit| {
+                let by = if scanner::steam_appid(&proc.argv).is_some() {
+                    "steam"
+                } else if config.games.contains_key(&hit.key) {
+                    "profile"
+                } else {
+                    "regex"
+                };
+                let rule = hit.regex.and_then(|index| config.regex.get(index));
+                // the title of an app taken out by its Steam type, for the window to show
+                let title = hit.steam_type.and_then(|_| {
+                    user::lookup(proc.uid)
+                        .and_then(|user| scanner::steam_app_name(&user.home, &hit.key))
+                });
+                json!({
+                    "key": hit.key,
+                    "by": by,
+                    "regex": rule.map(|rule| rule.name.as_str()),
+                    "ignored": hit.ignored,
+                    "steam_type": hit.steam_type.map(|kind| kind.as_str()),
+                    "title": title,
+                    "running": !hit.ignored && self.daemon.active(&hit.key).is_some(),
+                    "layers": config.resolve(&hit.key, hit.regex).why.layers,
+                })
+            });
         let process = json!({
             "pid": proc.pid,
             "uid": proc.uid,
@@ -1146,6 +1158,10 @@ impl Service {
         if let Some(why) = config::unchosen(layer, &choices).into_iter().next() {
             return error(ErrorKind::InvalidProfile, why);
         }
+        let file = |name: &str| Some(cx.daemon.free_file(name));
+        if let Some((_, why)) = config::same_files(layer, &file).into_iter().next() {
+            return error(ErrorKind::InvalidProfile, why);
+        }
         if let Some(why) = scx_unfit(layer, fresh(cx.scx, cx.hardware)) {
             return error(ErrorKind::InvalidProfile, why);
         }
@@ -1325,6 +1341,10 @@ impl Service {
             .only_choices(&cx.daemon.config().declared.free_choices())
             .map_err(|reason| RpcError::new(ErrorKind::InvalidProfile, reason))?;
         for (place, layer) in imported.tables() {
+            let file = |name: &str| Some(cx.daemon.free_file(name));
+            if let Some((_, why)) = config::same_files(layer, &file).into_iter().next() {
+                return error(ErrorKind::InvalidProfile, format!("{place}: {why}"));
+            }
             if let Some(why) = scx_unfit(layer, fresh(cx.scx, cx.hardware)) {
                 return error(ErrorKind::InvalidProfile, format!("{place}: {why}"));
             }
@@ -2992,6 +3012,54 @@ mod tests {
     }
 
     #[test]
+    fn an_app_steam_calls_an_application_is_listed_with_that_reason() {
+        let mut f = Fixture::new(DECLARED);
+        let user = f.owner.clone();
+        let home = f.dir.path().join("home");
+        let cache = home.join(".local/share/Steam/appcache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(
+            cache.join("appinfo.vdf"),
+            crate::steamapps::fixture::single(40, &[(431960, Some("Application"))]),
+        )
+        .unwrap();
+        f.daemon
+            .set_steam_apps(crate::steamapps::SteamApps::with_homes(move |_| {
+                Some(home.clone())
+            }));
+        f.game(
+            20,
+            &[
+                "reaper",
+                "SteamLaunch",
+                "AppId=431960",
+                "--",
+                "/x/wallpaper",
+            ],
+        );
+        f.daemon.tick(Instant::now());
+        let all = f.ok(&user, "processes.list", json!({"games_only": true}));
+        let game = &all["processes"][0]["game"];
+        assert_eq!(
+            (
+                &game["key"],
+                &game["by"],
+                &game["ignored"],
+                &game["steam_type"],
+                &game["running"]
+            ),
+            (
+                &json!("431960"),
+                &json!("steam"),
+                &json!(true),
+                &json!("Application"),
+                &json!(false)
+            )
+        );
+        assert!(f.daemon.active_keys().is_empty());
+    }
+
+    #[test]
     fn processes_are_listed_with_the_profile_that_decides() {
         let mut f = Fixture::new(DECLARED);
         // `user` here is the owner of the processes, see `Fixture::owner`
@@ -3029,7 +3097,8 @@ mod tests {
         assert_eq!(wow["cmdline"], r"C:\Games\Wow.exe -launcherlogin");
         assert_eq!(
             wow["game"],
-            json!({"key": "wow.exe", "by": "profile", "regex": "wine", "ignored": false, "running": true,
+            json!({"key": "wow.exe", "by": "profile", "regex": "wine", "ignored": false,
+                   "steam_type": null, "title": null, "running": true,
                    "layers": [{"kind": "general"}, {"kind": "regex", "name": "wine"}, {"kind": "game", "key": "wow.exe"}]})
         );
         let steam = by_pid(&all, 11);
@@ -3259,6 +3328,80 @@ mod tests {
             thp["sources"][0]["url"],
             "https://docs.kernel.org/admin-guide/mm/transhuge.html#global-thp-controls"
         );
+    }
+
+    #[test]
+    fn what_cannot_be_used_here_is_said_before_a_game_wants_it() {
+        let declared = format!("{FREE}\n[games.\"other.exe\".sysctl]\n\"vm.not_here\" = 1");
+        let mut f = Fixture::new(&declared);
+        let user = f.user.clone();
+        let list = f.ok(&user, "profiles.list", json!({}));
+        assert_eq!(
+            list["free"]["vm.not_here"]["unavailable"],
+            "there is no such file here"
+        );
+        assert_eq!(list["free"][THP]["unavailable"], Value::Null);
+        let hardware = f.ok(&user, "hardware", json!({}));
+        assert_eq!(
+            hardware["free"],
+            json!({"vm.not_here": "there is no such file here"})
+        );
+    }
+
+    #[test]
+    fn through_the_socket_a_profile_names_a_file_once() {
+        let declared = r#"
+            [games."first.exe".sysfs]
+            "/sys/block/sda/queue/scheduler" = "none"
+            [games."second.exe".sysfs]
+            "/sys/class/block/sda/queue/scheduler" = "kyber"
+        "#;
+        let mut f = Fixture::new(declared);
+        let sys = f.dir.path().join("free/sys");
+        let queue = sys.join("devices/pci0/block/sda/queue");
+        fs::create_dir_all(&queue).unwrap();
+        fs::write(queue.join("scheduler"), "[mq-deadline] kyber none\n").unwrap();
+        fs::create_dir_all(sys.join("block")).unwrap();
+        fs::create_dir_all(sys.join("class/block")).unwrap();
+        std::os::unix::fs::symlink("../devices/pci0/block/sda", sys.join("block/sda")).unwrap();
+        std::os::unix::fs::symlink("../../devices/pci0/block/sda", sys.join("class/block/sda"))
+            .unwrap();
+        let config = f.store.load().unwrap();
+        f.daemon.set_config(config);
+        let admin = f.admin.clone();
+        let both = json!({"kind": "game", "key": "wow.exe", "sysfs": {
+            "/sys/block/sda/queue/scheduler": "none",
+            "/sys/class/block/sda/queue/scheduler": "kyber",
+        }});
+        let wanted = "lead to the same file here (/sys/devices/pci0/block/sda/queue/scheduler); \
+                      a profile names a file once";
+        for method in ["profiles.set", "profiles.check"] {
+            let error = f
+                .call(&admin, method, json!({"profile": both}))
+                .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidProfile, "{method}");
+            assert!(error.message.contains(wanted), "{}", error.message);
+        }
+        let text = "[games.\"wow.exe\".sysfs]\n\"/sys/block/sda/queue/scheduler\" = \"none\"\n\
+                    \"/sys/class/block/sda/queue/scheduler\" = \"kyber\"";
+        for params in [
+            json!({"text": text}),
+            json!({"text": text, "dry_run": true}),
+        ] {
+            let error = f.call(&admin, "profiles.import", params).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidProfile);
+            assert!(
+                error.message.starts_with("games.wow.exe: sysfs"),
+                "{}",
+                error.message
+            );
+            assert!(error.message.contains(wanted), "{}", error.message);
+        }
+        assert_eq!(f.file(), "", "nothing was saved");
+        // either way alone is fine
+        let one = json!({"kind": "game", "key": "wow.exe",
+            "sysfs": {"/sys/class/block/sda/queue/scheduler": "kyber"}});
+        f.ok(&admin, "profiles.set", json!({"profile": one}));
     }
 
     #[test]
