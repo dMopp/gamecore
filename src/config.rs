@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::free;
 use crate::profile::{self, Layer, Origin, RegexProfile, RegexProfiles, Resolved, Source, Target};
-pub use crate::profile::{PowerProfile, Profile, X3dMode};
+pub use crate::profile::{PowerProfile, Profile, ScxMode, ScxScheduler, X3dMode};
 
 /// Version of the configuration format this program understands. A file without `version` is
 /// version 1.
@@ -47,6 +48,13 @@ pub struct ProfileSet {
     pub games: BTreeMap<String, GameProfile>,
 }
 
+/// Why a free setting (`sysfs`, `sysctl`) outside the declarative file is limited to a choice.
+pub const CHOICES_ONLY: &str = "the socket, the window and the daemon's own file can only \
+     choose among the free settings of the declarative configuration (/etc/gamecore/config.toml, \
+     on NixOS services.gamecore.settings): \"keep\", or a value the declarative configuration \
+     gives this very setting in one of its profiles. Free settings have the daemon write files \
+     as root, and these ways are open to more users than root";
+
 /// The group whose members may change profiles unless the configuration names another one:
 /// the administrators' group of most distributions. Debian and
 /// its relatives call theirs `sudo`; their package sets `write_group`.
@@ -61,6 +69,7 @@ pub struct Document {
     detect_steam: bool,
     force_settings: BTreeSet<String>,
     write_group: String,
+    descriptions: BTreeMap<String, String>,
     pub profiles: ProfileSet,
     /// The top-level keys the file sets that are not profiles (`poll_interval` …).
     pub other_keys: Vec<&'static str>,
@@ -91,6 +100,11 @@ pub struct Config {
     pub write_group: String,
     /// The profiles of the declarative file, as written.
     pub declared: ProfileSet,
+    /// What the configuration says a free setting is for (`[descriptions]`), by name.
+    pub descriptions: BTreeMap<String, String>,
+    /// Free settings of the second layer that are not in use, because the declarative file
+    /// does not offer them (any more): one line each, saying where and why.
+    pub refused: Vec<String>,
     /// The profiles of the file the daemon writes, as written.
     pub state: ProfileSet,
 }
@@ -105,8 +119,13 @@ struct RawProfile {
     power_profile: Option<PowerProfile>,
     /// The older spelling of `power_profile`, see [`power_profile`].
     performance: Option<bool>,
+    scx_scheduler: Option<ScxScheduler>,
+    scx_mode: Option<ScxMode>,
     start: Option<String>,
     stop: Option<String>,
+    /// Free settings, see [`free_settings`].
+    sysfs: Option<BTreeMap<String, RawValue>>,
+    sysctl: Option<BTreeMap<String, RawValue>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,8 +141,57 @@ struct RawRegex {
     power_profile: Option<PowerProfile>,
     /// The older spelling of `power_profile`, see [`power_profile`].
     performance: Option<bool>,
+    scx_scheduler: Option<ScxScheduler>,
+    scx_mode: Option<ScxMode>,
     start: Option<String>,
     stop: Option<String>,
+    /// Free settings, see [`free_settings`].
+    sysfs: Option<BTreeMap<String, RawValue>>,
+    sysctl: Option<BTreeMap<String, RawValue>>,
+}
+
+/// The value of a free setting as a file takes it: text, or a whole number for convenience.
+#[derive(Debug)]
+struct RawValue(String);
+
+impl<'de> Deserialize<'de> for RawValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<RawValue, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = RawValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a text or a whole number (the value written to the file)")
+            }
+            fn visit_str<E>(self, text: &str) -> Result<RawValue, E> {
+                Ok(RawValue(text.to_string()))
+            }
+            fn visit_i64<E>(self, number: i64) -> Result<RawValue, E> {
+                Ok(RawValue(number.to_string()))
+            }
+            fn visit_u64<E>(self, number: u64) -> Result<RawValue, E> {
+                Ok(RawValue(number.to_string()))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// The free settings of one profile table, checked: per name the value, None for `"keep"`.
+fn free_settings(
+    sysfs: Option<BTreeMap<String, RawValue>>,
+    sysctl: Option<BTreeMap<String, RawValue>>,
+) -> Result<BTreeMap<String, Option<String>>, String> {
+    let mut settings = BTreeMap::new();
+    let tables = [(free::Kind::Sysfs, sysfs), (free::Kind::Sysctl, sysctl)];
+    for (kind, table) in tables {
+        for (key, raw) in table.into_iter().flatten() {
+            let name = free::name(kind, &key)?;
+            let value = free::value(&raw.0)
+                .map_err(|error| format!("{} \"{key}\": {error}", kind.table()))?;
+            settings.insert(name, value);
+        }
+    }
+    Ok(settings)
 }
 
 /// A setting of the machine, by the name profiles use for it. What `force_settings` lists; a
@@ -136,6 +204,7 @@ enum SettingName {
     PowerProfile,
     /// The older name of `power_profile`.
     Performance,
+    ScxScheduler,
 }
 
 impl SettingName {
@@ -144,6 +213,7 @@ impl SettingName {
             SettingName::X3dMode => "x3d_mode",
             SettingName::DisableSplitLock => "disable_split_lock",
             SettingName::PowerProfile | SettingName::Performance => "power_profile",
+            SettingName::ScxScheduler => "scx_scheduler",
         }
     }
 }
@@ -160,6 +230,7 @@ struct RawConfig {
     detect_steam: Option<bool>,
     force_settings: Option<Vec<SettingName>>,
     write_group: Option<String>,
+    descriptions: Option<BTreeMap<String, String>>,
     default: Option<RawProfile>,
     #[serde(default)]
     regex: Vec<RawRegex>,
@@ -191,8 +262,11 @@ impl RawProfile {
             x3d_mode: self.x3d_mode,
             disable_split_lock: self.disable_split_lock,
             power_profile: power_profile(self.power_profile, self.performance)?,
+            scx_scheduler: self.scx_scheduler.take(),
+            scx_mode: self.scx_mode,
             start: self.start.take(),
             stop: self.stop.take(),
+            free: free_settings(self.sysfs.take(), self.sysctl.take())?,
         })
     }
 
@@ -216,8 +290,12 @@ impl RawRegex {
             disable_split_lock: self.disable_split_lock,
             power_profile: power_profile(self.power_profile, self.performance)
                 .map_err(|error| format!("regex \"{}\": {error}", self.name))?,
+            scx_scheduler: self.scx_scheduler.take(),
+            scx_mode: self.scx_mode,
             start: self.start.take(),
             stop: self.stop.take(),
+            free: free_settings(self.sysfs.take(), self.sysctl.take())
+                .map_err(|error| format!("regex \"{}\": {error}", self.name))?,
         })
     }
 
@@ -273,6 +351,27 @@ fn migrate(doc: &mut toml::Table, migrations: &[Migration]) -> Result<bool, Stri
     Ok(true)
 }
 
+/// A free setting in `force_settings` gets a message of its own: forcing is about the hardware
+/// detection, which does not judge free settings - they are written wherever their file is
+/// there and writable.
+fn force_settings_free(doc: &toml::Table) -> Result<(), String> {
+    let names = doc
+        .get("force_settings")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_str);
+    for name in names {
+        if free::Kind::of(name).is_some() {
+            return Err(format!(
+                "force_settings: \"{name}\" is a free setting; those are written wherever \
+                 their file exists and is writable, so there is nothing to force"
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Document {
     pub fn parse(text: &str) -> Result<Document, String> {
         Document::parse_with(text, MIGRATIONS)
@@ -280,6 +379,7 @@ impl Document {
 
     fn parse_with(text: &str, migrations: &[Migration]) -> Result<Document, String> {
         let mut doc: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+        force_settings_free(&doc)?;
         let raw: RawConfig = if migrate(&mut doc, migrations)? {
             doc.try_into().map_err(|e| e.to_string())?
         } else {
@@ -297,6 +397,7 @@ impl Document {
             ("detect_steam", raw.detect_steam.is_some()),
             ("force_settings", raw.force_settings.is_some()),
             ("write_group", raw.write_group.is_some()),
+            ("descriptions", raw.descriptions.is_some()),
         ]
         .into_iter()
         .filter_map(|(key, set)| set.then_some(key))
@@ -317,6 +418,21 @@ impl Document {
                 "write_group: must be the name of one group, e.g. \"wheel\" or \"sudo\""
                     .to_string(),
             );
+        }
+        let mut descriptions = BTreeMap::new();
+        for (key, text) in raw.descriptions.unwrap_or_default() {
+            let kind = free::Kind::of(&key).ok_or_else(|| {
+                format!(
+                    "descriptions: \"{key}\" is no free setting; name a sysfs file by its path \
+                     or a sysctl by its dotted name"
+                )
+            })?;
+            let name = free::name(kind, &key).map_err(|error| format!("descriptions: {error}"))?;
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if text.is_empty() {
+                return Err(format!("descriptions: \"{key}\": the description is empty"));
+            }
+            descriptions.insert(name, text);
         }
         let general = match raw.default {
             Some(table) if table.name.is_some() || table.ignore.is_some() => {
@@ -376,6 +492,7 @@ impl Document {
                 .map(|setting| setting.key().to_string())
                 .collect(),
             write_group,
+            descriptions,
             profiles: ProfileSet {
                 general,
                 regex,
@@ -393,13 +510,66 @@ impl ProfileSet {
     /// they are an error here.
     pub fn parse(text: &str) -> Result<ProfileSet, String> {
         let document = Document::parse(text)?;
-        match document.other_keys.first() {
-            Some(key) => Err(format!(
+        if let Some(key) = document.other_keys.first() {
+            return Err(format!(
                 "{key}: this file holds profiles only ([default], [[regex]], [games.<key>]); \
                  '{key}' belongs into the declarative configuration"
-            )),
-            None => Ok(document.profiles),
+            ));
         }
+        Ok(document.profiles)
+    }
+
+    /// Every profile table with the place a message names it by.
+    fn tables(&self) -> impl Iterator<Item = (String, &Layer)> {
+        let general = self
+            .general
+            .iter()
+            .map(|layer| ("default".to_string(), layer));
+        let regex = self
+            .regex
+            .iter()
+            .map(|rule| (format!("regex \"{}\"", rule.name), &rule.layer));
+        let games = self
+            .games
+            .iter()
+            .map(|(key, game)| (format!("games.{key}"), &game.layer));
+        general.chain(regex).chain(games)
+    }
+
+    /// What a profile outside this file may choose for each free setting: per name the values
+    /// the profiles of this file give it ("keep" is always a choice and not listed).
+    pub fn free_choices(&self) -> Choices {
+        let mut choices = Choices::new();
+        for (_, layer) in self.tables() {
+            for (name, value) in &layer.free {
+                let values = choices.entry(name.clone()).or_default();
+                values.extend(value.clone());
+            }
+        }
+        choices
+    }
+
+    /// An error naming the first free setting of these profiles that is no choice of
+    /// `choices` (see [`CHOICES_ONLY`]).
+    pub fn only_choices(&self, choices: &Choices) -> Result<(), String> {
+        for (place, layer) in self.tables() {
+            if let Some(why) = unchosen(layer, choices).into_iter().next() {
+                return Err(format!("{place}: {why}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every free setting a profile of this file names, "keep" included.
+    pub fn free_names(&self) -> BTreeSet<String> {
+        let layers = self
+            .general
+            .iter()
+            .chain(self.regex.iter().map(|rule| &rule.layer))
+            .chain(self.games.values().map(|game| &game.layer));
+        layers
+            .flat_map(|layer| layer.free.keys().cloned())
+            .collect()
     }
 
     #[cfg(test)]
@@ -434,11 +604,31 @@ impl ProfileSet {
             if let Some(profile) = layer.power_profile {
                 table.insert("power_profile".to_string(), profile.key().into());
             }
+            if let Some(scheduler) = &layer.scx_scheduler {
+                table.insert("scx_scheduler".to_string(), scheduler.key().into());
+            }
+            if let Some(mode) = layer.scx_mode {
+                table.insert("scx_mode".to_string(), mode.key().into());
+            }
             if let Some(start) = &layer.start {
                 table.insert("start".to_string(), start.as_str().into());
             }
             if let Some(stop) = &layer.stop {
                 table.insert("stop".to_string(), stop.as_str().into());
+            }
+            for kind in [free::Kind::Sysfs, free::Kind::Sysctl] {
+                let entries: toml::Table = layer
+                    .free
+                    .iter()
+                    .filter(|(name, _)| free::Kind::of(name) == Some(kind))
+                    .map(|(name, value)| {
+                        let value = value.as_deref().unwrap_or(free::KEEP);
+                        (name.clone(), toml::Value::from(value))
+                    })
+                    .collect();
+                if !entries.is_empty() {
+                    table.insert(kind.table().to_string(), entries.into());
+                }
             }
         }
 
@@ -481,6 +671,40 @@ impl ProfileSet {
         }
         toml::to_string(&doc).unwrap_or_default()
     }
+}
+
+/// Per free setting the values a profile outside the declarative file may choose.
+pub type Choices = BTreeMap<String, BTreeSet<String>>;
+
+/// The free settings of a layer that are no choice of `choices`, each said in words.
+pub fn unchosen(layer: &Layer, choices: &Choices) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (name, value) in &layer.free {
+        let kind = free::Kind::of(name).map_or("", free::Kind::table);
+        let Some(values) = choices.get(name) else {
+            wrong.push(format!(
+                "{kind} \"{name}\": the declarative configuration does not name this setting; \
+                 {CHOICES_ONLY}"
+            ));
+            continue;
+        };
+        if let Some(value) = value.as_ref().filter(|value| !values.contains(*value)) {
+            let offered = values
+                .iter()
+                .map(|v| format!("\"{v}\""))
+                .collect::<Vec<_>>();
+            let offered = if offered.is_empty() {
+                "none, only \"keep\"".to_string()
+            } else {
+                offered.join(", ")
+            };
+            wrong.push(format!(
+                "{kind} \"{name}\" = \"{value}\": the declarative configuration offers {offered} \
+                 for this setting; {CHOICES_ONLY}"
+            ));
+        }
+    }
+    wrong
 }
 
 /// One profile as the socket protocol hands it over (docs/protocol.md, "A profile as JSON").
@@ -588,6 +812,8 @@ impl Config {
             force_settings: document.force_settings,
             write_group: document.write_group,
             declared: document.profiles,
+            descriptions: document.descriptions,
+            refused: Vec::new(),
             state: ProfileSet::default(),
         };
         config.overlay(state);
@@ -607,8 +833,35 @@ impl Config {
     /// The regex profiles of both layers are tried by `priority`; on a tie those of `state`
     /// come before the declarative ones, within a layer the order of the file decides. That
     /// is the order they are handed to `RegexProfiles::new` in, which keeps it among equals.
+    ///
+    /// Free settings of `state` are only what the declarative file offers
+    /// ([`ProfileSet::free_choices`]); any other is taken out and named in `refused`, so that
+    /// nothing but a declared value is ever written, whatever the daemon's file holds.
     fn overlay(&mut self, mut state: ProfileSet) {
         state.mark(Source::State);
+        let choices = self.declared.free_choices();
+        self.refused.clear();
+        let mut refuse = |place: String, layer: &mut Layer| {
+            let wrong = unchosen(layer, &choices);
+            if !wrong.is_empty() {
+                layer.free.retain(|name, value| {
+                    choices
+                        .get(name)
+                        .is_some_and(|values| value.as_ref().is_none_or(|v| values.contains(v)))
+                });
+                self.refused
+                    .extend(wrong.into_iter().map(|why| format!("{place}: {why}")));
+            }
+        };
+        if let Some(layer) = &mut state.general {
+            refuse("default".to_string(), layer);
+        }
+        for rule in &mut state.regex {
+            refuse(format!("regex \"{}\"", rule.name), &mut rule.layer);
+        }
+        for (key, game) in &mut state.games {
+            refuse(format!("games.{key}"), &mut game.layer);
+        }
         self.general = state
             .general
             .clone()
@@ -638,6 +891,12 @@ impl Config {
     pub fn load(path: &str) -> Result<Config, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
         Config::parse(&text).map_err(|e| format!("{path}: {e}"))
+    }
+
+    /// Every free setting the configuration names. The second layer only names what the
+    /// declarative file does.
+    pub fn free_names(&self) -> BTreeSet<String> {
+        self.declared.free_names()
     }
 
     /// The file the general profile in effect is written in. None: no file has one.
@@ -848,6 +1107,79 @@ mod tests {
     }
 
     #[test]
+    fn a_sched_ext_scheduler_and_its_mode_are_set_in_every_kind_of_profile() {
+        let config = Config::parse(
+            r#"
+            [default]
+            scx_scheduler = "scx_lavd"
+            scx_mode = "gaming"
+
+            [[regex]]
+            name = "wine"
+            pattern = '\.exe$'
+            scx_scheduler = "scx_bpfland"
+
+            [games.1]
+            scx_mode = "lowlatency"
+
+            [games.2]
+            scx_scheduler = "none"
+
+            [games.3]
+            scx_scheduler = "keep"
+            "#,
+        )
+        .unwrap();
+        // the built-in value leaves the scheduler alone
+        assert_eq!(Config::parse("").unwrap().default.scx_wish(), None);
+        assert_eq!(
+            config.default.scx_scheduler,
+            ScxScheduler::Named("scx_lavd".to_string())
+        );
+        let of = |key: &str| config.resolve(key, config.regex.winner(key, &[]));
+        assert_eq!(
+            of("1").profile.scx_wish().as_deref(),
+            Some("scx_lavd/lowlatency")
+        );
+        assert_eq!(of("1").why.fields.scx_scheduler, Origin::General);
+        assert_eq!(of("2").profile.scx_wish().as_deref(), Some("none"));
+        assert_eq!(of("3").profile.scx_wish(), None);
+        // the mode comes from [default], the scheduler from the regex profile
+        assert_eq!(
+            of("game.exe").profile.scx_wish().as_deref(),
+            Some("scx_bpfland/gaming")
+        );
+
+        for (wrong, key) in [
+            ("scx_scheduler = \"scx lavd\"", "scx_scheduler"),
+            ("scx_scheduler = \"\"", "scx_scheduler"),
+            ("scx_scheduler = true", "scx_scheduler"),
+            ("scx_mode = \"turbo\"", "scx_mode"),
+            ("scx_mode = \"Gaming\"", "scx_mode"),
+            ("scx_mode = 1", "scx_mode"),
+        ] {
+            let error = Config::parse(&format!("[default]\n{wrong}")).unwrap_err();
+            assert!(error.contains(key), "{wrong}: {error}");
+        }
+        // settings of a profile, not of the file
+        assert!(Config::parse("scx_scheduler = \"scx_lavd\"").is_err());
+
+        // written back as read
+        let text = config.declared.to_toml();
+        let again = ProfileSet::parse(&text).unwrap();
+        assert_eq!(again.general, config.declared.general);
+        assert_eq!(again.games, config.declared.games);
+        assert_eq!(again.regex[0].layer, config.declared.regex[0].layer);
+        assert!(text.contains("scx_scheduler = \"none\""), "{text}");
+
+        let forced = Config::parse("force_settings = [\"scx_scheduler\"]").unwrap();
+        assert_eq!(
+            forced.force_settings.iter().collect::<Vec<_>>(),
+            ["scx_scheduler"]
+        );
+    }
+
+    #[test]
     fn performance_is_still_read_as_the_older_spelling_of_power_profile() {
         let old = Config::parse(
             "[default]\nperformance = false\n\
@@ -925,6 +1257,335 @@ mod tests {
         assert_eq!(again.general, read.general);
         assert_eq!(again.games, read.games);
         assert_eq!(again.regex[0].layer, read.regex[0].layer);
+    }
+
+    const FREE: &str = r#"
+        [default.sysfs]
+        "/sys/kernel/mm/transparent_hugepage/enabled" = "madvise"
+        [default.sysctl]
+        "vm.compaction_proactiveness" = 0
+        "kernel.printk" = "4	4  1 7"
+
+        [[regex]]
+        name = "wine"
+        pattern = '\.exe$'
+        sysctl = { "vm.compaction_proactiveness" = 10, "vm.max_map_count" = 2147483642 }
+
+        [games."wow.exe".sysfs]
+        "/sys/kernel/mm/transparent_hugepage/enabled" = "always"
+        [games."wow.exe".sysctl]
+        "vm.compaction_proactiveness" = "keep"
+    "#;
+
+    fn free(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn free_settings_are_laid_over_each_other_key_by_key() {
+        let config = Config::parse(FREE).unwrap();
+        let thp = "/sys/kernel/mm/transparent_hugepage/enabled";
+        // [default] alone; numbers are taken as text, white space as one space
+        let steam = config.resolve("427520", None);
+        assert_eq!(
+            steam.profile.free,
+            free(&[
+                ("kernel.printk", "4 4 1 7"),
+                (thp, "madvise"),
+                ("vm.compaction_proactiveness", "0"),
+            ])
+        );
+        assert_eq!(steam.why.fields.free[thp], Origin::General);
+        // the regex profile changes one sysctl and adds one
+        let hots = config.resolve("hots.exe", rule(&config, "hots.exe"));
+        assert_eq!(hots.profile.free["vm.compaction_proactiveness"], "10");
+        assert_eq!(hots.profile.free["vm.max_map_count"], "2147483642");
+        assert_eq!(hots.profile.free[thp], "madvise");
+        assert_eq!(
+            hots.why.fields.free["vm.compaction_proactiveness"],
+            regex_origin("wine")
+        );
+        // the game profile overrides the file and keeps compaction as it is
+        let wow = config.resolve("wow.exe", rule(&config, "wow.exe"));
+        assert_eq!(wow.profile.free[thp], "always");
+        assert!(!wow.profile.free.contains_key("vm.compaction_proactiveness"));
+        assert_eq!(wow.profile.free["vm.max_map_count"], "2147483642");
+        assert_eq!(wow.why.fields.free[thp], game_origin("wow.exe"));
+        assert!(wow.profile.describe().contains(&format!("{thp}=always")));
+        assert_eq!(
+            config.free_names().into_iter().collect::<Vec<_>>(),
+            [
+                thp,
+                "kernel.printk",
+                "vm.compaction_proactiveness",
+                "vm.max_map_count"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_free_setting_must_name_a_file_below_sys_or_a_sysctl() {
+        for (text, wanted) in [
+            (
+                "[default.sysfs]\n\"/etc/shadow\" = \"x\"",
+                "default: sysfs \"/etc/shadow\": must be an absolute path below /sys",
+            ),
+            (
+                "[games.1.sysfs]\n\"/sys/kernel/../../etc/shadow\" = \"x\"",
+                "games.1: sysfs \"/sys/kernel/../../etc/shadow\": must be written plainly",
+            ),
+            (
+                "[[regex]]\nname = \"w\"\npattern = 'a'\nsysctl = { \"swappiness\" = 1 }",
+                "regex \"w\": sysctl \"swappiness\": must have at least two parts",
+            ),
+            (
+                "[default.sysctl]\n\"/proc/sys/vm/swappiness\" = 1",
+                "default: sysctl \"/proc/sys/vm/swappiness\": write the name as sysctl does",
+            ),
+            (
+                "[default.sysctl]\n\"kernel.split_lock_mitigate\" = 0",
+                "use that instead",
+            ),
+            (
+                "[default.sysctl]\n\"vm.swappiness\" = \"\"",
+                "the value is empty",
+            ),
+            (
+                "[default.sysctl]\n\"vm.swappiness\" = true",
+                "a text or a whole number",
+            ),
+            (
+                "[default.sysctl]\n\"vm.swappiness\" = 1.5",
+                "a text or a whole number",
+            ),
+            ("[default.sysfs]\n\"vm.swappiness\" = 1", "below /sys"),
+            ("sysctl = { \"vm.swappiness\" = 1 }", "sysctl"),
+        ] {
+            let error = Config::parse(text).unwrap_err();
+            assert!(error.contains(wanted), "{text}: {error}");
+        }
+    }
+
+    /// The choices `FREE` offers outside the declarative file.
+    fn free_choices() -> Choices {
+        Document::parse(FREE).unwrap().profiles.free_choices()
+    }
+
+    #[test]
+    fn the_declarative_file_offers_each_free_setting_with_the_values_it_gives_it() {
+        let choices = free_choices();
+        let values = |name: &str| choices[name].iter().cloned().collect::<Vec<_>>();
+        assert_eq!(values("vm.compaction_proactiveness"), ["0", "10"]);
+        assert_eq!(
+            values("/sys/kernel/mm/transparent_hugepage/enabled"),
+            ["always", "madvise"]
+        );
+        assert_eq!(values("vm.max_map_count"), ["2147483642"]);
+        // a setting a profile only keeps is a choice with "keep" alone
+        let kept = Document::parse("[games.1.sysctl]\n\"vm.swappiness\" = \"keep\"").unwrap();
+        assert!(kept.profiles.free_choices()["vm.swappiness"].is_empty());
+    }
+
+    #[test]
+    fn outside_the_declarative_file_free_settings_are_a_choice_among_its_values() {
+        let choices = free_choices();
+        // allowed: a value the declarative file gives the setting somewhere, "keep", nothing
+        for text in [
+            "[default.sysctl]\n\"vm.compaction_proactiveness\" = 10",
+            "[games.\"x.exe\".sysfs]\n\"/sys/kernel/mm/transparent_hugepage/enabled\" = \"madvise\"",
+            "[[regex]]\nname = \"w\"\npattern = 'a'\nsysctl = { \"vm.max_map_count\" = \"keep\" }",
+            "[games.1.sysctl]\n\"kernel.printk\" = \"4 4 1 7\"",
+            "[games.1]",
+        ] {
+            let set = ProfileSet::parse(text).unwrap();
+            assert_eq!(set.only_choices(&choices), Ok(()), "{text}");
+        }
+        // refused: a setting it does not name, and a value it does not give that setting
+        for (text, wanted) in [
+            (
+                "[default.sysctl]\n\"vm.swappiness\" = 10",
+                "default: sysctl \"vm.swappiness\": the declarative configuration does not name",
+            ),
+            (
+                "[games.1.sysctl]\n\"vm.swappiness\" = \"keep\"",
+                "games.1: sysctl \"vm.swappiness\": the declarative configuration does not name",
+            ),
+            (
+                "[games.1.sysctl]\n\"vm.compaction_proactiveness\" = 5",
+                "games.1: sysctl \"vm.compaction_proactiveness\" = \"5\": the declarative \
+                 configuration offers \"0\", \"10\" for this setting",
+            ),
+            (
+                "[[regex]]\nname = \"w\"\npattern = 'a'\nsysfs = { \"/sys/kernel/mm/transparent_hugepage/enabled\" = \"never\" }",
+                "regex \"w\": sysfs \"/sys/kernel/mm/transparent_hugepage/enabled\" = \"never\"",
+            ),
+            // a value of another setting is no value of this one
+            (
+                "[default.sysctl]\n\"vm.max_map_count\" = 0",
+                "offers \"2147483642\" for this setting",
+            ),
+        ] {
+            let error = ProfileSet::parse(text)
+                .unwrap()
+                .only_choices(&choices)
+                .unwrap_err();
+            assert!(error.contains(wanted), "{text}: {error}");
+            assert!(error.contains(CHOICES_ONLY), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_profile_from_the_socket_carries_free_settings_as_a_profile_of_the_file_does() {
+        let object = |json: serde_json::Value| match json {
+            serde_json::Value::Object(object) => object,
+            _ => unreachable!(),
+        };
+        let entry = Entry::from_json(object(serde_json::json!({"kind": "game", "key": "a",
+            "sysctl": {"vm.compaction_proactiveness": "10"},
+            "sysfs": {"/sys/kernel/mm/transparent_hugepage/enabled": "keep"}})))
+        .unwrap();
+        let Entry::Game(_, game) = entry else {
+            panic!()
+        };
+        assert_eq!(
+            game.layer.free["vm.compaction_proactiveness"].as_deref(),
+            Some("10")
+        );
+        assert_eq!(
+            game.layer.free["/sys/kernel/mm/transparent_hugepage/enabled"],
+            None
+        );
+        // the names are checked as in the file
+        for wrong in [
+            serde_json::json!({"kind": "general", "sysfs": {"/etc/shadow": "x"}}),
+            serde_json::json!({"kind": "general", "sysctl": {"vm..x": "1"}}),
+            serde_json::json!({"kind": "general", "sysctl": {"vm.swappiness": true}}),
+        ] {
+            assert!(
+                matches!(
+                    Entry::from_json(object(wrong.clone())),
+                    Err(EntryError::Profile(_))
+                ),
+                "{wrong}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_entry_of_the_second_layer_replaces_the_free_settings_as_a_whole() {
+        let declared = Document::parse(FREE).unwrap();
+        let state = ProfileSet::parse(
+            "[default]\nx3d_mode = \"keep\"\n\
+             [[regex]]\nname = \"wine\"\npattern = 'hots'\n\
+             [games.\"wow.exe\"]\npower_profile = \"balanced\"\n\
+             [games.\"wow.exe\".sysctl]\n\"vm.compaction_proactiveness\" = 10\n\
+             [games.\"new.exe\".sysfs]\n\"/sys/kernel/mm/transparent_hugepage/enabled\" = \"always\"",
+        )
+        .unwrap();
+        let config = Config::new(declared, state);
+        let thp = "/sys/kernel/mm/transparent_hugepage/enabled";
+        assert!(config.refused.is_empty(), "{:?}", config.refused);
+        // [default] of the second layer sets none: none from [default] any more
+        assert!(config.default.free.is_empty());
+        let hots = config.resolve("hots.exe", rule(&config, "hots.exe"));
+        assert!(hots.profile.free.is_empty(), "{:?}", hots.profile.free);
+        // wow.exe: its own choice; the declarative "always" is gone with the entry
+        let wow = config.resolve("wow.exe", None);
+        assert_eq!(wow.profile.free["vm.compaction_proactiveness"], "10");
+        assert!(!wow.profile.free.contains_key(thp));
+        let new = config.resolve("new.exe", None);
+        assert_eq!(new.profile.free[thp], "always");
+        // written and read back
+        let text = config.state.to_toml();
+        assert!(
+            text.contains("[games.\"wow.exe\".sysctl]\nvm.compaction_proactiveness = \"10\"")
+                || text.contains("\"vm.compaction_proactiveness\" = \"10\""),
+            "{text}"
+        );
+        let back = ProfileSet::parse(&text).unwrap();
+        let layers = |set: &ProfileSet| -> Vec<Layer> {
+            set.games.values().map(|game| game.layer.clone()).collect()
+        };
+        assert_eq!(layers(&back), layers(&config.state));
+    }
+
+    #[test]
+    fn a_free_setting_of_the_second_layer_the_declarative_file_does_not_offer_is_not_used() {
+        let state = ProfileSet::parse(
+            "[games.\"wow.exe\"]\nname = \"WoW\"\n\
+             [games.\"wow.exe\".sysctl]\n\"vm.compaction_proactiveness\" = 5\n\
+             \"vm.max_map_count\" = \"2147483642\"\n\"vm.swappiness\" = 1",
+        )
+        .unwrap();
+        let config = Config::new(Document::parse(FREE).unwrap(), state);
+        let wow = &config.state.games["wow.exe"];
+        assert_eq!(wow.name, "WoW", "the rest of the entry stays");
+        assert_eq!(
+            wow.layer.free.keys().collect::<Vec<_>>(),
+            ["vm.max_map_count"],
+            "only what the declarative file offers"
+        );
+        assert_eq!(config.refused.len(), 2, "{:?}", config.refused);
+        assert!(config.refused[0]
+            .starts_with("games.wow.exe: sysctl \"vm.compaction_proactiveness\" = \"5\""));
+        assert!(config.refused[1].starts_with("games.wow.exe: sysctl \"vm.swappiness\""));
+        // the declarative file alone offers nothing: all of it is refused
+        let bare = Config::new(Document::parse("").unwrap(), config.state.clone());
+        assert!(bare.state.games["wow.exe"].layer.free.is_empty());
+        assert_eq!(bare.refused.len(), 1);
+    }
+
+    #[test]
+    fn descriptions_say_what_a_free_setting_is_for_in_the_declarative_file_only() {
+        let config = Config::parse(
+            "[descriptions]\n\"vm.compaction_proactiveness\" = \"  Off while  playing \"\n\
+             \"/sys/kernel/mm/transparent_hugepage/enabled\" = \"THP\"\n\
+             [default.sysctl]\n\"vm.compaction_proactiveness\" = 0",
+        )
+        .unwrap();
+        assert_eq!(
+            config.descriptions["vm.compaction_proactiveness"],
+            "Off while playing"
+        );
+        assert_eq!(config.descriptions.len(), 2);
+        for (text, wanted) in [
+            ("[descriptions]\n\"x3d_mode\" = \"a\"", "is no free setting"),
+            (
+                "[descriptions]\n\"/etc/x\" = \"a\"",
+                "descriptions: sysfs \"/etc/x\"",
+            ),
+            (
+                "[descriptions]\n\"vm.swappiness\" = \" \"",
+                "the description is empty",
+            ),
+            ("[descriptions]\n\"vm.swappiness\" = 1", "expected a string"),
+            (
+                "[default.descriptions]\n\"vm.swappiness\" = \"a\"",
+                "descriptions",
+            ),
+        ] {
+            let error = Config::parse(text).unwrap_err();
+            assert!(error.contains(wanted), "{text}: {error}");
+        }
+        let state = ProfileSet::parse("[descriptions]\n\"vm.swappiness\" = \"a\"").unwrap_err();
+        assert!(
+            state.starts_with("descriptions: this file holds profiles only"),
+            "{state}"
+        );
+    }
+
+    #[test]
+    fn free_settings_cannot_be_forced() {
+        for name in ["vm.swappiness", "/sys/kernel/mm/ksm/run"] {
+            let error = Config::parse(&format!("force_settings = [\"{name}\"]")).unwrap_err();
+            assert!(
+                error.starts_with("force_settings: ") && error.contains("nothing to force"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

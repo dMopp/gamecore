@@ -1,11 +1,12 @@
 //! Property tests: what must hold for every configuration and every process, not only for the
 //! examples in the unit tests.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use proptest::prelude::*;
 
-use crate::config::{Config, PowerProfile, X3dMode};
+use crate::config::{Config, PowerProfile, ScxMode, ScxScheduler, X3dMode};
 use crate::profile::{self, Layer, Origin, RegexProfile, RegexProfiles, Target};
 use crate::scanner::{self, Proc};
 
@@ -29,21 +30,61 @@ fn power_profile() -> impl Strategy<Value = PowerProfile> {
     ]
 }
 
+fn scx_scheduler() -> impl Strategy<Value = ScxScheduler> {
+    prop_oneof![
+        Just(ScxScheduler::Keep),
+        Just(ScxScheduler::None),
+        "[a-z0-9_-]{1,16}".prop_filter_map("a word of its own", |name| {
+            ScxScheduler::try_from(name).ok()
+        }),
+    ]
+}
+
+/// A few free settings of both kinds, each with a value or "keep" (None).
+fn free_settings() -> impl Strategy<Value = BTreeMap<String, Option<String>>> {
+    let name = prop_oneof![
+        Just("vm.compaction_proactiveness".to_string()),
+        Just("kernel.sched_autogroup_enabled".to_string()),
+        Just("/sys/kernel/mm/transparent_hugepage/enabled".to_string()),
+    ];
+    let value = proptest::option::of(prop_oneof![
+        Just("0".to_string()),
+        Just("1".to_string()),
+        Just("madvise".to_string()),
+    ]);
+    proptest::collection::btree_map(name, value, 0..3)
+}
+
 fn layer() -> impl Strategy<Value = Layer> {
     (
         proptest::option::of(x3d_mode()),
         proptest::option::of(any::<bool>()),
         proptest::option::of(power_profile()),
+        proptest::option::of(scx_scheduler()),
+        proptest::option::of(proptest::sample::select(ScxMode::ALL.to_vec())),
         proptest::option::of(".{0,12}"),
         proptest::option::of(".{0,12}"),
+        free_settings(),
     )
         .prop_map(
-            |(x3d_mode, disable_split_lock, power_profile, start, stop)| Layer {
+            |(
                 x3d_mode,
                 disable_split_lock,
                 power_profile,
+                scx_scheduler,
+                scx_mode,
                 start,
                 stop,
+                free,
+            )| Layer {
+                x3d_mode,
+                disable_split_lock,
+                power_profile,
+                scx_scheduler,
+                scx_mode,
+                start,
+                stop,
+                free,
             },
         )
 }
@@ -84,11 +125,31 @@ fn toml_lines(layer: &Layer) -> String {
     if let Some(value) = layer.power_profile {
         lines.push_str(&format!("power_profile = \"{}\"\n", value.key()));
     }
+    if let Some(value) = &layer.scx_scheduler {
+        lines.push_str(&format!("scx_scheduler = \"{}\"\n", value.key()));
+    }
+    if let Some(value) = layer.scx_mode {
+        lines.push_str(&format!("scx_mode = \"{}\"\n", value.key()));
+    }
     if let Some(value) = &layer.start {
         lines.push_str(&format!("start = {}\n", toml_string(value)));
     }
     if let Some(value) = &layer.stop {
         lines.push_str(&format!("stop = {}\n", toml_string(value)));
+    }
+    for table in ["sysfs", "sysctl"] {
+        let entries: Vec<String> = layer
+            .free
+            .iter()
+            .filter(|(name, _)| name.starts_with('/') == (table == "sysfs"))
+            .map(|(name, value)| {
+                let value = value.as_deref().unwrap_or("keep");
+                format!("{} = {}", toml_string(name), toml_string(value))
+            })
+            .collect();
+        if !entries.is_empty() {
+            lines.push_str(&format!("{table} = {{ {} }}\n", entries.join(", ")));
+        }
     }
     lines
 }
@@ -373,6 +434,22 @@ proptest! {
                 prop_assert_eq!(&why.stop, &Origin::Builtin);
             }
         }
+        // every free setting is a field of its own; "keep" in the strongest layer leaves it out
+        let names: BTreeSet<&String> = layers.iter().flat_map(|(_, l)| l.free.keys()).collect();
+        for name in names {
+            let (origin, layer) = strongest(&|l| l.free.contains_key(name)).unwrap();
+            match &layer.free[name] {
+                Some(value) => {
+                    prop_assert_eq!(profile.free.get(name), Some(value));
+                    prop_assert_eq!(why.free.get(name), Some(origin));
+                }
+                None => {
+                    prop_assert_eq!(profile.free.get(name), None);
+                    prop_assert_eq!(why.free.get(name), None);
+                }
+            }
+        }
+        prop_assert!(profile.free.keys().all(|name| layers.iter().any(|(_, l)| l.free.contains_key(name))));
         let origins: Vec<Origin> = layers.iter().map(|(origin, _)| origin.clone()).collect();
         prop_assert_eq!(&resolved.why.layers, &origins);
     }
@@ -416,6 +493,20 @@ proptest! {
         match &top.stop {
             Some(value) => prop_assert_eq!((&a.stop, &aw.stop), (value, &game)),
             None => prop_assert_eq!((&a.stop, &aw.stop), (&b.stop, &bw.stop)),
+        }
+        let names: BTreeSet<&String> = b.free.keys().chain(a.free.keys()).collect();
+        for name in names {
+            match top.free.get(name) {
+                Some(Some(value)) => prop_assert_eq!(
+                    (a.free.get(name), aw.free.get(name)),
+                    (Some(value), Some(&game))
+                ),
+                Some(None) => prop_assert_eq!(a.free.get(name), None),
+                None => prop_assert_eq!(
+                    (a.free.get(name), aw.free.get(name)),
+                    (b.free.get(name), bw.free.get(name))
+                ),
+            }
         }
     }
 

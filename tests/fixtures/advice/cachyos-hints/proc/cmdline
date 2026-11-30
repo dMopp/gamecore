@@ -1,0 +1,1 @@
+BOOT_IMAGE=/vmlinuz-linux-cachyos root=UUID=0000 rw amd_pstate=disable nvidia_drm.modeset=0

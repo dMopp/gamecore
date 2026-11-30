@@ -15,6 +15,8 @@ rustPlatform.buildRustPackage {
       ../config.example.toml
       # the built-in templates, to tell which regex profiles come from them
       ../src/templates
+      # what the window says about free settings, the same files the daemon reads
+      ../src/free
       # a test checks that every section the window links to is there
       ../docs/troubleshooting.md
       ../data/io.github.dmopp.GameCore.desktop

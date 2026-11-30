@@ -1,0 +1,1 @@
+initrd=\EFI\nixos\initrd.efi init=/nix/store/system/init loglevel=4

@@ -1,11 +1,10 @@
 [package]
 name = "gamecore-ui"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 edition = "2021"
 description = "GTK4/libadwaita interface for the GameCore daemon"
 license = "MIT"
 repository = "https://github.com/dMopp/gamecore"
-homepage = "https://github.com/dMopp/gamecore"
 readme = "../README.md"
 
 [dependencies]

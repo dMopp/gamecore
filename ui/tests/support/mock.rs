@@ -45,6 +45,9 @@ pub struct State {
     /// Says which regex profiles come from a template (`template`, `templates`); false as
     /// the daemons before that.
     pub templates: bool,
+    /// Knows the sched_ext scheduler (`scx_scheduler`, `scx_mode`); false as the daemons
+    /// before that, which refuse the keys.
+    pub scx: bool,
     /// Every request that came in: method and params.
     pub calls: Vec<(String, Value)>,
     subscribers: Vec<UnixStream>,
@@ -214,6 +217,10 @@ impl State {
             "profiles": profiles,
             "regex_order": self.regex_order(),
         });
+        if self.scx {
+            list["builtin"]["scx_scheduler"] = json!("keep");
+            list["builtin"]["scx_mode"] = json!("auto");
+        }
         if self.templates {
             let names: Vec<Option<String>> = wine_template()
                 .into_iter()
@@ -284,7 +291,7 @@ impl State {
         let running = self.status["games"]
             .as_array()
             .is_some_and(|games| games.iter().any(|game| game["key"] == json!(key)));
-        json!({
+        let mut answer = json!({
             "key": key,
             "name": game.and_then(|profile| profile.name.clone()).unwrap_or_else(|| key.clone()),
             "recognised": game.is_some() || regex.is_some() || is_appid(&key),
@@ -318,7 +325,14 @@ impl State {
                     origin(&effective.power_profile.origin),
                 )
             }
-        })
+        });
+        if self.scx {
+            answer["profile"]["scx_scheduler"] = json!(effective.scx_scheduler.value);
+            answer["profile"]["scx_mode"] = json!(effective.scx_mode.value);
+            answer["why"]["fields"]["scx_scheduler"] = origin(&effective.scx_scheduler.origin);
+            answer["why"]["fields"]["scx_mode"] = origin(&effective.scx_mode.origin);
+        }
+        answer
     }
 
     /// A process with what the configuration makes of it.
@@ -377,6 +391,7 @@ impl State {
             KNOWN.contains(&key)
                 || key == "stop"
                 || (key == "power_profile" && self.power == PowerForm::Named)
+                || (matches!(key, "scx_scheduler" | "scx_mode") && self.scx)
         };
         if let Some(unknown) = object.keys().find(|key| !known(key)) {
             return refuse(2, "invalid_profile", format!("unknown key '{unknown}'"));
@@ -859,7 +874,7 @@ impl State {
                     PowerForm::Switch => 1,
                     PowerForm::Named => 2,
                 },
-                "version": "0.1.0-alpha.1", "pid": std::process::id(), "started": 1764412800u64,
+                "version": "0.1.0-alpha.2", "pid": std::process::id(), "started": 1764412800u64,
                 "dry_run": false, "write": self.write, "write_group": "wheel", "revision": self.revision,
             })),
             "status" => Ok(self.status.clone()),
@@ -1003,6 +1018,7 @@ impl Mock {
             storage_fails: false,
             power: PowerForm::Named,
             templates: true,
+            scx: false,
             calls: Vec::new(),
             subscribers: Vec::new(),
             connections: Vec::new(),

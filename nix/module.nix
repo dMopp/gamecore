@@ -74,8 +74,22 @@ in
         `"performance"`, `"balanced"`, `"power-saver"` or `"keep"`. The older
         `performance = true` / `false` still means `"performance"` / `"keep"`.
 
+        `scx_scheduler` is the sched_ext scheduler scx_loader runs while the game is on: a
+        name scx_loader lists and finds installed (`gamecore hardware` shows them; on NixOS
+        the packages of `services.scx-loader.schedsPackages`), `"none"` (none while the
+        game runs) or `"keep"`, the default; `scx_mode` is its mode (`"auto"`, `"gaming"`,
+        `"powersave"`, `"lowlatency"`, `"server"`). It needs `services.scx-loader.enable`
+        and a kernel with sched_ext; the service needs no further rights for it.
+
+        `sysfs` and `sysctl` in a profile are free settings: any file below /sys by its
+        path, any sysctl by its name, with the value it has while the game runs, e.g.
+        `default.sysctl."vm.compaction_proactiveness" = 0;`. They are restored like the
+        built-in settings. Only this file brings new ones; the window and the socket can only
+        choose among the settings and values named here, or "keep". `descriptions` (a table
+        by setting name) says in your words what one is for.
+
         `force_settings` lists settings (`"x3d_mode"`, `"disable_split_lock"`,
-        `"power_profile"`) that are written although GameCore's hardware detection says they
+        `"power_profile"`, `"scx_scheduler"`) that are written although GameCore's hardware detection says they
         have no effect on the machine; `gamecore hardware` shows what it found. Naming one
         that works anyway changes nothing, so the list can be shared between machines.
 
@@ -97,8 +111,8 @@ in
       # boot the two orders would form a cycle; here it is started through the bus when first
       # asked. GameCore picks the way to the power profile when a game starts, so it does not
       # need it earlier.
-      # busctl, to talk to power-profiles-daemon; systemd-run, to run start/stop commands as
-      # units of their own, outside this service
+      # busctl, to talk to power-profiles-daemon and scx_loader; systemd-run, to run
+      # start/stop commands as units of their own, outside this service
       path = [ config.systemd.package ];
       # A changed configuration is loaded by the running daemon (SIGHUP); a restart would put
       # every setting back and apply it again under the games that are running. Only a change
@@ -119,9 +133,10 @@ in
         Restart = "on-failure";
         RestartSec = 2;
         # Stopping: SIGTERM goes to the daemon alone, not to every process of the unit. On
-        # its way out the daemon puts the settings back, the power profile through busctl -
-        # a child that would otherwise be hit by the same SIGTERM, leaving the profile where
-        # the game had it. What is left when the daemon has exited is killed.
+        # its way out the daemon puts the settings back, the power profile and the sched_ext
+        # scheduler through busctl - a child that would otherwise be hit by the same SIGTERM,
+        # leaving the setting where the game had it. What is left when the daemon has exited
+        # is killed.
         KillMode = "mixed";
         # status.json for `gamecore status`, restore.json to clean up after a crash,
         # games.json so that the next daemon takes over the games that are running.

@@ -11,10 +11,11 @@ What a profile can do while its game runs:
 | `x3d_mode` | On AMD X3D CPUs with two CCDs (7900X3D, 7950X3D, 9900X3D, 9950X3D): prefer the cores with the large 3D V-Cache (`cache`) or the faster-clocking ones (`frequency`) | the mode before the game |
 | `disable_split_lock` | Sets `kernel.split_lock_mitigate = 0`, so games that take split locks are not slowed down on purpose by the kernel | the value before the game |
 | `power_profile` | Switches power-profiles-daemon to the profile you name: `"performance"`, `"balanced"` or `"power-saver"`; `"keep"` leaves it alone (without power-profiles-daemon: the CPU governor, for `"performance"` only) | the profile before the game, unless you changed it by hand meanwhile |
+| `scx_scheduler`, `scx_mode` | Starts the sched_ext scheduler you name through scx_loader, in one of scx_loader's modes (`auto`, `gaming`, `powersave`, `lowlatency`, `server`); `"none"` stops a running one for the length of the game, `"keep"` (the default) leaves it alone | the scheduler and its mode before the game, or none, unless you switched it by hand meanwhile |
 | `start` / `stop` | Runs a shell command when the game starts and ends, as the user who plays, outside the GameCore service | – |
 
-A setting a machine does not have (no X3D CPU, no power-profiles-daemon) is skipped, and so is
-one that would change nothing there.
+A setting a machine does not have (no X3D CPU, no power-profiles-daemon, no scx_loader) is
+skipped, and so is one that would change nothing there.
 
 It is for people who play on Linux and want such settings per game instead of per launch
 option – above all on an AMD X3D processor with two CCDs, where the right mode differs from
@@ -36,9 +37,12 @@ GameCore is new and has run on **one kind of machine**. This is what has been tr
 
 | | How it was tried |
 |---|---|
-| The daemon as a system service, with real games | **Real hardware:** NixOS (systemd 262, kernel 7.3) on an AMD Ryzen 9 9950X3D, with games started by Steam and with World of Warcraft started by Battle.net, on development builds of the last two days before this version. A system update that replaced the service in the middle of a game: the new daemon took the game over and applied its settings again |
+| The daemon as a system service, with real games | **Real hardware:** NixOS (systemd 262, kernel 7.3) on an AMD Ryzen 9 9950X3D, with games started by Steam and with World of Warcraft started by Battle.net, on development builds up to the day of this version. A system update that replaced the service in the middle of a game: the new daemon took the game over and applied its settings again |
 | `x3d_mode`, power profile `performance` through power-profiles-daemon | **Real hardware**, same machine: switched when a game starts, put back when it ends |
 | The other power profiles (`balanced`, `power-saver`), a profile the machine does not offer | **Virtual machine only:** NixOS system test `power-profile` |
+| sched_ext scheduler (`scx_scheduler`, `scx_mode`) through scx_loader | **Real hardware, briefly:** one game, World of Warcraft, with `scx_lavd` in the `gaming` mode for about a minute – started from no scheduler and stopped again when the game ended. Two schedulers (`scx_lavd`, `scx_bpfland`), their modes, putting back the scheduler that ran before, several games, a restart and a kill of the service: **virtual machine only**, with the real scx_loader (system test `sched-ext`) |
+| Free settings (`sysfs`, `sysctl`) | **Real hardware, briefly:** `vm.compaction_proactiveness` set to `0` in two sessions of a minute or two (Oaken Tower, World of Warcraft) and put back when the last game ended. A `sysfs` file, several games, restart, `kill -9`, reload and the hardened service refusing what it must not write: **virtual machine only** (system test `free-settings`) |
+| Optimisation advice (`gamecore advice`) | **Real hardware:** the eight checks run on the development machine, where none of them finds anything to improve – so no tip has been shown for a real problem yet. The tips themselves: **tests and a virtual machine** (`vm`, scenario "Advice") |
 | `disable_split_lock` | **Virtual machine only.** The 9950X3D is a processor on which it has no effect, so it was never written on real hardware |
 | Power profile through the CPU governor (no power-profiles-daemon) | **Tests only**, against stand-in files |
 | The service's life: start, reload, restart, crash, stop; start and stop commands as the playing user | **Virtual machines:** NixOS system tests ([`nix/tests`](nix/tests)) |
@@ -75,6 +79,10 @@ socket and follows the system's light or dark style.
   regex editor shows the running programs a pattern matches while you type.
 - **Hardware:** the processor as GameCore sees it, and for each setting whether it does
   something on this machine.
+- **Advice:** what else could be set up for games on this machine, hints first, each with
+  what was found, why it matters, what to do (with a button that copies the command or the
+  NixOS line) and its sources; a hint can be hidden. The overview only says how many there
+  are. See [Optimisation advice](#optimisation-advice).
 
 Everyone can look; changing a profile is for root and members of the administrators' group
 (`wheel`, or what `write_group` names; [Who may do what](#who-may-do-what)), and the window
@@ -84,7 +92,7 @@ Where something is wrong – the service is not running, profiles cannot be chan
 has no effect – the window says what to do, and its "Troubleshooting" links lead to the
 matching section of [docs/troubleshooting.md](docs/troubleshooting.md).
 
-Keys: <kbd>Alt</kbd>+<kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd> switch the page,
+Keys: <kbd>Alt</kbd>+<kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd>/<kbd>4</kbd> switch the page,
 <kbd>Ctrl</kbd>+<kbd>N</kbd> makes a game profile, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd>
 a regex profile, <kbd>Ctrl</kbd>+<kbd>I</kbd> and <kbd>Ctrl</kbd>+<kbd>E</kbd> import and export.
 `gamecore-ui --socket PATH` talks to a daemon on another socket.
@@ -108,7 +116,7 @@ On NixOS the module writes the file, and `nixos-rebuild` checks it and reloads t
 ```nix
 # flake.nix
 inputs.gamecore = {
-  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.1.0-alpha.1.tar.gz";
+  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.1.0-alpha.2.tar.gz";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 
@@ -143,6 +151,40 @@ signal arrives), and a game that is running keeps its settings. Only a change to
 itself – a new GameCore package, `services.gamecore.verbose` – restarts it, and then the new
 daemon takes the running games over.
 
+**Built here, or downloaded from the cache.** The module builds `gamecore` and `gamecore-ui`
+with the nixpkgs of your system: in the example above they are compiled on your machine, and
+with `inputs.nixpkgs.follows` GameCore brings no nixpkgs of its own. The packages of each
+release are also in the binary cache `https://gamecore.cachix.org` (x86_64-linux), built with
+the nixpkgs in GameCore's `flake.lock`. Nix downloads a package only when its store path is
+the same, so to use the cache, leave out `follows` and give the module GameCore's own
+packages:
+
+```nix
+# flake.nix: without inputs.nixpkgs.follows
+inputs.gamecore.url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.1.0-alpha.2.tar.gz";
+
+# configuration, next to the settings above
+services.gamecore = {
+  package = inputs.gamecore.packages.${pkgs.stdenv.hostPlatform.system}.gamecore;
+  ui.package = inputs.gamecore.packages.${pkgs.stdenv.hostPlatform.system}.gamecore-ui;
+};
+nix.settings = {
+  substituters = [ "https://gamecore.cachix.org" ];
+  trusted-public-keys = [ "gamecore.cachix.org-1:Fi8kqrZt5MFGQXoXc2jUE2Qd88ZhP7cGtWCMYnTFmH8=" ];
+};
+```
+
+| | With `follows`: built here | Without: from the cache |
+| --- | --- | --- |
+| Compiling | GameCore is compiled again whenever your nixpkgs changes what it is built with | nothing; the packages are downloaded |
+| nixpkgs | one, your system's | a second one: GameCore's is fetched with the input, and the libraries of the packages (glibc, and GTK4 and libadwaita for the window) come in a second version next to your system's |
+| Updates of those libraries | with every update of your nixpkgs | only with a new GameCore release |
+| Trust | cache.nixos.org, as for the rest of the system | also the GameCore cache, whose key signs the packages you install |
+
+The two `nix.settings` lists add to `cache.nixos.org`, they do not replace it. They apply once
+a system with them is active: the rebuild that adds them still compiles GameCore, the next
+ones download it. On another architecture than x86_64-linux the packages are built either way.
+
 The packages are files attached to the [release](https://github.com/dMopp/gamecore/releases);
 `SHA256SUMS` there lists their checksums. They were built and installed in containers of each
 family ([`packaging/`](packaging/README.md) says how, and what that does not show); see
@@ -160,7 +202,7 @@ example with every setting commented out.
 Two packages: `gamecore` (daemon and command line) and `gamecore-ui` (the window).
 
 ```bash
-sudo pacman -U https://github.com/dMopp/gamecore/releases/download/v0.1.0-alpha.1/gamecore-0.1.0alpha.1-1-x86_64.pkg.tar.zst https://github.com/dMopp/gamecore/releases/download/v0.1.0-alpha.1/gamecore-ui-0.1.0alpha.1-1-x86_64.pkg.tar.zst
+sudo pacman -U https://github.com/dMopp/gamecore/releases/download/v0.1.0-alpha.2/gamecore-0.1.0alpha.2-1-x86_64.pkg.tar.zst https://github.com/dMopp/gamecore/releases/download/v0.1.0-alpha.2/gamecore-ui-0.1.0alpha.2-1-x86_64.pkg.tar.zst
 sudo systemctl enable --now gamecore
 gamecore-ui                       # or "GameCore" in the application menu
 ```
@@ -189,7 +231,7 @@ sudo rm -r /var/lib/gamecore      # the profiles made in the window, if there ar
 Two packages: `gamecore` (daemon and command line) and `gamecore-ui` (the window).
 
 ```bash
-sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.1.0-alpha.1/gamecore-0.1.0.alpha.1-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.1.0-alpha.1/gamecore-ui-0.1.0.alpha.1-1.fc45.x86_64.rpm
+sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.1.0-alpha.2/gamecore-0.1.0.alpha.2-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.1.0-alpha.2/gamecore-ui-0.1.0.alpha.2-1.fc45.x86_64.rpm
 sudo systemctl enable --now gamecore
 gamecore-ui                       # or "GameCore" in the application menu
 ```
@@ -211,9 +253,9 @@ sudo rm -r /var/lib/gamecore      # the profiles made in the window, if there ar
 after a reboot:
 
 ```bash
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-alpha.1/gamecore-0.1.0.alpha.1-1.fc45.x86_64.rpm
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-alpha.1/gamecore-ui-0.1.0.alpha.1-1.fc45.x86_64.rpm
-rpm-ostree install "$PWD"/gamecore-0.1.0.alpha.1-1.fc45.x86_64.rpm "$PWD"/gamecore-ui-0.1.0.alpha.1-1.fc45.x86_64.rpm
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-alpha.2/gamecore-0.1.0.alpha.2-1.fc45.x86_64.rpm
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-alpha.2/gamecore-ui-0.1.0.alpha.2-1.fc45.x86_64.rpm
+rpm-ostree install "$PWD"/gamecore-0.1.0.alpha.2-1.fc45.x86_64.rpm "$PWD"/gamecore-ui-0.1.0.alpha.2-1.fc45.x86_64.rpm
 systemctl reboot
 sudo systemctl enable --now gamecore
 ```
@@ -229,9 +271,9 @@ Two packages: `gamecore` (daemon and command line) and `gamecore-ui` (the window
 Debian 13 or Ubuntu 24.04 or newer; Debian 12 has no libadwaita the window can use.
 
 ```bash
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-alpha.1/gamecore_0.1.0.alpha.1-1_amd64.deb
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-alpha.1/gamecore-ui_0.1.0.alpha.1-1_amd64.deb
-sudo apt install ./gamecore_0.1.0.alpha.1-1_amd64.deb ./gamecore-ui_0.1.0.alpha.1-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-alpha.2/gamecore_0.1.0.alpha.2-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-alpha.2/gamecore-ui_0.1.0.alpha.2-1_amd64.deb
+sudo apt install ./gamecore_0.1.0.alpha.2-1_amd64.deb ./gamecore-ui_0.1.0.alpha.2-1_amd64.deb
 systemctl status gamecore         # the package enables and starts the service
 gamecore-ui                       # or "GameCore" in the application menu
 ```
@@ -292,6 +334,9 @@ Hybrid:   no
 
 Settings:
   power_profile          applicable      power-profiles-daemon is running; its profile is switched
+                                         -> offers: performance, balanced, power-saver
+  sched_ext              not applicable  scx_loader does not answer on the system bus
+                                         -> install scx_loader and the scx schedulers (on NixOS: services.scx-loader.enable)
   split_lock_mitigate    no effect       this processor reports bus-lock detection only, for which the kernel warns but never slows a program down
   x3d_mode               applicable      the kernel driver amd_x3d_vcache offers the switch between cache and frequency mode
 ```
@@ -311,6 +356,26 @@ Settings:
   applicable. A profile that names a power profile the machine does not offer is passed over
   with a remark (`gamecore check`, the log, `gamecore status`), like any setting that does not
   fit a machine.
+- **`scx_scheduler`** needs a kernel with sched_ext (Linux 6.12 or later,
+  `CONFIG_SCHED_CLASS_EXT`) and scx_loader, the service that starts and stops the scx
+  schedulers – the one `scxctl` talks to. GameCore has no list of schedulers of its own: they
+  are the ones scx_loader names (its property `SupportedSchedulers`) whose program is
+  installed where scx_loader looks for it – scx_loader starts a scheduler by name, so in the
+  PATH of its unit `scx_loader.service` (on NixOS the packages of
+  `services.scx-loader.schedsPackages`), which GameCore reads from systemd. `gamecore hardware`
+  lists them (`-> offers: …`), the ones scx_loader names but cannot find
+  (`-> not installed, not offered: …`), and the modes scx_loader has arguments of its own for,
+  per scheduler (`-> modes with arguments of their own: …`). In any other mode scx_loader runs
+  the scheduler with that scheduler's own defaults, as in `auto`; GameCore sets the mode all
+  the same, and `gamecore check` and the window say so. A scheduler that is not offered is
+  passed over with a remark (`scx_rusty is not installed`), like a power profile the machine
+  lacks. Should the detection be wrong – scx_loader started some other way, with another
+  PATH – `force_settings = ["scx_scheduler"]` hands a scheduler scx_loader names to it even
+  where its program is not found. Without sched_ext or
+  without scx_loader the setting is not applicable, with the reason. On NixOS scx_loader comes
+  with `services.scx-loader.enable = true;`; give the module at least one value, such as
+  `services.scx-loader.config.default_mode = "Auto";` – without any it writes an empty
+  `/etc/scx_loader.toml`, which scx_loader (1.1.3) refuses to start with.
 - **Intel processors with P- and E-cores** are recognised and their core types shown.
   GameCore deliberately has no setting for them for now: the kernel already prefers the
   P-cores, and nothing could be tested on real hardware yet.
@@ -360,6 +425,65 @@ tested against hand-made copies of `/sys` and `/proc`
 ([`tests/fixtures/hardware`](tests/fixtures/hardware)); Intel hybrid processors in particular
 have never been tried on real hardware. If GameCore gets your CPU wrong, the script in that
 directory captures the few files it reads.
+
+## Optimisation advice
+
+Beyond what GameCore switches itself, `gamecore advice` (and the Advice page of the window)
+looks at the machine and points out what else could be set up for games. Advice only: it reads
+`/proc`, `/sys`, `/dev` and `/etc/os-release`, changes nothing, and runs as the user who asks –
+some tips are about that user (may they open `/dev/ntsync`, what is their file limit, is this a
+Wayland session) – never in the service. The remedy is written for the distribution it runs
+on, chosen by `ID` and `ID_LIKE` in `/etc/os-release`: on NixOS a line for the configuration,
+never a command that changes `/etc`; on the Arch, Fedora and Debian families the command or
+file there; elsewhere a general text. Every tip names the source for the claim that it helps.
+
+```
+$ gamecore advice
+Remedies for: CachyOS (Arch family)
+
+1 hint:
+
+max-map-count – Memory map limit (vm.max_map_count)
+  found:   vm.max_map_count is 65530, below 1048576
+  why:     Some Windows games under Wine and Proton (DayZ, Hogwarts Legacy, Counter-Strike 2 are
+           named) map more memory areas than the kernel's old default of 65530 allows and crash or
+           do not start; Fedora, Arch and NixOS ship 1048576.
+  to do:   Arch ships 1048576 since filesystem 2024.04.07, so a file in /etc/sysctl.d probably
+           lowers it; remove that line, or set it again:
+             echo 'vm.max_map_count = 1048576' | sudo tee /etc/sysctl.d/99-max-map-count.conf && sudo sysctl --system
+  source:  Fedora change: Increase vm.max_map_count value – https://fedoraproject.org/wiki/Changes/IncreaseVmMaxMapCount
+           Arch Linux news: Increasing the default vm.max_map_count value – https://archlinux.org/news/increasing-the-default-vmmax_map_count-value/
+
+Fine:
+  ntsync           /dev/ntsync can be opened by this user (kernel 6.17.9-2-cachyos)
+  cpufreq-driver   the frequency driver is amd-pstate-epp
+  …
+```
+
+(A shortened example; `gamecore advice --root tests/fixtures/advice/cachyos-hints` shows a
+machine where every tip has a hint.)
+
+| Id | Hint when | Source |
+|---|---|---|
+| `ntsync` | kernel 6.14 or newer, but `/dev/ntsync` is missing (module not loaded) or this user cannot open it | [Wine 11.0 release notes](https://gitlab.winehq.org/wine/wine/-/releases/wine-11.0), [kernel documentation](https://docs.kernel.org/userspace-api/ntsync.html), [Proton README](https://github.com/ValveSoftware/Proton/blob/proton_11.0/README.md) |
+| `fd-limit` | ntsync is not usable and the hard file limit is below 524288 (esync needs one descriptor per object) | [README.esync](https://github.com/zfigura/wine/blob/esync/README.esync), [systemd 240 NEWS](https://github.com/systemd/systemd/blob/main/NEWS) |
+| `max-map-count` | `vm.max_map_count` below 1048576 | [Fedora change](https://fedoraproject.org/wiki/Changes/IncreaseVmMaxMapCount), [Arch news](https://archlinux.org/news/increasing-the-default-vmmax_map_count-value/) |
+| `cpufreq-driver` | an AMD processor uses `acpi-cpufreq` although the firmware offers CPPC | [kernel documentation](https://docs.kernel.org/admin-guide/pm/amd-pstate.html) |
+| `nvidia-modeset` | `nvidia_drm` modeset is off in a Wayland session | NVIDIA README: [GBM](https://download.nvidia.com/XFree86/Linux-x86_64/620.73.04/README/gbm.html), [KMS](https://download.nvidia.com/XFree86/Linux-x86_64/620.73.04/README/kms.html) |
+| `resizable-bar` | a graphics card's BAR is 256 MiB or less although it supports more | [NVIDIA](https://www.nvidia.com/en-us/geforce/news/geforce-rtx-30-series-resizable-bar-support/), [kernel ABI](https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-bus-pci) |
+| `competitors` | falcond or auto-cpufreq runs: they switch what GameCore switches | [falcond](https://github.com/PikaOS-Linux/falcond), [auto-cpufreq](https://github.com/AdnanHodzic/auto-cpufreq) |
+| `background-load` | a btrfs balance is running right now | [btrfs documentation](https://btrfs.readthedocs.io/en/latest/Balance.html) |
+
+A tip is a *hint* (something can be improved), *fine*, or *not applicable* (the machine lacks
+what it is about); only hints are shown in full. What decides whether one of GameCore's own
+settings works stays in [`gamecore hardware`](#what-fits-your-cpu); Feral GameMode has its own
+advice in [GameMode](#gamemode). `gamecore status` and the overview only say how many hints
+there are.
+
+`gamecore advice hide ID` (or "Hide this hint" in the window) stops showing a hint; it is
+still checked. The hidden ids are kept per user in `~/.config/gamecore/advice.toml`
+(`$XDG_CONFIG_HOME` if set); `gamecore advice --all` shows them too, `gamecore advice unhide
+ID` brings one back. `--json` prints everything, hidden tips marked.
 
 ## How games are recognised
 
@@ -411,8 +535,8 @@ power_profile = "balanced"
 A game profile beats a regex profile, and a regex profile beats the general profile:
 **game > regex > general**. The profiles are laid over each other field by field in that
 order, and a profile only overrides the settings it sets itself. Whatever no profile sets keeps
-GameCore's built-in value (cache mode, split-lock mitigation off, performance profile, no
-commands).
+GameCore's built-in value (cache mode, split-lock mitigation off, performance profile, the
+sched_ext scheduler left alone, no commands).
 
 In the example, `wow.exe` gets `power_profile = "balanced"` from its game profile,
 `x3d_mode = "frequency"` from the regex profile and `disable_split_lock = true` from
@@ -421,11 +545,37 @@ In the example, `wow.exe` gets `power_profile = "balanced"` from its game profil
 With several games at once the settings are combined: the cache mode wins over the frequency
 mode, a switch is on as soon as one game wants it, and of the power profiles the strongest
 wins (`performance` over `balanced` over `power-saver`; a game with `"keep"` asks for nothing).
+The sched_ext scheduler is the one of the game that started first; see below.
 Everything returns to its previous value when the last game that wanted it has ended.
 
 `performance = true` and `performance = false` are the older spelling of
 `power_profile = "performance"` and `power_profile = "keep"`. Existing files keep working;
 GameCore itself only writes `power_profile`. A profile with both keys is an error.
+
+### The sched_ext scheduler
+
+```toml
+[games."cyberpunk2077.exe"]
+scx_scheduler = "scx_lavd"   # a name scx_loader lists, "none" or "keep"
+scx_mode = "gaming"          # auto, gaming, powersave, lowlatency or server; auto if missing
+
+[games."factorio.exe"]
+scx_scheduler = "none"       # no sched_ext scheduler while it runs: the kernel's own
+```
+
+GameCore does not run the scheduler itself: scx_loader does, and GameCore asks it on the
+system bus to switch (`SwitchScheduler`) and, at the end, to switch back or to stop
+(`StopScheduler`). What ran before the game comes back as it was – the same scheduler in the
+same mode, or with the arguments it had been started with, or none. A scheduler switched by
+hand while the game runs (`scxctl switch …`) stays.
+
+`scx_scheduler` and `scx_mode` are inherited apart: a game profile can change only the mode of
+the scheduler `[default]` names. A mode only matters together with a scheduler by name.
+
+Of several games that run at once, the one that started first keeps its scheduler.
+Switching the scheduler holds every running game up for a moment, so a later game that wants
+another one waits until the first has ended; `gamecore status`, the window and the log say
+which game waits for what.
 
 ### Regex profiles
 
@@ -439,7 +589,7 @@ One `[[regex]]` table per profile; the order of the tables in the file matters (
 | `target` | What the pattern is matched against: `"name"`, the program name, or `"cmdline"`, the whole command line | `"name"` |
 | `priority` | If several regex profiles match a program, the highest priority wins; on a tie the profile that comes first in the file | `0` |
 | `ignore` | `true`: programs this profile wins for are not games | `false` |
-| `x3d_mode`, `disable_split_lock`, `power_profile`, `start`, `stop` | The settings, as in `[default]` | inherited |
+| `x3d_mode`, `disable_split_lock`, `power_profile`, `scx_scheduler`, `scx_mode`, `start`, `stop` | The settings, as in `[default]` | inherited |
 
 - **Only one regex profile applies to a program** – the winner. Regex profiles are not laid
   over each other.
@@ -486,6 +636,97 @@ An unknown key or value is an error (`gamecore check FILE`), not silently ignore
 `version` names the format of the file. A file written for a newer GameCore than the one
 reading it is refused with a message that says so; a file in an older format is migrated in
 memory when it is loaded. Version 1 is the only format so far.
+
+## Free settings
+
+Some values are worth changing while a game runs and have no setting of their own in GameCore
+– transparent huge pages, `vm.compaction_proactiveness`, the I/O scheduler of a disk. A profile
+can name them directly: files below `/sys` in a table `sysfs`, sysctls in a table `sysctl`,
+each with the value it is to have while the game runs.
+
+```toml
+[default.sysfs]
+"/sys/kernel/mm/transparent_hugepage/enabled" = "madvise"
+
+[default.sysctl]
+"vm.compaction_proactiveness" = 0
+
+[[regex]]
+name = "wine"
+pattern = '\.exe$'
+sysctl = { "vm.max_map_count" = 2147483642 }
+
+[games.427520.sysctl]
+"vm.compaction_proactiveness" = "keep"   # Factorio: leave it as it is
+```
+
+On NixOS the same goes into `services.gamecore.settings`:
+
+```nix
+services.gamecore.settings.default = {
+  sysfs."/sys/kernel/mm/transparent_hugepage/enabled" = "madvise";
+  sysctl."vm.compaction_proactiveness" = 0;
+};
+```
+
+- **The rules of the built-in settings apply.** Every entry is a field of its own, laid over
+  the others key by key: game > regex > general. `"keep"` leaves an inherited value alone for
+  that profile. A value goes back to what it was before when the last game that wanted it
+  ends, unless someone else changed it meanwhile. GameCore remembers what it changed
+  (`/run/gamecore/restore.json`), so a restart of the service, a crash or `kill -9` puts the
+  value back as well – also when the configuration no longer names the setting by then.
+  A reload writes only what changed.
+- **Several games at once:** the game that started first decides a free setting; when it
+  ends, the next oldest one does. A game with `"keep"` asks for nothing. The order is kept
+  across a restart of the service.
+- **Names.** A sysfs file by its absolute path below `/sys`, written plainly (no `.`, `..` or
+  `//`). Symbolic links, of which sysfs has many, are followed only while they stay below
+  `/sys`; a sysctl only while it stays below `/proc/sys`. A sysctl by its name as `sysctl`
+  writes it, with dots; in a part, `/` stands for a dot of the file name
+  (`net.ipv4.conf.eth0/100.forwarding` for the interface `eth0.100`). The files of the
+  built-in settings are refused – use `x3d_mode`, `power_profile` and `disable_split_lock`.
+- **Values** are text or a whole number and are written as given; runs of white space count as
+  one space when values are compared. A file that offers a choice and marks the one in use,
+  such as `always [madvise] never`, has the marked word as its value and takes only its
+  words: any other is passed over with a remark, as a power profile the machine lacks.
+- **Not available here:** a file that does not exist, cannot be written at all or is read-only
+  for the service, and a sysctl that belongs to one of the service's own namespaces (`net.*`,
+  `kernel.hostname`, `kernel.domainname`, see
+  [What the service is allowed to do](#what-the-service-is-allowed-to-do)). Nothing is
+  written then; `gamecore status` and the window say why. `gamecore check` lists the free
+  settings of a configuration and notes those that do not fit the machine. `force_settings`
+  does not apply to free settings: GameCore's detection does not judge them, so there is
+  nothing to force.
+- **New ones only in the declarative file; elsewhere a choice.** Which files and sysctls there
+  are, and which values they can get, only `/etc/gamecore/config.toml` (on NixOS
+  `services.gamecore.settings`) decides. A profile made in the window, through the socket
+  (`profiles.set`, `profiles.import`) or kept in the daemon's own file may choose for each free
+  setting of the declarative file: inherit it, `"keep"`, or one of the values the declarative
+  file gives that very setting somewhere – in `[default]`, a regex or a game profile. A setting
+  it does not name, or another value, is refused; whoever may change profiles there could
+  otherwise have the daemon write any file below `/sys` and `/proc/sys` as root, or any value
+  into one. A profile in the daemon's own file that holds something else – written by hand, or
+  from before the declarative file changed – has those free settings taken out when it is
+  loaded, with a warning in the log. As for every other field, a profile made in the window
+  replaces the declarative one of the same name as a whole; the window starts from the
+  declarative values. `profiles.export` writes free settings, so an export goes back in where
+  the same values are offered.
+- **What it is for.** For transparent huge pages (`enabled`, `defrag`),
+  `vm.compaction_proactiveness`, `vm.swappiness` and `vm.max_map_count` GameCore says in one
+  sentence what the setting does, with its source; every sysctl links to its section of the
+  kernel documentation on docs.kernel.org. A top-level table `[descriptions]` adds words of
+  your own, which the window shows first:
+
+  ```toml
+  [descriptions]
+  "vm.compaction_proactiveness" = "Off while playing, so that background compaction does not stall a game."
+
+  [default.sysctl]
+  "vm.compaction_proactiveness" = 0
+  ```
+- **No safety net.** GameCore does not know what a free setting does. Try a value by hand
+  first (`echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled`); a wrong one
+  stays in effect until the last game that wants it ends.
 
 ## Wine and Proton games outside Steam
 
@@ -638,7 +879,9 @@ daemon is the only one that writes it.
   profile for instance by an entry with `ignore = true`.
 - Regex profiles of both files are tried in one order: highest `priority` first; on a tie
   the daemon's file before the declarative one; within a file its order.
-- `force_settings`, `poll_interval`, `grace`, `min_uid` and `detect_steam` are declarative only.
+- `force_settings`, `poll_interval`, `grace`, `min_uid`, `detect_steam` and `descriptions` are
+  declarative only. [Free settings](#free-settings) are a choice here: among the settings and
+  values the declarative file names.
 - A change takes effect at once, as a reload does: a running game continues under its new
   profile, only the settings that differ are written, no start or stop command runs for it.
 - Should the daemon's file ever be unreadable (edited by hand, say), the daemon says so, leaves
@@ -685,6 +928,9 @@ gamecore check [--no-hardware] [FILE]      validate a configuration; notes on wh
 gamecore template [NAME]                   print a ready-made part of a configuration (wine)
 gamecore hardware [--json] [--config FILE] [--root DIR]
                                            the CPU, which settings fit it, which are forced
+gamecore advice [--json] [--all] [--root DIR]
+                                           what else could be set up for games here
+gamecore advice hide|unhide ID             do not show a tip, or show it again
 gamecore call [--socket PATH] [--follow] METHOD [PARAMS]
                                            ask the running daemon through its socket
 ```
@@ -703,13 +949,18 @@ start. It shows names only, never a command line.
 The daemon logs each start, end and changed setting, e.g.
 
 ```
-game started: Transport Fever 3 (Steam 3493540) (pid 76545): x3d_mode=cache, split-lock mitigation off, performance profile; profile: [default]
+game started: Transport Fever 3 (Steam 3493540) (pid 76545): x3d_mode=cache, split-lock mitigation off (no effect here, not written), performance profile; profile: [default]
 x3d_mode: frequency -> cache
-split_lock_mitigate: 1 -> 0
 power_profile: balanced -> performance
 game ended: Transport Fever 3 (Steam 3493540)
 x3d_mode: cache -> frequency (restored)
 ```
+
+A setting that is not written on the machine – it does nothing there (see
+[What fits your CPU](#what-fits-your-cpu)), the machine lacks it, or it refuses the value – is
+marked as such in the game's line in the log and in `gamecore status`, with why, as the window
+does: `(no effect here, not written)`, `(not available here, not written)`, `(not set here:
+…)`.
 
 `gamecore status` reads the current value of each setting itself, at the moment it is called.
 The daemon's part, `/run/gamecore/status.json`, only holds what the daemon knows – the games, the
@@ -931,8 +1182,9 @@ a recent systemd may use it and drop `ExecReload=`.
 
 The unit sets `KillMode=mixed`: when the service is stopped, `SIGTERM` goes to the daemon
 alone and not to every process of the unit. The daemon puts the settings back on its way out
-and starts `busctl` for the power profile; with the default (`control-group`) that child can
-be hit by the same `SIGTERM`, and the profile then stays where the game had it.
+and starts `busctl` for the power profile and the sched_ext scheduler; with the default
+(`control-group`) that child can be hit by the same `SIGTERM`, and the setting then stays where
+the game had it.
 
 The unit does **not** order itself after `power-profiles-daemon.service`: that unit is ordered
 after `multi-user.target`, which GameCore is part of, so the two orders together would be a
@@ -971,11 +1223,40 @@ left of the rating is the list under "not set" below.
 | `ProtectHome=` | `read-only` | the manifest is only read |
 | `PrivateTmp=`, `PrivateDevices=` | `true` | the daemon uses neither `/tmp` nor a device besides `/dev/null` |
 | `ProtectControlGroups=`, `ProtectKernelModules=`, `ProtectKernelLogs=`, `ProtectClock=`, `ProtectHostname=` | `true` | none of it is the daemon's business |
-| `PrivateNetwork=`, `IPAddressDeny=any`, `RestrictAddressFamilies=AF_UNIX` | | no network. Unix sockets remain: the system bus (`busctl`), systemd (`systemd-run`, readiness), user lookups, and the daemon's own socket in `/run/gamecore` |
+| `PrivateNetwork=`, `IPAddressDeny=any`, `RestrictAddressFamilies=AF_UNIX` | | no network. Unix sockets remain: the system bus (`busctl`, for power-profiles-daemon and scx_loader), systemd (`systemd-run`, readiness), user lookups, and the daemon's own socket in `/run/gamecore` |
 | `SystemCallFilter=` | `@system-service` without `@privileged @resources @debug process_vm_readv process_vm_writev` | an ordinary service's calls, minus privileged ones, minus resource control, minus attaching to other processes (see below). A refused call fails with `EPERM` (`SystemCallErrorNumber=`) |
 | `SystemCallArchitectures=` | `native` | |
 | `RestrictNamespaces=`, `RestrictRealtime=`, `RestrictSUIDSGID=`, `LockPersonality=`, `MemoryDenyWriteExecute=` | `true` | none of it is used |
 | `KeyringMode=` | `private` | no access to root's session keyring |
+
+**The sched_ext scheduler needs nothing beyond this.** GameCore does not load a scheduler:
+scx_loader does, in its own service, with the rights that takes (BPF, `perf_event_open`). GameCore
+only asks it on the system bus, through `busctl` like power-profiles-daemon, over the Unix
+socket the list above already allows. scx_loader asks polkit whether the caller may manage
+schedulers (action `org.scx.loader.manage-schedulers`), and polkit lets root through. So the
+unit gets no `CAP_BPF`, `CAP_PERFMON` or `CAP_SYS_ADMIN` and no `bpf()` call for it; the
+system test `sched-ext` switches real schedulers from the hardened unit.
+
+**Free settings need nothing more** ([Free settings](#free-settings)). `ProtectSystem=strict`
+makes the file system read-only except for the API file systems `/proc`, `/sys` and `/dev`, so
+the daemon can write below `/sys` and `/proc/sys` without `ReadWritePaths=`; the system test
+writes a sysfs file and a sysctl under exactly this unit. Three options keep some free settings
+from working, deliberately:
+
+- `ProtectControlGroups=` makes `/sys/fs/cgroup` read-only: a file there is not available.
+- `PrivateNetwork=` and `ProtectHostname=` give the daemon a network and a host name namespace
+  of its own. A `net.*` sysctl, `kernel.hostname` or `kernel.domainname` written there would
+  change the service's copy, not the system's; GameCore sees that its namespace differs from
+  that of process 1 and does not write them.
+- The capabilities: a sysctl whose kernel handler asks for `CAP_SYS_ADMIN`
+  (`kernel.kptr_restrict`, `kernel.dmesg_restrict`) fails with "Operation not permitted",
+  said once in the log. None of these is a setting for games; opening the unit for them would
+  give every free setting – and every bug – more than it needs.
+
+Choosing free settings in the window does not widen this either: the daemon writes only files
+and values the declarative file names, whoever asks. A member of the write group can switch
+between those values or leave a setting alone, as root decided they may; a new file or a new
+value takes an edit of `/etc/gamecore/config.toml`.
 
 Deliberately **not** set:
 
@@ -1018,7 +1299,8 @@ recorded when the client connected (`SO_PEERCRED`, `SO_PEERGROUPS`).
   is `wheel` unless `write_group` in `/etc/gamecore/config.toml` names another one; the Debian
   package sets `sudo`.
 - **Whoever may edit `/etc/gamecore/config.toml`** decides everything, as with any
-  configuration file of a system service.
+  configuration file of a system service – free settings included, which have the daemon
+  write files below `/sys` and `/proc/sys`. They exist in that file only.
 - **Start and stop commands** run as the user who plays the game, never as root. Whoever may
   write a profile can therefore have a command run as any user who plays.
 
@@ -1028,15 +1310,6 @@ Found a way around any of this? Please report it privately: [SECURITY.md](SECURI
 
 Ideas for later versions. None of them has a date, and the details may still change.
 
-- **Tips.** A page in the window and a command that look at the system and point out what
-  could be better beyond GameCore's own settings – for example whether `ntsync` is loaded and
-  usable, the file limit esync needs, `vm.max_map_count`, the CPU frequency driver, NVIDIA
-  modesetting, or another tuning tool that changes the same settings (Feral GameMode it
-  already notices and steps aside for, see [GameMode](#gamemode)). Advice only: GameCore
-  checks and explains, with instructions for the distribution it runs on; it changes nothing
-  itself.
-- **sched_ext scheduler per game.** A profile names an scx scheduler that is active while the
-  game runs, switched through `scx_loader` rather than started by GameCore.
 - **Pinning a game to cores**, as a strict limit on top of the cache mode. `x3d_mode = "cache"`
   only changes which cores the scheduler prefers: once those are busy, threads of the game
   still run on the other cores, with the smaller cache and the longer way between the two
@@ -1051,9 +1324,6 @@ Ideas for later versions. None of them has a date, and the details may still cha
 - **Priorities.** CPU and I/O priority of the game – reported as "no effect" where it does
   nothing, such as I/O priority on NVMe disks without the BFQ scheduler, or plain `nice` while
   the kernel groups processes by session (autogroup).
-- **Freely defined settings.** Any sysfs or sysctl value per profile, with the same
-  remember-and-restore rules as the built-in settings – for transparent huge pages and
-  whatever comes up later. In the declarative configuration only, never from the window.
 - **Quieter background.** systemd units that are paused or stopped while a game runs, such as
   a file system scrub or package builds, and continued afterwards.
 - **Measuring instead of guessing.** A command that switches one setting back and forth under

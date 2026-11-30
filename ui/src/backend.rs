@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::config::Config;
-use crate::model::{Hardware, Status};
+use crate::model::{Advice, Hardware, Status};
 use crate::protocol::{
     self, CallError, Client, Effective, Hello, Kind, Process, ProcessList, ProfileList, SourceFile,
     Sources, PROTOCOLS,
@@ -28,6 +28,9 @@ use crate::protocol::{
 pub const DEFAULT_RUNTIME_DIR: &str = "/run/gamecore";
 pub const DEFAULT_CONFIG: &str = "/etc/gamecore/config.toml";
 pub const PROGRAM: &str = "gamecore";
+
+/// What a snapshot says about the advice before it was asked.
+const NOT_ASKED: &str = "not asked yet";
 
 /// More than this is not an answer of the daemon.
 const OUTPUT_LIMIT: u64 = 4 << 20;
@@ -51,7 +54,8 @@ pub enum Daemon {
 /// The configuration file as it could be read.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfigFile {
-    Read(Config),
+    /// Boxed: a configuration is much larger than the other two.
+    Read(Box<Config>),
     /// No file: the daemon runs with its defaults.
     Missing,
     Broken(String),
@@ -62,6 +66,9 @@ pub enum ConfigFile {
 pub struct Snapshot {
     pub daemon: Daemon,
     pub hardware: Result<Hardware, String>,
+    /// `gamecore advice --json`, run by this program as the user who plays, whether the daemon
+    /// runs or not.
+    pub advice: Result<Advice, String>,
     /// Who answered on the socket. None: there is no socket; what is shown was read through
     /// the command line and from the file, and nothing can be changed.
     pub hello: Option<Hello>,
@@ -223,6 +230,12 @@ pub struct Session {
 impl Source {
     /// Ask everything. Takes at most a little more than two time limits.
     pub fn fetch(&self, session: &mut Session) -> Snapshot {
+        let mut snapshot = self.fetch_daemon(session);
+        snapshot.advice = self.advice();
+        snapshot
+    }
+
+    fn fetch_daemon(&self, session: &mut Session) -> Snapshot {
         match self.fetch_socket(session) {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -297,6 +310,7 @@ impl Source {
         Ok(Snapshot {
             daemon: Daemon::Running(status),
             hardware: Ok(hardware),
+            advice: Err(NOT_ASKED.to_string()),
             hello: Some(hello),
             profiles: Ok(profiles),
             effective,
@@ -351,6 +365,14 @@ impl Source {
         }
     }
 
+    /// The advice for the user who runs this window. It needs no daemon: the checks only read
+    /// the machine.
+    fn advice(&self) -> Result<Advice, String> {
+        let output = command_output(&self.program, &["advice", "--json"], self.timeout)?;
+        serde_json::from_str(&output)
+            .map_err(|error| format!("unexpected answer to 'gamecore advice --json': {error}"))
+    }
+
     fn hardware(&self) -> Result<Hardware, String> {
         let output = run(&self.program, &["hardware", "--json"], self.timeout).map_err(
             |error| match error {
@@ -367,10 +389,28 @@ impl Source {
     }
 }
 
+/// What a command printed on success; on failure the first line of its errors.
+pub fn command_output(
+    program: &OsString,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
+    let output = run(program, args, timeout).map_err(|error| match error {
+        RunError::NotFound => "the gamecore program is not installed".to_string(),
+        RunError::Timeout => format!("no answer from 'gamecore {}'", args.join(" ")),
+        RunError::Other(error) => error,
+    })?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(first_line(&output.stderr))
+    }
+}
+
 pub fn read_config(path: &Path) -> ConfigFile {
     match std::fs::read_to_string(path) {
         Ok(text) => match Config::parse(&text) {
-            Ok(config) => ConfigFile::Read(config),
+            Ok(config) => ConfigFile::Read(Box::new(config)),
             Err(error) => ConfigFile::Broken(error),
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => ConfigFile::Missing,
@@ -389,6 +429,7 @@ impl Snapshot {
         Snapshot {
             daemon,
             hardware,
+            advice: Err(NOT_ASKED.to_string()),
             hello: None,
             profiles: profiles_of_file(&config, config_path),
             effective: BTreeMap::new(),
@@ -403,7 +444,7 @@ impl Snapshot {
 /// nothing overridden.
 fn profiles_of_file(config: &ConfigFile, path: &Path) -> Result<ProfileList, String> {
     let (config, present) = match config {
-        ConfigFile::Read(config) => (config.clone(), true),
+        ConfigFile::Read(config) => (config.as_ref().clone(), true),
         ConfigFile::Missing => (Config::parse("").map_err(|error| error.to_string())?, false),
         ConfigFile::Broken(error) => return Err(error.clone()),
     };
@@ -434,6 +475,7 @@ fn profiles_of_file(config: &ConfigFile, path: &Path) -> Result<ProfileList, Str
         profiles,
         regex_order,
         templates: None,
+        free: crate::free::of_config(&config),
     }
     .with_templates())
 }
@@ -462,12 +504,15 @@ type Call = (
 /// that does not answer cannot pile up questions.
 pub struct Worker {
     requests: mpsc::SyncSender<()>,
+    program: OsString,
+    timeout: Duration,
     calls: mpsc::Sender<Call>,
     pub answers: async_channel::Receiver<Snapshot>,
 }
 
 impl Worker {
     pub fn start(source: Source) -> Worker {
+        let (program, timeout) = (source.program.clone(), source.timeout);
         let (requests, queue) = mpsc::sync_channel::<()>(1);
         let (sender, answers) = async_channel::unbounded();
         let asked = source.clone();
@@ -525,6 +570,8 @@ impl Worker {
             .expect("cannot start a thread");
         Worker {
             requests,
+            program,
+            timeout,
             calls,
             answers,
         }
@@ -532,6 +579,27 @@ impl Worker {
 
     pub fn ask(&self) {
         let _ = self.requests.try_send(());
+    }
+
+    /// Run the `gamecore` program with these arguments, as this user, in a thread of its own.
+    /// The answer is what it printed, or why it failed; the window is asked again afterwards.
+    pub fn command(&self, args: &[&str]) -> async_channel::Receiver<Result<String, String>> {
+        let (reply, answer) = async_channel::bounded(1);
+        let (program, timeout, wake) = (self.program.clone(), self.timeout, self.requests.clone());
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        let spawned = thread::Builder::new()
+            .name("gamecore-command".into())
+            .spawn(move || {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let _ = reply.send_blocking(command_output(&program, &args, timeout));
+                let _ = wake.try_send(());
+            });
+        if spawned.is_err() {
+            let (reply, answer) = async_channel::bounded(1);
+            let _ = reply.try_send(Err("cannot start a thread".to_string()));
+            return answer;
+        }
+        answer
     }
 
     /// Call a method of the daemon. The answer arrives on the returned channel; the caller
@@ -602,7 +670,13 @@ case "$1" in
   status) [ -f "$dir/status.json" ] || { echo "gamecore: no status at $dir/status.json - is the gamecore service running?" >&2; exit 1; }
           cat "$dir/answer-status.json" ;;
   hardware) cat "$dir/answer-hardware.json" ;;
+  advice) case "$2" in
+            --json) cat "$dir/answer-advice.json" ;;
+            *) echo "$*" > "$dir/advice-args"; echo "$3 is hidden" ;;
+          esac ;;
 esac"#;
+
+    const ADVICE: &str = include_str!("../tests/fixtures/advice-cachyos.json");
 
     #[test]
     fn a_running_daemon_is_read() {
@@ -617,6 +691,53 @@ esac"#;
         assert_eq!(status.settings.len(), 3);
         assert_eq!(snapshot.hardware.unwrap().cpu.logical_cpus, 32);
         assert_eq!(snapshot.config, ConfigFile::Missing);
+        // no answer file: the advice says why, the rest is shown all the same
+        assert!(snapshot.advice.is_err());
+    }
+
+    #[test]
+    fn the_advice_is_asked_with_or_without_the_daemon() {
+        let fake = Fake::new("advice", ANSWERS_FROM_FILES);
+        fs::write(fake.dir.join("answer-advice.json"), ADVICE).unwrap();
+        // no status file: the daemon is not running, the advice is there all the same
+        let snapshot = fake.source().fetch(&mut Session::default());
+        assert_eq!(snapshot.daemon, Daemon::NotRunning);
+        let advice = snapshot.advice.unwrap();
+        assert_eq!(advice.distribution.family, "arch");
+        assert_eq!(advice.tips.len(), 8);
+        assert_eq!(advice.tips[0].outcome, crate::model::Outcome::Hint);
+        assert!(advice.tips[0].remedy.as_ref().unwrap().copy.is_some());
+
+        fs::write(fake.dir.join("answer-advice.json"), "[1, 2").unwrap();
+        let broken = fake.source().fetch(&mut Session::default()).advice;
+        assert!(broken
+            .unwrap_err()
+            .starts_with("unexpected answer to 'gamecore advice --json'"));
+    }
+
+    #[test]
+    fn a_command_runs_in_its_own_thread_and_asks_again() {
+        let fake = Fake::new("command", ANSWERS_FROM_FILES);
+        let worker = Worker::start(fake.source());
+        let answer = worker
+            .command(&["advice", "hide", "ntsync"])
+            .recv_blocking()
+            .unwrap();
+        assert_eq!(answer.unwrap(), "ntsync is hidden\n");
+        assert_eq!(
+            fs::read_to_string(fake.dir.join("advice-args")).unwrap(),
+            "advice hide ntsync\n"
+        );
+        // and the window is asked again
+        assert!(worker.answers.recv_blocking().is_ok());
+        let failed = Worker::start(Source {
+            program: "/nonexistent/gamecore".into(),
+            ..fake.source()
+        })
+        .command(&["advice", "hide", "ntsync"])
+        .recv_blocking()
+        .unwrap();
+        assert_eq!(failed.unwrap_err(), "the gamecore program is not installed");
     }
 
     #[test]
@@ -646,7 +767,7 @@ esac"#;
         let snapshot = fake.source().fetch(&mut Session::default());
         assert!(matches!(snapshot.daemon, Daemon::NoAnswer { .. }));
         assert!(snapshot.hardware.is_err());
-        // two questions, 400 ms each
+        // three questions (status, hardware, advice), 400 ms each
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "{:?}",

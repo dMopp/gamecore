@@ -1,0 +1,8 @@
+# The files of the AUR package and nothing else: what makepkg leaves here (the tarball,
+# src/, pkg/, the packages) stays out, as the AUR submission guidelines advise.
+*
+!.gitignore
+!.SRCINFO
+!LICENSE
+!PKGBUILD
+!gamecore.install

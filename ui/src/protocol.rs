@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::config::{Layer, PowerProfile, Target, X3dMode};
+use crate::config::{Layer, PowerProfile, ScxMode, Target, X3dMode};
 use crate::model::{Origin, Why};
 
 pub const DEFAULT_SOCKET: &str = "/run/gamecore/gamecore.sock";
@@ -396,9 +396,19 @@ pub struct Profile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub performance: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub scx_scheduler: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scx_mode: Option<ScxMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub start: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop: Option<String>,
+    /// Free settings. Outside the declarative file a choice among what it offers
+    /// (`ProfileList::free`); the daemon refuses anything else.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sysfs: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sysctl: BTreeMap<String, String>,
 }
 
 impl Profile {
@@ -423,8 +433,16 @@ impl Profile {
             power_profile: self
                 .power_profile
                 .or(self.performance.map(PowerProfile::from_switch)),
+            scx_scheduler: self.scx_scheduler.clone(),
+            scx_mode: self.scx_mode,
             start: self.start.clone(),
             stop: self.stop.clone(),
+            free: self
+                .sysfs
+                .iter()
+                .chain(&self.sysctl)
+                .map(|(n, v)| (n.clone(), v.clone()))
+                .collect(),
         }
     }
 
@@ -433,8 +451,15 @@ impl Profile {
         self.disable_split_lock = layer.disable_split_lock;
         self.power_profile = layer.power_profile;
         self.performance = None;
+        self.scx_scheduler = layer.scx_scheduler;
+        self.scx_mode = layer.scx_mode;
         self.start = layer.start;
         self.stop = layer.stop;
+        let (sysfs, sysctl) = layer
+            .free
+            .into_iter()
+            .partition(|(name, _)| crate::config::free_kind(name) == "sysfs");
+        (self.sysfs, self.sysctl) = (sysfs, sysctl);
     }
 
     /// The profile as a daemon that writes the power profile in `form` takes it.
@@ -540,6 +565,9 @@ pub struct ProfileList {
     /// None: the daemon is from before it said so, and which profiles come from a template
     /// cannot be told.
     pub templates: Option<BTreeMap<String, Vec<String>>>,
+    /// The free settings of the declarative file, with what may be chosen for each and what
+    /// it is for. Daemons from before free settings do not send it.
+    pub free: BTreeMap<String, crate::free::FreeInfo>,
 }
 
 /// The templates of `gamecore template` as this program was built with them: the same files
@@ -578,6 +606,14 @@ impl ProfileList {
         }
         self.templates = Some(templates);
         self
+    }
+
+    /// Does this daemon know the sched_ext scheduler (`scx_scheduler`, `scx_mode`)? Its own
+    /// built-in values show it; a daemon from before refuses the keys as unknown.
+    pub fn knows_scx(&self) -> bool {
+        self.builtin
+            .as_ref()
+            .is_some_and(|builtin| builtin.scx_scheduler.is_some())
     }
 
     /// How this daemon writes the power profile: version 1 of the protocol as `performance`,

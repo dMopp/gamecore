@@ -7,6 +7,8 @@
 #   packaging/ci/local.sh verify arch|rpm|deb [IMAGE]
 #                                               install, check and remove them in a fresh container
 #   packaging/ci/local.sh test                  what ci.yml runs on every push
+#   packaging/ci/local.sh aur                   packaging/aur as the AUR serves it: build
+#                                               (namcap), then install, check, remove
 #
 # The images are those of release.yml; `verify` takes another one of the same family, e.g.
 #   packaging/ci/local.sh verify arch docker.io/cachyos/cachyos:latest
@@ -69,6 +71,16 @@ case ${1:-} in
         format=${2:?arch, rpm or deb}
         eval "image=\${3:-\$image_$format}"
         in_container "$image" "./verify-$format.sh /dist/$format $(tarball | sed 's/^gamecore-//; s/\.tar\.gz$//')"
+        ;;
+    aur)
+        # built from the tag's tarball on GitHub, then installed in a fresh container
+        version=$(sed -n 's/^_pkgver=//p' packaging/aur/PKGBUILD)
+        mkdir -p "$dist"
+        rm -rf "$dist/aur"
+        "$engine" run --rm -v "$PWD:/src:ro" -v "$(realpath "$dist"):/dist" "$image_arch" \
+            bash /src/packaging/ci/build-aur.sh /src/packaging/aur /dist/aur
+        "$engine" run --rm -v "$PWD:/src:ro" -v "$(realpath "$dist"):/dist" "$image_arch" \
+            bash /src/packaging/ci/verify-arch.sh /dist/aur "$version"
         ;;
     test)
         "$engine" run --rm -v "$PWD:/src:ro" "$image_deb" bash -ec '

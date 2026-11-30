@@ -1,0 +1,1 @@
+29 1 0:26 /root / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw,ssd

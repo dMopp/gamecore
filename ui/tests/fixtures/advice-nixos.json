@@ -1,0 +1,158 @@
+{
+  "distribution": {
+    "id": "nixos",
+    "name": "NixOS 26.05",
+    "family": "nixos",
+    "atomic": false
+  },
+  "tips": [
+    {
+      "id": "ntsync",
+      "title": "Fast synchronisation for Wine and Proton (ntsync)",
+      "why": "Wine 11 and Proton use the kernel's ntsync driver when /dev/ntsync is there, which makes the synchronisation that Windows games do all the time faster; without it they fall back to a slower way.",
+      "outcome": "fine",
+      "found": "/dev/ntsync can be opened by this user (kernel 7.3.6)",
+      "remedy": null,
+      "sources": [
+        {
+          "title": "Wine 11.0 release notes: Synchronization / Threading",
+          "url": "https://gitlab.winehq.org/wine/wine/-/releases/wine-11.0"
+        },
+        {
+          "title": "Linux kernel documentation: NT synchronization primitive driver",
+          "url": "https://docs.kernel.org/userspace-api/ntsync.html"
+        },
+        {
+          "title": "Proton README: runtime options (PROTON_NO_NTSYNC)",
+          "url": "https://github.com/ValveSoftware/Proton/blob/proton_11.0/README.md"
+        }
+      ],
+      "hidden": false
+    },
+    {
+      "id": "fd-limit",
+      "title": "File limit for esync",
+      "why": "Without ntsync, Wine builds with esync (wine-staging, Proton before 11.0) keep one file descriptor per synchronisation object, and a game that needs more than the hard limit allows fails with \"too many open files\".",
+      "outcome": "not-applicable",
+      "found": "ntsync is usable, so Wine and Proton do not need esync's file descriptors",
+      "remedy": null,
+      "sources": [
+        {
+          "title": "README.esync: the file descriptor limit",
+          "url": "https://github.com/zfigura/wine/blob/esync/README.esync"
+        },
+        {
+          "title": "systemd 240 NEWS: the default hard RLIMIT_NOFILE becomes 512K",
+          "url": "https://github.com/systemd/systemd/blob/main/NEWS"
+        }
+      ],
+      "hidden": false
+    },
+    {
+      "id": "max-map-count",
+      "title": "Memory map limit (vm.max_map_count)",
+      "why": "Some Windows games under Wine and Proton (DayZ, Hogwarts Legacy, Counter-Strike 2 are named) map more memory areas than the kernel's old default of 65530 allows and crash or do not start; Fedora, Arch and NixOS ship 1048576.",
+      "outcome": "fine",
+      "found": "vm.max_map_count is 1048576",
+      "remedy": null,
+      "sources": [
+        {
+          "title": "Fedora change: Increase vm.max_map_count value",
+          "url": "https://fedoraproject.org/wiki/Changes/IncreaseVmMaxMapCount"
+        },
+        {
+          "title": "Arch Linux news: Increasing the default vm.max_map_count value",
+          "url": "https://archlinux.org/news/increasing-the-default-vmmax_map_count-value/"
+        }
+      ],
+      "hidden": false
+    },
+    {
+      "id": "cpufreq-driver",
+      "title": "Frequency driver amd-pstate",
+      "why": "On AMD processors the kernel documents amd-pstate as the faster and more efficient frequency driver; acpi-cpufreq only knows the few fixed steps the ACPI tables offer, usually three.",
+      "outcome": "fine",
+      "found": "the frequency driver is amd-pstate-epp",
+      "remedy": null,
+      "sources": [
+        {
+          "title": "Linux kernel documentation: amd-pstate CPU Performance Scaling Driver",
+          "url": "https://docs.kernel.org/admin-guide/pm/amd-pstate.html"
+        }
+      ],
+      "hidden": false
+    },
+    {
+      "id": "nvidia-modeset",
+      "title": "Kernel modesetting for the NVIDIA driver",
+      "why": "Without kernel modesetting (nvidia_drm modeset) the NVIDIA driver has no GBM backend, so Wayland programs, and Xwayland's accelerated path for X11 games, cannot render on the card.",
+      "outcome": "fine",
+      "found": "nvidia_drm modeset is Y",
+      "remedy": null,
+      "sources": [
+        {
+          "title": "NVIDIA driver README: GBM and GBM-based Wayland compositors",
+          "url": "https://download.nvidia.com/XFree86/Linux-x86_64/620.73.04/README/gbm.html"
+        },
+        {
+          "title": "NVIDIA driver README: Direct Rendering Manager Kernel Modesetting",
+          "url": "https://download.nvidia.com/XFree86/Linux-x86_64/620.73.04/README/kms.html"
+        }
+      ],
+      "hidden": false
+    },
+    {
+      "id": "resizable-bar",
+      "title": "Resizable BAR",
+      "why": "With a large BAR the processor reaches all of the graphics memory at once instead of through a 256 MiB window, which NVIDIA reports to raise performance in certain games.",
+      "outcome": "fine",
+      "found": "0000:01:00.0 (NVIDIA): BAR 1 is 32 GiB, the card supports up to 32 GiB",
+      "remedy": null,
+      "sources": [
+        {
+          "title": "NVIDIA: GeForce RTX 30 Series performance accelerates with Resizable BAR",
+          "url": "https://www.nvidia.com/en-us/geforce/news/geforce-rtx-30-series-resizable-bar-support/"
+        },
+        {
+          "title": "Linux kernel ABI: sysfs-bus-pci, resourceN_resize",
+          "url": "https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-bus-pci"
+        }
+      ],
+      "hidden": false
+    },
+    {
+      "id": "competitors",
+      "title": "Other tuning tools",
+      "why": "Two programs that switch the same settings undo each other's changes, and which value is in effect then depends on who wrote last.",
+      "outcome": "fine",
+      "found": "neither falcond nor auto-cpufreq is running",
+      "remedy": null,
+      "sources": [
+        {
+          "title": "falcond README: what a profile switches",
+          "url": "https://github.com/PikaOS-Linux/falcond"
+        },
+        {
+          "title": "auto-cpufreq README: conflicts with power-profiles-daemon",
+          "url": "https://github.com/AdnanHodzic/auto-cpufreq"
+        }
+      ],
+      "hidden": false
+    },
+    {
+      "id": "background-load",
+      "title": "Background load: btrfs balance",
+      "why": "A btrfs balance is very I/O and quite CPU intensive, which slows down a game that loads from the same disks while it runs.",
+      "outcome": "fine",
+      "found": "no btrfs balance is running right now (1 btrfs file system(s))",
+      "remedy": null,
+      "sources": [
+        {
+          "title": "btrfs documentation: Balance, performance implications",
+          "url": "https://btrfs.readthedocs.io/en/latest/Balance.html"
+        }
+      ],
+      "hidden": false
+    }
+  ]
+}

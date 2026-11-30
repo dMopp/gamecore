@@ -98,7 +98,15 @@ impl Store {
                 ProfileSet::default()
             }
         };
-        Ok(Config::new(document, state))
+        let config = Config::new(document, state);
+        // a free setting the declarative file does not offer (any more) is not used
+        for refused in &config.refused {
+            log::warn(format!(
+                "{}: {refused}; that free setting is not in use",
+                self.state.display()
+            ));
+        }
+        Ok(config)
     }
 
     fn read_state(&self) -> Result<ProfileSet, String> {

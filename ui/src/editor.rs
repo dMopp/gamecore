@@ -11,8 +11,12 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use gamecore_ui::backend::Worker;
-use gamecore_ui::config::{Target, X3dMode};
-use gamecore_ui::edit::{power_choices, Draft, Input, Intent};
+use gamecore_ui::config::X3dMode;
+use gamecore_ui::config::{Target, SCX_KEEP};
+use gamecore_ui::edit::{
+    mode_choices, mode_note, power_choices, scheduler_choices, Draft, Input, Intent,
+};
+use gamecore_ui::model::Origin;
 use gamecore_ui::model::State;
 use gamecore_ui::protocol::{
     CallError, Checked, Hello, Kind, PowerForm, ProcessList, ProfileList, RegexTest,
@@ -480,6 +484,104 @@ pub fn open(
     power.connect_selected_notify(move |_| apply());
     settings.add(&power);
 
+    // a daemon from before the sched_ext scheduler does not know its keys: no rows for it
+    if editor.list.knows_scx() {
+        // The sched_ext scheduler: what scx_loader offers here, none, or leave alone; the mode
+        // goes with it. What the profile inherits when it says nothing: [default]'s choice, or
+        // the built-in "leave alone".
+        let below = if kind == Kind::General {
+            SCX_KEEP.to_string()
+        } else {
+            editor
+                .list
+                .in_effect(&Origin::General)
+                .and_then(|general| general.layer().scx_scheduler)
+                .unwrap_or_else(|| SCX_KEEP.to_string())
+        };
+        let schedulers = scheduler_choices(inherit, profile.scx_scheduler.as_deref(), support);
+        let labels: Vec<&str> = schedulers
+            .iter()
+            .map(|choice| choice.label.as_str())
+            .collect();
+        let scheduler = choice_row(
+            Field::ScxScheduler,
+            &labels,
+            schedulers
+                .iter()
+                .position(|choice| choice.value == profile.scx_scheduler)
+                .unwrap_or(0) as u32,
+            support,
+        );
+        let modes = mode_choices(inherit);
+        let labels: Vec<&str> = modes.iter().map(|(label, _)| label.as_str()).collect();
+        let mode = choice_row(
+            Field::ScxMode,
+            &labels,
+            modes
+                .iter()
+                .position(|(_, value)| *value == profile.scx_mode)
+                .unwrap_or(0) as u32,
+            support,
+        );
+        // what the hardware detection says comes first; otherwise say what the choice means here
+        let own_notes = scheduler
+            .subtitle()
+            .is_none_or(|subtitle| subtitle.is_empty());
+        if own_notes {
+            let note = {
+                let schedulers = schedulers.clone();
+                let modes = modes.clone();
+                let support = support.clone();
+                Rc::new(move |scheduler: &adw::ComboRow, mode: &adw::ComboRow| {
+                    let chosen = schedulers.get(scheduler.selected() as usize);
+                    scheduler.set_subtitle(if chosen.is_some_and(|choice| choice.missing) {
+                        "scx_loader does not offer the chosen scheduler here"
+                    } else {
+                        ""
+                    });
+                    let name = chosen
+                        .and_then(|choice| choice.value.clone())
+                        .unwrap_or_else(|| below.clone());
+                    let value = modes
+                        .get(mode.selected() as usize)
+                        .and_then(|(_, value)| *value);
+                    // a mode that is inherited is said about where it is chosen
+                    let text = value
+                        .and_then(|value| mode_note(&name, value, &support))
+                        .unwrap_or_default();
+                    mode.set_subtitle(&text);
+                })
+            };
+            note(&scheduler, &mode);
+            let (on_scheduler, other) = (note.clone(), mode.clone());
+            scheduler.connect_selected_notify(move |row| on_scheduler(row, &other));
+            let other = scheduler.clone();
+            mode.connect_selected_notify(move |row| note(&other, row));
+        }
+        let row = scheduler.clone();
+        let apply = change(
+            &editor,
+            Box::new(move |draft| {
+                draft.profile.scx_scheduler = schedulers
+                    .get(row.selected() as usize)
+                    .and_then(|choice| choice.value.clone())
+            }),
+        );
+        scheduler.connect_selected_notify(move |_| apply());
+        settings.add(&scheduler);
+        let row = mode.clone();
+        let apply = change(
+            &editor,
+            Box::new(move |draft| {
+                draft.profile.scx_mode = modes
+                    .get(row.selected() as usize)
+                    .and_then(|(_, value)| *value)
+            }),
+        );
+        mode.connect_selected_notify(move |_| apply());
+        settings.add(&mode);
+    }
+
     for (field, value) in [(Field::Start, &profile.start), (Field::Stop, &profile.stop)] {
         // Off: the command is inherited. On with an empty line: no command, whatever the
         // profiles below say.
@@ -516,6 +618,55 @@ pub fn open(
         command.connect_enable_expansion_notify(move |_| on_switch());
         line.connect_changed(move |_| apply());
         settings.add(&command);
+    }
+    // free settings: a choice among what the declarative file offers, nothing else
+    for (name, info) in &editor.list.free {
+        let current = if info.kind == "sysfs" {
+            profile.sysfs.get(name)
+        } else {
+            profile.sysctl.get(name)
+        };
+        // a free setting has no built-in value: in the general profile "inherit" is "not set"
+        let unset = if kind == Kind::General {
+            "Not set"
+        } else {
+            inherit
+        };
+        let (labels, selected) =
+            gamecore_ui::free::choices(info, unset, current.map(String::as_str));
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let row = adw::ComboRow::builder()
+            .title(name.as_str())
+            .model(&gtk::StringList::new(&labels))
+            .selected(selected)
+            .subtitle_lines(4)
+            .build();
+        if let Some(short) = info.short() {
+            row.set_subtitle(&short);
+        }
+        if let Some(summary) = info.summary() {
+            row.set_tooltip_text(Some(&summary));
+        }
+        if let Some(link) = info.link() {
+            row.add_suffix(&crate::window::link_icon(link));
+        }
+        let (combo, info, name) = (row.clone(), info.clone(), name.clone());
+        let apply = change(
+            &editor,
+            Box::new(move |draft| {
+                let table = if info.kind == "sysfs" {
+                    &mut draft.profile.sysfs
+                } else {
+                    &mut draft.profile.sysctl
+                };
+                match gamecore_ui::free::chosen(&info, combo.selected()) {
+                    Some(value) => table.insert(name.clone(), value),
+                    None => table.remove(&name),
+                };
+            }),
+        );
+        row.connect_selected_notify(move |_| apply());
+        settings.add(&row);
     }
 
     page.add(&identity);

@@ -482,6 +482,7 @@ fn keep_running_game(form: PowerForm) {
         )]
         .into(),
         power_profiles: None,
+        ..Machine::default()
     };
     let running = |client: &mut Client, key: &str, name: &str| {
         let effective: Effective = client
@@ -571,6 +572,50 @@ fn a_running_game_is_kept_in_a_game_profile_of_its_own() {
 #[test]
 fn a_running_game_is_kept_in_a_game_profile_on_a_daemon_from_before_the_choice() {
     keep_running_game(PowerForm::Switch);
+}
+
+/// A running game's scheduler goes into its own profile on a daemon that knows the sched_ext
+/// keys; a daemon from before them is not sent them, and saving works on both.
+#[test]
+fn the_scheduler_of_a_running_game_is_kept_only_where_the_daemon_knows_it() {
+    for scx in [true, false] {
+        let fixture = fixture(if scx { "scx-new" } else { "scx-old" });
+        fixture.mock.with(|state| {
+            state.scx = scx;
+            state.config = mock::profiles_of(
+                &Config::parse("[default]\nscx_scheduler = \"scx_lavd\"\nscx_mode = \"gaming\"")
+                    .unwrap(),
+                Source::Config,
+            );
+        });
+        let mut client = client(&fixture);
+        let list: ProfileList = client.ask("profiles.list", Value::Null).unwrap();
+        assert_eq!(list.knows_scx(), scx);
+        let effective: Effective = client
+            .ask("profiles.effective", json!({"key": "game.exe"}))
+            .unwrap();
+        let game = Game {
+            key: "game.exe".to_string(),
+            name: "game.exe".to_string(),
+            why: effective.why,
+            ..Game::default()
+        };
+        let machine = Machine {
+            schedulers: Some(vec!["scx_lavd".to_string()]),
+            ..Machine::default()
+        };
+        let draft = from_game(&game, &list, &machine);
+        let params = draft.params(true, list.power_form());
+        if scx {
+            assert_eq!(params["profile"]["scx_scheduler"], "scx_lavd", "{params}");
+            assert_eq!(params["profile"]["scx_mode"], "gaming", "{params}");
+        } else {
+            assert!(params["profile"].get("scx_scheduler").is_none(), "{params}");
+            assert!(params["profile"].get("scx_mode").is_none(), "{params}");
+        }
+        let saved: Checked = client.ask("profiles.set", params).unwrap();
+        assert!(saved.created);
+    }
 }
 
 /// The list of the wine template as the window learns about it: which of its profiles are in

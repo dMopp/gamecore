@@ -8,7 +8,10 @@
 //! layers over GameCore's built-in values in that order, field by field, and remembers for
 //! every field which layer had the last word ([`Why`]).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+
+use crate::knobs;
 
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -99,6 +102,118 @@ impl PowerProfile {
     }
 }
 
+/// The sched_ext scheduler a game runs with (`scx_scheduler`), started through scx_loader.
+///
+/// There is no list of schedulers here: which ones there are is scx_loader's business and is
+/// asked at run time. A name only has to look like one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum ScxScheduler {
+    /// Leave the scheduler alone.
+    Keep,
+    /// No sched_ext scheduler: one that runs is stopped, the kernel's own scheduler takes over.
+    None,
+    /// The scheduler of this name, as scx_loader lists it (`scx_lavd`).
+    Named(String),
+}
+
+impl ScxScheduler {
+    /// Longest name taken; scx_loader's names are a dozen characters.
+    const MAX_NAME: usize = 64;
+
+    /// As written in a profile.
+    pub fn key(&self) -> &str {
+        match self {
+            ScxScheduler::Keep => "keep",
+            ScxScheduler::None => "none",
+            ScxScheduler::Named(name) => name,
+        }
+    }
+}
+
+impl TryFrom<String> for ScxScheduler {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<ScxScheduler, String> {
+        match text.as_str() {
+            "keep" => return Ok(ScxScheduler::Keep),
+            "none" => return Ok(ScxScheduler::None),
+            _ => {}
+        }
+        let fits = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-';
+        if text.is_empty() || text.len() > ScxScheduler::MAX_NAME || !text.chars().all(fits) {
+            return Err(format!(
+                "{text:?} is not a scheduler name: use a name scx_loader lists (such as \
+                 \"scx_lavd\", see 'gamecore hardware'), \"none\" or \"keep\""
+            ));
+        }
+        Ok(ScxScheduler::Named(text))
+    }
+}
+
+impl From<ScxScheduler> for String {
+    fn from(scheduler: ScxScheduler) -> String {
+        scheduler.key().to_string()
+    }
+}
+
+/// The mode scx_loader starts a scheduler in (`scx_mode`): the arguments it has configured for
+/// that scheduler and mode. Fixed by scx_loader's bus interface, `SchedulerMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScxMode {
+    Auto,
+    Gaming,
+    PowerSave,
+    LowLatency,
+    Server,
+}
+
+impl ScxMode {
+    /// In the order of their numbers on the bus.
+    pub const ALL: [ScxMode; 5] = [
+        ScxMode::Auto,
+        ScxMode::Gaming,
+        ScxMode::PowerSave,
+        ScxMode::LowLatency,
+        ScxMode::Server,
+    ];
+
+    /// As written in a profile, the word scxctl uses.
+    pub fn key(self) -> &'static str {
+        match self {
+            ScxMode::Auto => "auto",
+            ScxMode::Gaming => "gaming",
+            ScxMode::PowerSave => "powersave",
+            ScxMode::LowLatency => "lowlatency",
+            ScxMode::Server => "server",
+        }
+    }
+
+    /// The number scx_loader takes and gives on the bus (0 = Auto … 4 = Server).
+    pub fn number(self) -> u32 {
+        ScxMode::ALL
+            .iter()
+            .position(|mode| *mode == self)
+            .unwrap_or_default() as u32
+    }
+
+    pub fn from_number(number: u32) -> Option<ScxMode> {
+        ScxMode::ALL.get(number as usize).copied()
+    }
+}
+
+impl std::str::FromStr for ScxMode {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<ScxMode, String> {
+        ScxMode::ALL
+            .into_iter()
+            .find(|mode| mode.key() == text)
+            .ok_or_else(|| format!("{text:?} is not a scx_loader mode"))
+    }
+}
+
 /// What applies while one game runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Profile {
@@ -108,22 +223,86 @@ pub struct Profile {
     pub x3d_mode: X3dMode,
     pub disable_split_lock: bool,
     pub power_profile: PowerProfile,
+    pub scx_scheduler: ScxScheduler,
+    /// Only of use together with a scheduler by name.
+    pub scx_mode: ScxMode,
     pub start: String,
     pub stop: String,
     pub ignore: bool,
+    /// The free settings the game gets (`sysfs`, `sysctl`), by name, with their value. A
+    /// setting a layer keeps (`"keep"`) is not here.
+    pub free: BTreeMap<String, String>,
 }
 
 impl Profile {
+    /// The value the game asks the sched_ext setting for (`knobs::SCHED_EXT`): `none`, or the
+    /// scheduler and its mode as `scx_lavd/gaming`. None: the game asks for nothing.
+    pub fn scx_wish(&self) -> Option<String> {
+        match &self.scx_scheduler {
+            ScxScheduler::Keep => None,
+            ScxScheduler::None => Some("none".to_string()),
+            ScxScheduler::Named(name) => Some(format!("{name}/{}", self.scx_mode.key())),
+        }
+    }
+
+    /// What the profile asks for, whatever the machine.
     pub fn describe(&self) -> String {
-        let mut parts = Vec::new();
+        self.describe_here(&BTreeMap::new())
+    }
+
+    /// What it asks the settings for, by the name of the setting (`knobs::X3D_MODE` …, a free
+    /// setting by its own name) and in the form the setting takes: what the daemon would write
+    /// if this game ran alone.
+    pub fn wishes(&self) -> BTreeMap<String, String> {
+        let mut wishes = BTreeMap::new();
         if let Some(mode) = self.x3d_mode.sysfs() {
-            parts.push(format!("x3d_mode={mode}"));
+            wishes.insert(knobs::X3D_MODE.to_string(), mode.to_string());
         }
         if self.disable_split_lock {
-            parts.push("split-lock mitigation off".to_string());
+            wishes.insert(knobs::SPLIT_LOCK.to_string(), "0".to_string());
         }
         if let Some(profile) = self.power_profile.name() {
-            parts.push(format!("{profile} profile"));
+            wishes.insert(knobs::POWER_PROFILE.to_string(), profile.to_string());
+        }
+        if let Some(wish) = self.scx_wish() {
+            wishes.insert(knobs::SCHED_EXT.to_string(), wish);
+        }
+        wishes.extend(self.free.clone());
+        wishes
+    }
+
+    /// The same on this machine: a setting that is not written here is marked with why
+    /// (`Tuner::not_written`, by setting name), as the window marks it.
+    pub fn describe_here(&self, not_written: &BTreeMap<String, String>) -> String {
+        let mut parts = Vec::new();
+        let mut add = |setting: &str, text: String| {
+            parts.push(match not_written.get(setting) {
+                Some(why) => format!("{text} ({why})"),
+                None => text,
+            });
+        };
+        if let Some(mode) = self.x3d_mode.sysfs() {
+            add(knobs::X3D_MODE, format!("x3d_mode={mode}"));
+        }
+        if self.disable_split_lock {
+            add(knobs::SPLIT_LOCK, "split-lock mitigation off".to_string());
+        }
+        if let Some(profile) = self.power_profile.name() {
+            add(knobs::POWER_PROFILE, format!("{profile} profile"));
+        }
+        match &self.scx_scheduler {
+            ScxScheduler::Keep => {}
+            ScxScheduler::None => add(knobs::SCHED_EXT, "no sched_ext scheduler".to_string()),
+            ScxScheduler::Named(name) if self.scx_mode == ScxMode::Auto => {
+                add(knobs::SCHED_EXT, format!("{name} scheduler"))
+            }
+            ScxScheduler::Named(name) => add(
+                knobs::SCHED_EXT,
+                format!("{name} scheduler ({} mode)", self.scx_mode.key()),
+            ),
+        }
+        for (name, value) in &self.free {
+            add(name, format!("{name}={value}"));
         }
         if parts.is_empty() {
             "no changes".to_string()
@@ -139,8 +318,14 @@ pub struct Layer {
     pub x3d_mode: Option<X3dMode>,
     pub disable_split_lock: Option<bool>,
     pub power_profile: Option<PowerProfile>,
+    pub scx_scheduler: Option<ScxScheduler>,
+    pub scx_mode: Option<ScxMode>,
     pub start: Option<String>,
     pub stop: Option<String>,
+    /// Free settings (`sysfs`, `sysctl`; see `free.rs`), by name: the value, or None for
+    /// `"keep"`, which leaves an inherited one alone. Each is a field of its own when layers
+    /// are laid over each other. Only the declarative file may set them.
+    pub free: BTreeMap<String, Option<String>>,
 }
 
 /// Where a value comes from.
@@ -175,8 +360,15 @@ pub struct FieldOrigins {
     pub x3d_mode: Origin,
     pub disable_split_lock: Origin,
     pub power_profile: Origin,
+    #[serde(default)]
+    pub scx_scheduler: Origin,
+    #[serde(default)]
+    pub scx_mode: Origin,
     pub start: Origin,
     pub stop: Origin,
+    /// The layer that decided each free setting the game gets.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub free: BTreeMap<String, Origin>,
 }
 
 /// Why a game has the profile it has.
@@ -205,10 +397,18 @@ impl Why {
             ("x3d_mode", &fields.x3d_mode),
             ("disable_split_lock", &fields.disable_split_lock),
             ("power_profile", &fields.power_profile),
+            ("scx_scheduler", &fields.scx_scheduler),
+            ("scx_mode", &fields.scx_mode),
             ("start", &fields.start),
             ("stop", &fields.stop),
         ]
-        .iter()
+        .into_iter()
+        .chain(
+            fields
+                .free
+                .iter()
+                .map(|(name, origin)| (name.as_str(), origin)),
+        )
         .map(|(field, origin)| format!("{field}: {origin}"))
         .collect::<Vec<_>>()
         .join(", ")
@@ -245,8 +445,22 @@ pub fn resolve(key: &str, name: &str, ignore: bool, layers: &[(Origin, &Layer)])
     let (power_profile, power_profile_from) = pick(PowerProfile::Performance, layers, |l| {
         l.power_profile.as_ref()
     });
+    // scheduler and mode are inherited apart: a game may change the mode of [default]'s choice
+    let (scx_scheduler, scx_scheduler_from) =
+        pick(ScxScheduler::Keep, layers, |l| l.scx_scheduler.as_ref());
+    let (scx_mode, scx_mode_from) = pick(ScxMode::Auto, layers, |l| l.scx_mode.as_ref());
     let (start, start_from) = pick(String::new(), layers, |l| l.start.as_ref());
     let (stop, stop_from) = pick(String::new(), layers, |l| l.stop.as_ref());
+    // every free setting is a field of its own; None, "keep", leaves it out
+    let names: BTreeSet<&String> = layers.iter().flat_map(|(_, l)| l.free.keys()).collect();
+    let mut free = BTreeMap::new();
+    let mut free_from = BTreeMap::new();
+    for name in names {
+        if let (Some(value), origin) = pick(None, layers, |l| l.free.get(name)) {
+            free.insert(name.clone(), value);
+            free_from.insert(name.clone(), origin);
+        }
+    }
     Resolved {
         profile: Profile {
             key: key.to_string(),
@@ -254,9 +468,12 @@ pub fn resolve(key: &str, name: &str, ignore: bool, layers: &[(Origin, &Layer)])
             x3d_mode,
             disable_split_lock,
             power_profile,
+            scx_scheduler,
+            scx_mode,
             start,
             stop,
             ignore,
+            free,
         },
         why: Why {
             layers: layers.iter().map(|(origin, _)| origin.clone()).collect(),
@@ -264,8 +481,11 @@ pub fn resolve(key: &str, name: &str, ignore: bool, layers: &[(Origin, &Layer)])
                 x3d_mode: x3d_mode_from,
                 disable_split_lock: split_lock_from,
                 power_profile: power_profile_from,
+                scx_scheduler: scx_scheduler_from,
+                scx_mode: scx_mode_from,
                 start: start_from,
                 stop: stop_from,
+                free: free_from,
             },
         },
     }
@@ -443,6 +663,87 @@ impl RegexProfiles {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_setting_without_effect_here_is_marked_in_the_description() {
+        let profile = Profile {
+            key: "wow.exe".to_string(),
+            name: "World of Warcraft".to_string(),
+            x3d_mode: X3dMode::Cache,
+            disable_split_lock: true,
+            power_profile: PowerProfile::Performance,
+            scx_scheduler: ScxScheduler::Keep,
+            scx_mode: ScxMode::Auto,
+            start: String::new(),
+            stop: String::new(),
+            ignore: false,
+            free: BTreeMap::new(),
+        };
+        let plain = "x3d_mode=cache, split-lock mitigation off, performance profile";
+        assert_eq!(profile.describe(), plain);
+        assert_eq!(profile.describe_here(&BTreeMap::new()), plain);
+        let left_alone = BTreeMap::from([(
+            "split_lock_mitigate".to_string(),
+            "no effect here, not written".to_string(),
+        )]);
+        assert_eq!(
+            profile.describe_here(&left_alone),
+            "x3d_mode=cache, split-lock mitigation off (no effect here, not written), performance profile"
+        );
+        // a setting the profile leaves alone is not named, whatever the machine
+        let keep = Profile {
+            disable_split_lock: false,
+            ..profile
+        };
+        assert_eq!(
+            keep.describe_here(&left_alone),
+            "x3d_mode=cache, performance profile"
+        );
+
+        // the scheduler and the free settings the same way, by the names the daemon writes
+        let more = Profile {
+            x3d_mode: X3dMode::Keep,
+            disable_split_lock: false,
+            power_profile: PowerProfile::Keep,
+            scx_scheduler: ScxScheduler::Named("scx_lavd".to_string()),
+            scx_mode: ScxMode::Gaming,
+            free: BTreeMap::from([
+                ("vm.compaction_proactiveness".to_string(), "0".to_string()),
+                (
+                    "/sys/kernel/mm/transparent_hugepage/enabled".to_string(),
+                    "always".to_string(),
+                ),
+            ]),
+            ..keep
+        };
+        assert_eq!(
+            more.wishes(),
+            BTreeMap::from([
+                ("sched_ext".to_string(), "scx_lavd/gaming".to_string()),
+                ("vm.compaction_proactiveness".to_string(), "0".to_string()),
+                (
+                    "/sys/kernel/mm/transparent_hugepage/enabled".to_string(),
+                    "always".to_string()
+                ),
+            ])
+        );
+        let not_written = BTreeMap::from([
+            (
+                "sched_ext".to_string(),
+                "not available here, not written".to_string(),
+            ),
+            (
+                "vm.compaction_proactiveness".to_string(),
+                "not available here, not written".to_string(),
+            ),
+        ]);
+        assert_eq!(
+            more.describe_here(&not_written),
+            "scx_lavd scheduler (gaming mode) (not available here, not written), \
+             /sys/kernel/mm/transparent_hugepage/enabled=always, \
+             vm.compaction_proactiveness=0 (not available here, not written)"
+        );
+    }
+
     fn layer(
         x3d_mode: Option<X3dMode>,
         power_profile: Option<PowerProfile>,
@@ -534,7 +835,7 @@ mod tests {
         assert_eq!(
             why.describe_fields(),
             "x3d_mode: regex \"wine\", disable_split_lock: built-in, power_profile: [default], \
-             start: game \"wow.exe\", stop: built-in"
+             scx_scheduler: built-in, scx_mode: built-in, start: game \"wow.exe\", stop: built-in"
         );
     }
 
@@ -612,6 +913,125 @@ mod tests {
         assert_eq!(with(PowerProfile::Balanced), "balanced profile");
         assert_eq!(with(PowerProfile::PowerSaver), "power-saver profile");
         assert_eq!(with(PowerProfile::Keep), "no changes");
+    }
+
+    #[test]
+    fn a_sched_ext_scheduler_is_a_name_none_or_keep_and_keep_is_built_in() {
+        let profile = resolve("1", "1", false, &[]).profile;
+        assert_eq!(profile.scx_scheduler, ScxScheduler::Keep);
+        assert_eq!(profile.scx_mode, ScxMode::Auto);
+        assert_eq!(profile.scx_wish(), None, "keep asks for nothing");
+
+        for (text, scheduler) in [
+            ("keep", ScxScheduler::Keep),
+            ("none", ScxScheduler::None),
+            ("scx_lavd", ScxScheduler::Named("scx_lavd".to_string())),
+            // no fixed list: any name scx_loader may know is a name
+            (
+                "scx_new-one2",
+                ScxScheduler::Named("scx_new-one2".to_string()),
+            ),
+        ] {
+            let json = serde_json::to_string(&scheduler).unwrap();
+            assert_eq!(json, format!("\"{text}\""));
+            assert_eq!(
+                serde_json::from_str::<ScxScheduler>(&json).unwrap(),
+                scheduler
+            );
+        }
+        for wrong in ["", "scx lavd", "Keep", "NONE", "scx_lavd/gaming", "a\"b"] {
+            let error = serde_json::from_str::<ScxScheduler>(&format!("{wrong:?}"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("scheduler"), "{wrong:?}: {error}");
+        }
+        let long = "s".repeat(65);
+        assert!(serde_json::from_str::<ScxScheduler>(&format!("{long:?}")).is_err());
+    }
+
+    #[test]
+    fn a_sched_ext_mode_is_spelled_as_scxctl_spells_it_and_numbered_as_on_the_bus() {
+        for (text, mode, number) in [
+            ("auto", ScxMode::Auto, 0),
+            ("gaming", ScxMode::Gaming, 1),
+            ("powersave", ScxMode::PowerSave, 2),
+            ("lowlatency", ScxMode::LowLatency, 3),
+            ("server", ScxMode::Server, 4),
+        ] {
+            assert_eq!(serde_json::to_string(&mode).unwrap(), format!("\"{text}\""));
+            assert_eq!(mode.key(), text);
+            assert_eq!(mode.number(), number);
+            assert_eq!(ScxMode::from_number(number), Some(mode));
+            assert_eq!(text.parse::<ScxMode>(), Ok(mode));
+        }
+        assert_eq!(ScxMode::from_number(5), None);
+        assert!("power-save".parse::<ScxMode>().is_err());
+        assert!(serde_json::from_str::<ScxMode>("\"Gaming\"").is_err());
+        assert_eq!(ScxMode::ALL.len(), 5);
+    }
+
+    #[test]
+    fn the_sched_ext_wish_joins_scheduler_and_mode_and_both_are_inherited_apart() {
+        let general = Layer {
+            scx_scheduler: Some(ScxScheduler::Named("scx_lavd".to_string())),
+            scx_mode: Some(ScxMode::Gaming),
+            ..Layer::default()
+        };
+        let game = Layer {
+            scx_mode: Some(ScxMode::LowLatency),
+            ..Layer::default()
+        };
+        let key = Origin::Game {
+            key: "a.exe".to_string(),
+        };
+        let resolved = resolve(
+            "a.exe",
+            "a.exe",
+            false,
+            &[(Origin::General, &general), (key.clone(), &game)],
+        );
+        let profile = &resolved.profile;
+        assert_eq!(profile.scx_wish().as_deref(), Some("scx_lavd/lowlatency"));
+        assert_eq!(resolved.why.fields.scx_scheduler, Origin::General);
+        assert_eq!(resolved.why.fields.scx_mode, key);
+
+        // none stops a scheduler whatever the mode says; the value is the same for every mode
+        let mut none = profile.clone();
+        none.scx_scheduler = ScxScheduler::None;
+        assert_eq!(none.scx_wish().as_deref(), Some("none"));
+        none.scx_mode = ScxMode::Server;
+        assert_eq!(none.scx_wish().as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn the_sched_ext_scheduler_is_named_in_the_description_unless_it_is_kept() {
+        let with = |scheduler: ScxScheduler, mode: Option<ScxMode>| {
+            let layer = Layer {
+                x3d_mode: Some(X3dMode::Keep),
+                disable_split_lock: Some(false),
+                power_profile: Some(PowerProfile::Keep),
+                scx_scheduler: Some(scheduler),
+                scx_mode: mode,
+                ..Layer::default()
+            };
+            resolve("1", "1", false, &[(Origin::General, &layer)])
+                .profile
+                .describe()
+        };
+        let lavd = || ScxScheduler::Named("scx_lavd".to_string());
+        assert_eq!(with(lavd(), None), "scx_lavd scheduler");
+        assert_eq!(
+            with(lavd(), Some(ScxMode::Gaming)),
+            "scx_lavd scheduler (gaming mode)"
+        );
+        assert_eq!(
+            with(ScxScheduler::None, Some(ScxMode::Gaming)),
+            "no sched_ext scheduler"
+        );
+        assert_eq!(
+            with(ScxScheduler::Keep, Some(ScxMode::Gaming)),
+            "no changes"
+        );
     }
 
     #[test]

@@ -1,0 +1,82 @@
+# Maintainer: Daniel Quolke <5166587+dMopp@users.noreply.github.com>
+
+# Arch-based systems: Arch Linux, CachyOS, Garuda, EndeavourOS.
+#
+# Two packages from one build, as Arch does it for a daemon with a separate window
+# (transmission-cli / transmission-gtk): the daemon needs nothing but systemd, the window
+# brings GTK4 and libadwaita.
+
+pkgbase=gamecore
+pkgname=(gamecore gamecore-ui)
+# A pkgver must not contain a hyphen, and vercmp sorts 0.1.0alpha.1 before 0.1.0
+# (0.1.0_alpha.1 and 0.1.0.alpha.1 would sort after it).
+_pkgver=0.1.0-alpha.1
+pkgver=${_pkgver//-/}
+pkgrel=1
+pkgdesc='Per-game system tuning: AMD X3D cache mode, split-lock mitigation, power profile'
+arch=(x86_64)
+url='https://github.com/dMopp/gamecore'
+license=(MIT)
+# make and pkgconf come with base-devel
+makedepends=(cargo gtk4 libadwaita)
+source=("$pkgbase-$_pkgver.tar.gz::$url/archive/refs/tags/v$_pkgver.tar.gz")
+sha256sums=('3928d31cb94199b4184c351acbe9a6003e2ca160f5bd7b7ab31c40bd32ae99a7')
+
+_env() {
+  cd "$pkgbase-$_pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  # one target directory for both programs; they are two cargo projects with a lock file each
+  export CARGO_TARGET_DIR="$srcdir/$pkgbase-$_pkgver/target"
+}
+
+prepare() {
+  _env
+  cargo fetch --locked --target host-tuple
+  cargo fetch --locked --target host-tuple --manifest-path ui/Cargo.toml
+}
+
+build() {
+  _env
+  cargo build --frozen --release
+  cargo build --frozen --release --manifest-path ui/Cargo.toml
+}
+
+check() {
+  _env
+  # without --release, as the Rust package guidelines ask: overflow checks and debug
+  # assertions stay on
+  cargo test --frozen
+  cargo test --frozen --manifest-path ui/Cargo.toml
+  # the configuration the package installs must be one the program accepts
+  sh packaging/default-config.sh -t src/templates/wine.toml config.example.toml \
+    > "$srcdir/config.toml"
+  target/release/gamecore check --no-hardware "$srcdir/config.toml"
+}
+
+package_gamecore() {
+  pkgdesc+=' (daemon and command line)'
+  # systemd: the service itself, busctl for the power profile, systemd-run for start/stop
+  # commands. The program looks for both when it needs them and says so if one is missing.
+  depends=(glibc libgcc systemd)
+  optdepends=(
+    'power-profiles-daemon: switch the power profile while a game runs (else: CPU governor)'
+    'tuned-ppd: the same through TuneD, instead of power-profiles-daemon'
+    'gamecore-ui: window that shows what the daemon does and edits profiles'
+  )
+  backup=(etc/gamecore/config.toml)
+  install=gamecore.install
+
+  _env
+  # with LICENSE come the licence texts of the crates linked into the program
+  make -f packaging/Makefile install-daemon install-doc install-licenses-daemon \
+    DESTDIR="$pkgdir" TARGET=target/release
+}
+
+package_gamecore-ui() {
+  pkgdesc='Window for GameCore: what the daemon does for the running games, and its profiles'
+  depends=("gamecore=$pkgver-$pkgrel" glib2 glibc gtk4 hicolor-icon-theme libadwaita libgcc pango)
+
+  _env
+  make -f packaging/Makefile install-ui install-licenses-ui \
+    DESTDIR="$pkgdir" UI_TARGET=target/release
+}

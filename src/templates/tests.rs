@@ -576,6 +576,8 @@ fn a_launcher_told_by_its_folder_leaves_other_programs_of_that_name_alone() {
         ],
         vec![r#""C:\Program Files\Rockstar Games\Launcher\Launcher.exe" -minimized"#],
         vec![r"C:\Program Files\Rockstar Games\Launcher\Launcher.exe -minimized"],
+        // installed in the root of a drive
+        vec![r"D:\Rockstar Games\Launcher\Launcher.exe"],
     ] {
         assert_eq!(verdict(&config, &argv), rockstar, "{argv:?}");
     }
@@ -799,4 +801,32 @@ fn no_known_game_is_taken_for_a_helper() {
         verdict(&mine, &[r"C:\Games\Control\Control.exe"]),
         "game control.exe"
     );
+}
+
+#[test]
+fn the_programs_of_a_steam_game_are_ignored_wherever_the_library_lies() {
+    let config = wine();
+    for program in [
+        // a library in a folder, as Proton shows it
+        r"Z:\home\u\.local\share\Steam\steamapps\common\Game\Game.exe",
+        r"Z:\mnt\games\SteamLibrary\steamapps\common\Cyberpunk 2077\bin\x64\Cyberpunk2077.exe",
+        // a library in the root of a drive: Oaken Tower (Steam 3400960), November 2026
+        r"S:\steamapps\common\Oaken Tower\oakenTower.exe",
+        // the drive letter in either case
+        r"s:\steamapps\common\Oaken Tower\oakenTower.exe",
+        r"c:\Program Files (x86)\Steam\steamapps\common\Game\Game.exe",
+    ] {
+        assert_eq!(
+            verdict(&config, &[program]),
+            "ignored by regex \"wine-steam\"",
+            "{program}"
+        );
+    }
+    // a folder that only ends like a library is none, and a path without a drive neither
+    for program in [
+        r"S:\mysteamapps\common\Game\Game.exe",
+        r"\steamapps\common\Game\Game.exe",
+    ] {
+        assert_eq!(verdict(&config, &[program]), "game game.exe", "{program}");
+    }
 }

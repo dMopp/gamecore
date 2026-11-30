@@ -4,8 +4,17 @@
 #
 # Every step is a script from packaging/ci taken out of that tarball, so the same builds and
 # checks run on any machine with podman or docker: packaging/ci/local.sh (see its head).
-# No secrets besides the token of the run. If the tag has no release yet, a draft is made:
-# its text is written and published by hand.
+#
+# The text of the release is docs/releases/vVERSION.md, if the tag has one, followed by the
+# CHANGELOG section of this version (packaging/ci/changelog.sh notes). Without a section
+# "## [VERSION] - DATE" the run stops before anything is built. If the tag has no release yet,
+# a draft is made with that text; a draft that exists gets the text again; a published release
+# is left as it is. Publishing the draft is done by hand.
+#
+# Besides, the job `cachix` builds the Nix packages from the same tarball and pushes them to
+# the Cachix cache, so that a NixOS system that takes GameCore's packages downloads them
+# instead of building them. It needs the repository secret CACHIX_AUTH_TOKEN; without it the
+# job says so and pushes nothing, and the release does not wait for it either way.
 name: Release packages
 
 on:
@@ -32,11 +41,76 @@ jobs:
           # the packaging files expect this directory inside
           test "$(tar -tzf "dist/gamecore-$version.tar.gz" | head -n 1)" = "gamecore-$version/"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: The tag, the version and the changelog agree
+        env:
+          VERSION: ${{ steps.fetch.outputs.version }}
+        run: |
+          tar -xzf "dist/gamecore-$VERSION.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/gamecore-$VERSION"
+          cargo=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$cargo" != "$VERSION" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, but Cargo.toml says $cargo"
+            exit 1
+          fi
+          sh packaging/ci/check-versions.sh
+          mkdir -p "$RUNNER_TEMP/notes"
+          if ! sh packaging/ci/changelog.sh notes "$VERSION" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              > "$RUNNER_TEMP/notes/notes.md"; then
+            echo "::error file=CHANGELOG.md::no release text for $VERSION (the reason is above); nothing is built"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/notes/notes.md"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: source
           path: dist/
           if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes/
+          if-no-files-found: error
+
+  cachix:
+    name: nix packages to Cachix
+    needs: source
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.source.outputs.version }}
+      # https://gamecore.cachix.org; README.md, "NixOS", names it and its public key too
+      CACHIX_CACHE: gamecore
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+    steps:
+      - name: Is there a token to push with
+        id: token
+        run: |
+          if [ -n "$CACHIX_AUTH_TOKEN" ]; then
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice title=Cachix::The repository has no secret CACHIX_AUTH_TOKEN, so the Nix packages are not pushed to $CACHIX_CACHE.cachix.org."
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.token.outputs.push == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: source
+          path: dist
+      - if: steps.token.outputs.push == 'true'
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - if: steps.token.outputs.push == 'true'
+        # pushes what the job builds, at its end
+        uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: ${{ env.CACHIX_CACHE }}
+          authToken: ${{ env.CACHIX_AUTH_TOKEN }}
+      - name: Build gamecore and gamecore-ui
+        if: steps.token.outputs.push == 'true'
+        run: |
+          # the flake of the tarball, as a flake input with this URL sees it: the store paths
+          # are those of a NixOS system that takes the packages from inputs.gamecore
+          tar -xf "dist/gamecore-$VERSION.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/gamecore-$VERSION"
+          nix build --print-build-logs --print-out-paths .#gamecore .#gamecore-ui
 
   build:
     name: build ${{ matrix.format }}
@@ -128,6 +202,10 @@ jobs:
           pattern: packages-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+          path: notes
       - name: Names as GitHub stores them, then checksums
         working-directory: dist
         shell: bash
@@ -139,16 +217,21 @@ jobs:
           done
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
-      - name: Attach
+      - name: Text and files
         working-directory: dist
         run: |
-          if ! gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+          notes=../notes/notes.md
+          if ! draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null); then
             # a version with a hyphen (0.1.0-alpha.1) is a pre-release
             case $GITHUB_REF_NAME in
               *-*) kind=--prerelease ;;
               *) kind= ;;
             esac
             gh release create "$GITHUB_REF_NAME" --draft $kind --verify-tag \
-              --title "GameCore ${GITHUB_REF_NAME#v}" --notes ""
+              --title "GameCore ${GITHUB_REF_NAME#v}" --notes-file "$notes"
+          elif [ "$draft" = true ]; then
+            gh release edit "$GITHUB_REF_NAME" --notes-file "$notes"
+          else
+            echo "::notice::the release $GITHUB_REF_NAME is published already; its text is left as it is"
           fi
           gh release upload "$GITHUB_REF_NAME" --clobber -- *

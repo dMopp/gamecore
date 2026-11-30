@@ -4,6 +4,12 @@
 //! before the first game touched it and restores exactly that once no game wants the setting any
 //! more. The remembered values also go to a state file, so a daemon that died can clean up after
 //! itself on its next start. A new kind of setting (a scheduler, say) is one more `Knob`.
+//!
+//! The built-in settings are fixed when the `Tuner` is made. Free settings (`free.rs`) come and
+//! go with the configuration: `set_free` hands the tuner the names, and it makes their knobs
+//! from the names (`free_knobs`). A knob the configuration no longer names stays until the
+//! value it set is back. A setting of a later kind that is named per configuration (the
+//! systemd units to pause, say) can take the same way.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -14,6 +20,7 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 
 use crate::log;
+use crate::profile::ScxMode;
 
 pub trait Knob {
     /// Current value, or None when this machine does not have the setting.
@@ -33,6 +40,9 @@ pub trait Knob {
     fn offers(&mut self, _value: &str) -> Result<(), String> {
         Ok(())
     }
+    /// The configuration lists the setting in `force_settings`: a knob that judges by a
+    /// detection of its own (whether a program is installed) takes the value anyway.
+    fn set_forced(&mut self, _forced: bool) {}
 }
 
 /// A value in sysfs or procfs: one file, or the same file below several directories
@@ -147,30 +157,35 @@ impl PowerProfileKnob {
         }
     }
 
-    /// What the call printed; as the error what it complained about.
     fn busctl(&self, args: &[&str]) -> Result<String, String> {
-        let (program, always) = self.command.split_first().ok_or("no program to call")?;
-        let output = Command::new(program)
-            .args(always)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| format!("{program} cannot be started: {error}"))?;
-        if output.status.success() {
-            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-        }
-        // busctl says on stderr why a call failed ("... Access denied"); keep it on one line
-        let said = String::from_utf8_lossy(&output.stderr);
-        let said: Vec<&str> = said
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        if said.is_empty() {
-            Err(format!("{program} ended with {}", output.status))
-        } else {
-            Err(said.join("; "))
-        }
+        busctl(&self.command, args)
+    }
+}
+
+/// Run the bus program `command` (program and the arguments it always gets) with `args`: what
+/// it printed; as the error what it complained about.
+fn busctl(command: &[String], args: &[&str]) -> Result<String, String> {
+    let (program, always) = command.split_first().ok_or("no program to call")?;
+    let output = Command::new(program)
+        .args(always)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("{program} cannot be started: {error}"))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    // busctl says on stderr why a call failed ("... Access denied"); keep it on one line
+    let said = String::from_utf8_lossy(&output.stderr);
+    let said: Vec<&str> = said
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if said.is_empty() {
+        Err(format!("{program} ended with {}", output.status))
+    } else {
+        Err(said.join("; "))
     }
 }
 
@@ -266,6 +281,333 @@ impl Knob for PowerProfileKnob {
     }
 }
 
+/// scx_loader on the system bus: name, path and interface.
+const SCX_LOADER: (&str, &str, &str) = ("org.scx.Loader", "/org/scx/Loader", "org.scx.Loader");
+
+/// The unit the bus starts scx_loader as (`SystemdService=` in its D-Bus service file).
+const SCX_UNIT: &str = "scx_loader.service";
+
+/// The PATH systemd gives a service whose unit sets none (`DEFAULT_PATH`; `/sbin` and `/bin`
+/// for systems that still keep them apart).
+pub const SYSTEMD_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// The PATH among the assignments `systemctl show --property=Environment --value` prints
+/// (separated by spaces, an assignment with a space in quotes). Nothing else of them is kept.
+pub fn unit_path(environment: &str) -> Option<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    for c in environment.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ' ' if !quoted => words.push(std::mem::take(&mut word)),
+            c => word.push(c),
+        }
+    }
+    words.push(word);
+    words
+        .into_iter()
+        .find_map(|word| word.strip_prefix("PATH=").map(str::to_string))
+}
+
+/// A value of the sched_ext setting, as the `Tuner` keeps it and the status shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScxValue {
+    /// No sched_ext scheduler runs; the kernel's own scheduler does the work. Written as `none`.
+    None,
+    /// A scheduler in one of scx_loader's modes: `scx_lavd/gaming`.
+    Mode(String, ScxMode),
+    /// A scheduler someone started with arguments of their own instead of a mode, kept to
+    /// start it again the same way: `scx_bpfland/["-m","all"]`.
+    Args(String, Vec<String>),
+}
+
+impl std::fmt::Display for ScxValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ScxValue::None => write!(f, "none"),
+            ScxValue::Mode(name, mode) => write!(f, "{name}/{}", mode.key()),
+            ScxValue::Args(name, args) => write!(
+                f,
+                "{name}/{}",
+                serde_json::to_string(args).unwrap_or_default()
+            ),
+        }
+    }
+}
+
+impl std::str::FromStr for ScxValue {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<ScxValue, String> {
+        if text == "none" {
+            return Ok(ScxValue::None);
+        }
+        let wrong = || format!("'{text}' is not a sched_ext value");
+        let (name, rest) = text.split_once('/').ok_or_else(wrong)?;
+        if name.is_empty() {
+            return Err(wrong());
+        }
+        if rest.starts_with('[') {
+            let args: Vec<String> = serde_json::from_str(rest).map_err(|_| wrong())?;
+            return Ok(ScxValue::Args(name.to_string(), args));
+        }
+        let mode = rest.parse().map_err(|_| wrong())?;
+        Ok(ScxValue::Mode(name.to_string(), mode))
+    }
+}
+
+/// Why the sched_ext setting is not there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScxMissing {
+    /// The kernel has no sched_ext (`/sys/kernel/sched_ext` is missing).
+    Kernel,
+    /// scx_loader does not answer on the system bus; what busctl said.
+    Loader(String),
+}
+
+/// What scx_loader says about itself (its properties).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScxLoader {
+    /// The scheduler that runs now, as a value of the setting.
+    pub current: ScxValue,
+    /// `SupportedSchedulers`: the schedulers scx_loader can start, in its order.
+    pub schedulers: Vec<String>,
+}
+
+/// The sched_ext scheduler, switched through scx_loader, the service that starts and stops
+/// the scheduler programs (`scxctl` talks to the same service).
+///
+/// Set once when a game starts and not re-applied: whoever switches the scheduler by hand
+/// while playing keeps their choice. The value is put back the way it was: the scheduler and
+/// its mode, or the arguments it had been started with, or none.
+pub struct ScxKnob {
+    /// The program that talks to the system bus, and the arguments it always gets.
+    command: Vec<String>,
+    /// Where the kernel shows sched_ext: `/sys/kernel/sched_ext`.
+    sched_ext: PathBuf,
+    /// Where scx_loader looks for the scheduler programs; None: the PATH of its unit.
+    path: Option<String>,
+    /// `force_settings` names the setting: a scheduler is tried even where its program is
+    /// not found.
+    forced: bool,
+}
+
+impl Default for ScxKnob {
+    fn default() -> ScxKnob {
+        ScxKnob::with_command(&["busctl", "--system"], PathBuf::from("/sys"))
+    }
+}
+
+impl ScxKnob {
+    /// `sys`: where /sys is.
+    pub fn with_command(command: &[&str], sys: PathBuf) -> ScxKnob {
+        ScxKnob {
+            command: command.iter().map(|part| part.to_string()).collect(),
+            sched_ext: sys.join("kernel/sched_ext"),
+            path: None,
+            forced: false,
+        }
+    }
+
+    /// Look for the scheduler programs in `path` (directories separated by `:`).
+    #[cfg(test)]
+    pub fn with_path(mut self, path: String) -> ScxKnob {
+        self.path = Some(path);
+        self
+    }
+
+    /// Where scx_loader looks for a scheduler: it starts it by name (`Command::new`), so in
+    /// the PATH of its process, which is that of its unit. Read from systemd, of the unit's
+    /// environment the PATH only; a unit that sets none, or none at all, has systemd's.
+    fn search_path(&self) -> String {
+        if let Some(path) = &self.path {
+            return path.clone();
+        }
+        Command::new("systemctl")
+            .args(["show", "--property=Environment", "--value", SCX_UNIT])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| unit_path(String::from_utf8_lossy(&output.stdout).trim()))
+            .unwrap_or_else(|| SYSTEMD_PATH.to_string())
+    }
+
+    /// Of `schedulers`, those whose program scx_loader would find: an executable file of that
+    /// name in a directory of its PATH. In the order given.
+    pub fn installed(&mut self, schedulers: &[String]) -> Vec<String> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.search_path();
+        let found = |name: &String| {
+            path.split(':').filter(|dir| !dir.is_empty()).any(|dir| {
+                fs::metadata(Path::new(dir).join(name))
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            })
+        };
+        schedulers
+            .iter()
+            .filter(|name| found(name))
+            .cloned()
+            .collect()
+    }
+
+    /// A method of scx_loader, or of the properties interface (`interface`). The arguments
+    /// come after `--`: a scheduler's own arguments begin with a dash, and busctl would take
+    /// them for options of its own.
+    fn call(&self, interface: &str, method: &str, args: &[&str]) -> Result<String, String> {
+        let (name, path, _) = SCX_LOADER;
+        let mut all = vec!["--json=short", "--", "call", name, path, interface, method];
+        all.extend_from_slice(args);
+        busctl(&self.command, &all)
+    }
+
+    /// Everything scx_loader says about itself, in one call.
+    pub fn loader(&mut self) -> Result<ScxLoader, ScxMissing> {
+        if !self.sched_ext.is_dir() {
+            return Err(ScxMissing::Kernel);
+        }
+        let (_, _, interface) = SCX_LOADER;
+        let out = self
+            .call(
+                "org.freedesktop.DBus.Properties",
+                "GetAll",
+                &["s", interface],
+            )
+            .map_err(ScxMissing::Loader)?;
+        let unreadable = || ScxMissing::Loader(format!("unreadable answer: {}", out.trim()));
+        // busctl prints: {"type":"a{sv}","data":[{"CurrentScheduler":{"type":"s","data":"unknown"},…}]}
+        let answer: serde_json::Value =
+            serde_json::from_str(out.trim()).map_err(|_| unreadable())?;
+        let properties = answer
+            .get("data")
+            .and_then(|data| data.get(0))
+            .ok_or_else(unreadable)?;
+        let property = |name: &str| properties.get(name).and_then(|value| value.get("data"));
+        let strings = |name: &str| -> Vec<String> {
+            property(name)
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        };
+        let current = property("CurrentScheduler")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(unreadable)?;
+        let current = if current == "unknown" || current.is_empty() {
+            ScxValue::None
+        } else {
+            let args = strings("CurrentSchedulerArgs");
+            if args.is_empty() {
+                let number = property("SchedulerMode")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_default();
+                let mode = ScxMode::from_number(number as u32).unwrap_or(ScxMode::Auto);
+                ScxValue::Mode(current.to_string(), mode)
+            } else {
+                ScxValue::Args(current.to_string(), args)
+            }
+        };
+        Ok(ScxLoader {
+            current,
+            schedulers: strings("SupportedSchedulers"),
+        })
+    }
+
+    /// The schedulers scx_loader can start (`SupportedSchedulers`). None: it does not answer.
+    pub fn schedulers(&mut self) -> Option<Vec<String>> {
+        self.loader().ok().map(|loader| loader.schedulers)
+    }
+
+    /// The modes scx_loader has arguments of its own for with `scheduler` (`SchedulerModes`);
+    /// in the others it runs the scheduler with the scheduler's own defaults, as in auto.
+    pub fn modes(&mut self, scheduler: &str) -> Option<Vec<ScxMode>> {
+        let (_, _, interface) = SCX_LOADER;
+        // busctl prints: {"type":"au","data":[[0,1]]}
+        let out = self
+            .call(interface, "SchedulerModes", &["s", scheduler])
+            .map_err(|reason| log::debug(|| format!("scx_loader: {reason}")))
+            .ok()?;
+        let answer: serde_json::Value = serde_json::from_str(out.trim()).ok()?;
+        let modes = answer.get("data")?.get(0)?.as_array()?;
+        Some(
+            modes
+                .iter()
+                .filter_map(|number| ScxMode::from_number(number.as_u64()? as u32))
+                .collect(),
+        )
+    }
+}
+
+impl Knob for ScxKnob {
+    fn read(&mut self) -> Option<String> {
+        self.loader()
+            .map_err(|missing| {
+                if let ScxMissing::Loader(reason) = missing {
+                    log::debug(|| format!("scx_loader: {reason}"));
+                }
+            })
+            .ok()
+            .map(|loader| loader.current.to_string())
+    }
+
+    fn write(&mut self, value: &str) -> io::Result<()> {
+        let value: ScxValue = value.parse().map_err(io::Error::other)?;
+        let (_, _, interface) = SCX_LOADER;
+        let result = match &value {
+            ScxValue::None => self.call(interface, "StopScheduler", &[]),
+            ScxValue::Mode(name, mode) => {
+                let number = mode.number().to_string();
+                self.call(interface, "SwitchScheduler", &["su", name, &number])
+            }
+            ScxValue::Args(name, args) => {
+                let count = args.len().to_string();
+                let mut all = vec!["sas", name.as_str(), count.as_str()];
+                all.extend(args.iter().map(String::as_str));
+                self.call(interface, "SwitchSchedulerWithArgs", &all)
+            }
+        };
+        result
+            .map(|_| ())
+            .map_err(|reason| io::Error::other(format!("scx_loader: {reason}")))
+    }
+
+    fn enforce(&self) -> bool {
+        false
+    }
+
+    /// A scheduler scx_loader lists and whose program it finds. Where the list cannot be had
+    /// the value is tried, and a refusal shows as the error of the write. `none` is always
+    /// there. Forced, a listed scheduler is tried even where its program is not found.
+    fn offers(&mut self, value: &str) -> Result<(), String> {
+        let name = match value.parse::<ScxValue>() {
+            Ok(ScxValue::Mode(name, _) | ScxValue::Args(name, _)) => name,
+            _ => return Ok(()),
+        };
+        let Some(listed) = self.schedulers() else {
+            return Ok(());
+        };
+        let installed = self.installed(&listed);
+        let offered = format!(
+            "scx_loader offers only {} on this machine",
+            installed.join(", ")
+        );
+        if !listed.contains(&name) {
+            Err(offered)
+        } else if !installed.contains(&name) && !self.forced {
+            Err(format!("{name} is not installed ({offered})"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn set_forced(&mut self, forced: bool) {
+        self.forced = forced;
+    }
+}
+
 /// A knob of which GameCore uses a few values only; any other is not offered, with `reason`.
 pub struct Only {
     knob: Box<dyn Knob>,
@@ -302,6 +644,10 @@ impl Knob for Only {
 
     fn end(&mut self) {
         self.knob.end();
+    }
+
+    fn set_forced(&mut self, forced: bool) {
+        self.knob.set_forced(forced);
     }
 
     fn offers(&mut self, value: &str) -> Result<(), String> {
@@ -381,6 +727,11 @@ impl Knob for Fallback {
         self.held = None;
     }
 
+    fn set_forced(&mut self, forced: bool) {
+        self.first.set_forced(forced);
+        self.second.set_forced(forced);
+    }
+
     fn offers(&mut self, value: &str) -> Result<(), String> {
         if self.held.unwrap_or_else(|| self.first.read().is_some()) {
             self.first.offers(value)
@@ -401,6 +752,8 @@ pub fn read_all(knobs: &mut [(String, Box<dyn Knob>)]) -> Vec<(String, Option<St
 pub const X3D_MODE: &str = "x3d_mode";
 pub const SPLIT_LOCK: &str = "split_lock_mitigate";
 pub const POWER_PROFILE: &str = "power_profile";
+/// The sched_ext scheduler; profiles call it `scx_scheduler` (with `scx_mode`).
+pub const SCHED_EXT: &str = "sched_ext";
 
 /// Why the CPU governor stands in for one power profile only.
 ///
@@ -440,6 +793,7 @@ pub fn system_knobs() -> Vec<(String, Box<dyn Knob>)> {
             Box::new(FileKnob::file("/proc/sys/kernel/split_lock_mitigate")),
         ),
         (POWER_PROFILE.to_string(), Box::new(power)),
+        (SCHED_EXT.to_string(), Box::new(ScxKnob::default())),
     ]
 }
 
@@ -458,8 +812,16 @@ pub struct Skipped {
     pub reason: String,
 }
 
+/// Makes the knob of a free setting from its name; None for a name that is none.
+pub type MakeKnob = Box<dyn Fn(&str) -> Option<Box<dyn Knob>>>;
+
 pub struct Tuner {
     knobs: Vec<(String, Box<dyn Knob>)>,
+    /// How many of `knobs`, from the start, are the built-in ones; the others are free.
+    fixed: usize,
+    /// The free settings the configuration names (`set_free`).
+    free: BTreeSet<String>,
+    make: MakeKnob,
     state_file: Option<PathBuf>,
     dry_run: bool,
     changed: BTreeMap<String, Changed>,
@@ -471,6 +833,8 @@ pub struct Tuner {
     handed_over: BTreeMap<String, Changed>,
     /// Settings that are there but do nothing on this machine: never written.
     left_alone: BTreeSet<String>,
+    /// Settings a game asked for whose knob could not be read: the machine lacks them.
+    unavailable: BTreeSet<String>,
     /// Wishes for a value the machine does not offer: nothing is written for them. Decided
     /// when the wish comes up and kept while it stands, like the way to a setting.
     skipped: BTreeMap<String, Skipped>,
@@ -483,7 +847,10 @@ impl Tuner {
         dry_run: bool,
     ) -> Tuner {
         Tuner {
+            fixed: knobs.len(),
             knobs,
+            free: BTreeSet::new(),
+            make: Box::new(crate::free::knob),
             state_file,
             dry_run,
             changed: BTreeMap::new(),
@@ -491,8 +858,61 @@ impl Tuner {
             failed: BTreeSet::new(),
             handed_over: BTreeMap::new(),
             left_alone: BTreeSet::new(),
+            unavailable: BTreeSet::new(),
             skipped: BTreeMap::new(),
         }
+    }
+
+    /// Free settings are made by `make` from here on, instead of on this machine (tests).
+    #[cfg(test)]
+    pub fn with_free_knobs(mut self, make: MakeKnob) -> Tuner {
+        self.make = make;
+        self
+    }
+
+    /// The free settings the configuration names now. A knob is made for each that has none;
+    /// one that is not named any more goes once nothing of it is left to put back, which
+    /// is at the next `apply` for one that is set at this moment.
+    pub fn set_free(&mut self, names: BTreeSet<String>) {
+        for name in &names {
+            self.knob(name);
+        }
+        self.free = names;
+        self.prune();
+    }
+
+    /// The index of the knob called `name`, made first for a free setting that has none yet.
+    fn knob(&mut self, name: &str) -> Option<usize> {
+        if let Some(index) = self.knobs.iter().position(|(knob, _)| knob == name) {
+            return Some(index);
+        }
+        crate::free::Kind::of(name)?;
+        let knob = (self.make)(name)?;
+        self.knobs.push((name.to_string(), knob));
+        Some(self.knobs.len() - 1)
+    }
+
+    /// Let go of the free knobs nobody needs: not named by the configuration, not wanted by a
+    /// game, nothing to restore and nothing handed over to another tool.
+    fn prune(&mut self) {
+        let mut index = self.fixed;
+        while index < self.knobs.len() {
+            let name = &self.knobs[index].0;
+            let needed = self.free.contains(name)
+                || self.wanted.contains(name)
+                || self.changed.contains_key(name)
+                || self.handed_over.contains_key(name);
+            if needed {
+                index += 1;
+            } else {
+                self.knobs.remove(index);
+            }
+        }
+    }
+
+    /// Name and current value of each free setting; None where the machine lacks it.
+    pub fn read_free(&mut self) -> Vec<(String, Option<String>)> {
+        read_all(&mut self.knobs[self.fixed..])
     }
 
     /// The settings that do nothing on this machine. From now on they are treated like settings
@@ -500,6 +920,60 @@ impl Tuner {
     /// moment goes back to its previous value at the next `apply`.
     pub fn leave_alone(&mut self, settings: BTreeSet<String>) {
         self.left_alone = settings;
+    }
+
+    /// Look whether this machine has the settings named: a game that is about to start asks
+    /// for them, and what is said about it should already know (`not_written`).
+    pub fn probe<'a>(&mut self, names: impl IntoIterator<Item = &'a String>) {
+        for name in names {
+            if self.left_alone.contains(name) {
+                continue;
+            }
+            if let Some(index) = self.knob(name) {
+                if self.knobs[index].1.read().is_some() {
+                    self.unavailable.remove(name);
+                } else {
+                    self.unavailable.insert(name.clone());
+                }
+            }
+        }
+    }
+
+    /// Which of these wishes (setting name and value) are not written on this machine, and
+    /// why, in a few words: no effect here (`leave_alone`), the knob refused the value
+    /// (`skipped`), or the machine lacks the setting.
+    pub fn not_written(&self, wishes: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        wishes
+            .iter()
+            .filter_map(|(name, value)| {
+                // the machine lacking it comes before a refusal: a knob may refuse a value
+                // for that very reason, and the line should read the same before and after
+                let why = if self.left_alone.contains(name) {
+                    "no effect here, not written".to_string()
+                } else if self.unavailable.contains(name) {
+                    "not available here, not written".to_string()
+                } else {
+                    let skipped = self.skipped.get(name)?;
+                    if skipped.value != *value {
+                        return None;
+                    }
+                    if skipped.reason.starts_with("not available here") {
+                        format!("{}, not written", skipped.reason)
+                    } else {
+                        format!("not set here: {}", skipped.reason)
+                    }
+                };
+                Some((name.clone(), why))
+            })
+            .collect()
+    }
+
+    /// The settings `force_settings` names, by the name of the setting: their knobs are told,
+    /// the others are told they are not.
+    pub fn force(&mut self, settings: &BTreeSet<String>) {
+        for (name, knob) in &mut self.knobs {
+            knob.set_forced(settings.contains(name));
+        }
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
@@ -530,7 +1004,8 @@ impl Tuner {
             if entry.saved == entry.set {
                 continue;
             }
-            if let Some(index) = self.knobs.iter().position(|(knob, _)| *knob == name) {
+            // a free setting the configuration does not name any more is made from its name
+            if let Some(index) = self.knob(&name) {
                 log::warn(format!(
                     "restoring {name} to '{}' (left over from a previous run)",
                     entry.saved
@@ -539,6 +1014,7 @@ impl Tuner {
             }
         }
         self.persist();
+        self.prune();
     }
 
     /// Bring every knob to its wanted value; a knob missing from `wanted` is restored.
@@ -587,8 +1063,10 @@ impl Tuner {
                 continue;
             }
             let Some(current) = self.knobs[index].1.read() else {
+                self.unavailable.insert(name);
                 continue;
             };
+            self.unavailable.remove(&name);
             match entry {
                 None => {
                     if current != want
@@ -643,6 +1121,7 @@ impl Tuner {
                 }
             }
         }
+        self.prune();
     }
 
     pub fn restore_all(&mut self) {
@@ -1184,6 +1663,134 @@ mod tests {
         assert_eq!(mode(&dir), "frequency");
     }
 
+    /// A tuner without built-in knobs whose free settings live below `dir/free`, with a state
+    /// file.
+    fn free_tuner(dir: &TempDir) -> Tuner {
+        let free = dir.path().join("free");
+        fs::create_dir_all(free.join("proc/sys/vm")).unwrap();
+        Tuner::new(Vec::new(), Some(dir.path().join("restore.json")), false).with_free_knobs(
+            Box::new(move |name| {
+                let roots = crate::hardware::Roots::under(&free);
+                Some(Box::new(crate::free::knob_under(name, &roots)?) as Box<dyn Knob>)
+            }),
+        )
+    }
+
+    fn sysctl(dir: &TempDir, name: &str) -> PathBuf {
+        dir.path().join("free/proc/sys/vm").join(name)
+    }
+
+    #[test]
+    fn free_settings_come_and_go_with_the_configuration() {
+        let dir = TempDir::new("free-names");
+        let mut tuner = free_tuner(&dir);
+        fs::write(sysctl(&dir, "swappiness"), "60\n").unwrap();
+        fs::write(sysctl(&dir, "compaction_proactiveness"), "20\n").unwrap();
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect();
+
+        tuner.set_free(names(&[
+            "vm.swappiness",
+            "vm.compaction_proactiveness",
+            "x3d",
+        ]));
+        // not a free setting's name: no knob
+        assert_eq!(
+            tuner.names().collect::<Vec<_>>(),
+            ["vm.compaction_proactiveness", "vm.swappiness"]
+        );
+        assert_eq!(
+            tuner.read_free(),
+            [
+                (
+                    "vm.compaction_proactiveness".to_string(),
+                    Some("20".to_string())
+                ),
+                ("vm.swappiness".to_string(), Some("60".to_string()))
+            ]
+        );
+        tuner.apply(&wanted(&[("vm.swappiness", "10")]));
+        assert_eq!(
+            fs::read_to_string(sysctl(&dir, "swappiness")).unwrap(),
+            "10"
+        );
+
+        // the configuration drops both: the unused one goes at once, the set one once it is back
+        tuner.set_free(BTreeSet::new());
+        assert_eq!(tuner.names().collect::<Vec<_>>(), ["vm.swappiness"]);
+        tuner.apply(&wanted(&[]));
+        assert_eq!(
+            fs::read_to_string(sysctl(&dir, "swappiness")).unwrap(),
+            "60"
+        );
+        assert_eq!(tuner.names().count(), 0);
+        assert!(!dir.path().join("restore.json").exists());
+    }
+
+    #[test]
+    fn what_is_not_written_says_why_before_and_after_the_first_scan() {
+        let dir = TempDir::new("not-written");
+        let mut tuner = free_tuner(&dir);
+        fs::write(sysctl(&dir, "swappiness"), "60\n").unwrap();
+        fs::write(sysctl(&dir, "dirty_ratio"), "20\n").unwrap();
+        tuner.leave_alone(BTreeSet::from(["vm.dirty_ratio".to_string()]));
+        let wishes = wanted(&[
+            ("vm.swappiness", "10"),
+            ("vm.dirty_ratio", "5"),
+            ("vm.not_here", "1"),
+        ]);
+        let expected = BTreeMap::from([
+            (
+                "vm.dirty_ratio".to_string(),
+                "no effect here, not written".to_string(),
+            ),
+            (
+                "vm.not_here".to_string(),
+                "not available here, not written".to_string(),
+            ),
+        ]);
+        // before a game's settings are applied, a look tells what the machine lacks
+        assert!(tuner.not_written(&wishes).keys().eq(["vm.dirty_ratio"]));
+        tuner.probe(wishes.keys());
+        assert_eq!(tuner.not_written(&wishes), expected);
+        // and applying them says the same
+        tuner.apply(&wishes);
+        assert_eq!(tuner.not_written(&wishes), expected);
+        assert_eq!(
+            fs::read_to_string(sysctl(&dir, "swappiness")).unwrap(),
+            "10"
+        );
+    }
+
+    #[test]
+    fn a_free_setting_left_by_a_dead_run_is_restored_from_its_name_alone() {
+        let dir = TempDir::new("free-recover");
+        let mut first = free_tuner(&dir);
+        fs::write(sysctl(&dir, "swappiness"), "60\n").unwrap();
+        first.set_free(BTreeSet::from(["vm.swappiness".to_string()]));
+        first.apply(&wanted(&[("vm.swappiness", "10")]));
+        drop(first); // killed
+
+        // the next run's configuration does not name it
+        let mut second = free_tuner(&dir);
+        second.recover();
+        assert_eq!(
+            fs::read_to_string(sysctl(&dir, "swappiness")).unwrap(),
+            "60"
+        );
+        assert_eq!(second.names().count(), 0);
+        assert!(!dir.path().join("restore.json").exists());
+
+        // a name in the state file that is no valid one is not followed anywhere
+        fs::write(
+            dir.path().join("restore.json"),
+            r#"{"/sys/../etc/x":{"saved":"a","set":"b"},"vm..x":{"saved":"a","set":"b"}}"#,
+        )
+        .unwrap();
+        let mut third = free_tuner(&dir);
+        third.recover();
+        assert_eq!(third.names().count(), 0);
+    }
+
     #[test]
     fn leftovers_of_a_dead_run_are_restored_on_start() {
         let dir = TempDir::new("recover");
@@ -1609,5 +2216,321 @@ mod tests {
         assert_eq!(garbled.profiles(), None);
         let mut missing = PowerProfileKnob::with_command(&["/nonexistent/busctl"]);
         assert_eq!(missing.profiles(), None);
+    }
+
+    /// A stand-in for scx_loader behind busctl, with its state in `dir`: the file `current`
+    /// holds the scheduler ("unknown" for none), `mode` its number, `args` one argument per
+    /// line. Every call is appended to `calls`, one line each. The first two arguments are
+    /// `--json=short` and `--`; after them come verb, bus name, path, interface, method,
+    /// signature and the arguments of the method.
+    fn fake_scx(dir: &TempDir) -> ScxKnob {
+        let sys = dir.path().join("sys");
+        fs::create_dir_all(sys.join("kernel/sched_ext")).unwrap();
+        fs::write(dir.path().join("current"), "unknown").unwrap();
+        fs::write(dir.path().join("mode"), "0").unwrap();
+        fs::write(dir.path().join("args"), "").unwrap();
+        let script = format!(
+            r#"cd '{}' || exit 9
+            shift 2
+            echo "$*" >> calls
+            case "$5" in
+              GetAll)
+                printf '{{"type":"a{{sv}}","data":[{{"CurrentScheduler":{{"type":"s","data":"%s"}},"SchedulerMode":{{"type":"u","data":%s}},"CurrentSchedulerArgs":{{"type":"as","data":[' "$(cat current)" "$(cat mode)"
+                sep=""
+                while IFS= read -r arg; do printf '%s"%s"' "$sep" "$arg"; sep=","; done < args
+                printf ']}},"SupportedSchedulers":{{"type":"as","data":["scx_bpfland","scx_lavd","scx_rusty"]}}}}]}}\n' ;;
+              SwitchScheduler) echo "$7" > current; echo "$8" > mode; : > args ;;
+              SwitchSchedulerWithArgs)
+                echo "$7" > current; echo 0 > mode; shift 8; printf '%s\n' "$@" > args ;;
+              StopScheduler) echo unknown > current; : > args ;;
+              SchedulerModes)
+                [ "$7" = scx_lavd ] && echo '{{"type":"au","data":[[0,1,2,3,4]]}}' \
+                  || echo '{{"type":"au","data":[[0]]}}' ;;
+              *) echo "Unknown method $5" >&2; exit 1 ;;
+            esac"#,
+            dir.path().display()
+        );
+        // every scheduler of the list installed where scx_loader looks
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for name in ["scx_bpfland", "scx_lavd", "scx_rusty"] {
+            executable(&bin.join(name));
+        }
+        ScxKnob::with_command(&["/bin/sh", "-c", &script, "busctl"], sys)
+            .with_path(bin.to_string_lossy().into_owned())
+    }
+
+    fn executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn calls(dir: &TempDir) -> Vec<String> {
+        fs::read_to_string(dir.path().join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                line.strip_prefix("call org.scx.Loader /org/scx/Loader ")
+                    .unwrap_or(line)
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_sched_ext_value_is_none_or_a_scheduler_with_its_mode_or_its_arguments() {
+        for (text, value) in [
+            ("none", ScxValue::None),
+            (
+                "scx_lavd/gaming",
+                ScxValue::Mode("scx_lavd".to_string(), ScxMode::Gaming),
+            ),
+            (
+                r#"scx_bpfland/["-m","all"]"#,
+                ScxValue::Args(
+                    "scx_bpfland".to_string(),
+                    vec!["-m".to_string(), "all".to_string()],
+                ),
+            ),
+        ] {
+            assert_eq!(text.parse::<ScxValue>(), Ok(value.clone()), "{text}");
+            assert_eq!(value.to_string(), text);
+        }
+        for wrong in [
+            "",
+            "scx_lavd",
+            "scx_lavd/turbo",
+            "/gaming",
+            "scx_lavd/[1]",
+            "unknown",
+        ] {
+            assert!(wrong.parse::<ScxValue>().is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn scx_loader_starts_switches_and_stops_the_scheduler_it_is_asked_for() {
+        let dir = TempDir::new("scx-switch");
+        let mut knob = fake_scx(&dir);
+        // nothing runs: scx_loader says "unknown"
+        assert_eq!(knob.read().as_deref(), Some("none"));
+        knob.write("scx_lavd/gaming").unwrap();
+        assert_eq!(knob.read().as_deref(), Some("scx_lavd/gaming"));
+        knob.write("scx_bpfland/lowlatency").unwrap();
+        assert_eq!(knob.read().as_deref(), Some("scx_bpfland/lowlatency"));
+        knob.write("none").unwrap();
+        assert_eq!(knob.read().as_deref(), Some("none"));
+        let switches: Vec<String> = calls(&dir)
+            .into_iter()
+            .filter(|call| !call.contains("GetAll"))
+            .collect();
+        assert_eq!(
+            switches,
+            [
+                "org.scx.Loader SwitchScheduler su scx_lavd 1",
+                "org.scx.Loader SwitchScheduler su scx_bpfland 3",
+                "org.scx.Loader StopScheduler",
+            ]
+        );
+        assert!(
+            !knob.enforce(),
+            "set once; a choice made by hand while playing stays"
+        );
+    }
+
+    #[test]
+    fn a_scheduler_started_with_its_own_arguments_goes_back_with_them() {
+        let dir = TempDir::new("scx-args");
+        let mut knob = fake_scx(&dir);
+        fs::write(dir.path().join("current"), "scx_bpfland").unwrap();
+        fs::write(dir.path().join("args"), "-m\nall\n--slice-us\n500\n").unwrap();
+        let before = knob.read().unwrap();
+        assert_eq!(before, r#"scx_bpfland/["-m","all","--slice-us","500"]"#);
+        knob.write("scx_lavd/auto").unwrap();
+        knob.write(&before).unwrap();
+        assert_eq!(knob.read().as_deref(), Some(before.as_str()));
+        // the arguments begin with a dash: busctl must not take them for options of its own
+        assert!(calls(&dir).iter().any(|call| call
+            == "org.scx.Loader SwitchSchedulerWithArgs sas scx_bpfland 4 -m all --slice-us 500"));
+    }
+
+    #[test]
+    fn only_a_scheduler_scx_loader_lists_is_offered() {
+        let dir = TempDir::new("scx-offers");
+        let mut knob = fake_scx(&dir);
+        assert_eq!(
+            knob.schedulers(),
+            Some(vec![
+                "scx_bpfland".to_string(),
+                "scx_lavd".to_string(),
+                "scx_rusty".to_string()
+            ])
+        );
+        assert_eq!(knob.offers("scx_lavd/server"), Ok(()));
+        assert_eq!(knob.offers("none"), Ok(()));
+        assert_eq!(
+            knob.offers("scx_cake/gaming"),
+            Err(
+                "scx_loader offers only scx_bpfland, scx_lavd, scx_rusty on this machine"
+                    .to_string()
+            )
+        );
+        // the modes scx_loader has arguments of its own for, per scheduler
+        assert_eq!(knob.modes("scx_lavd"), Some(ScxMode::ALL.to_vec()));
+        assert_eq!(knob.modes("scx_rusty"), Some(vec![ScxMode::Auto]));
+    }
+
+    #[test]
+    fn without_sched_ext_in_the_kernel_or_without_scx_loader_there_is_no_setting() {
+        let dir = TempDir::new("scx-kernel");
+        let mut knob = fake_scx(&dir);
+        fs::remove_dir(dir.path().join("sys/kernel/sched_ext")).unwrap();
+        assert_eq!(knob.read(), None);
+        assert_eq!(knob.loader().unwrap_err(), ScxMissing::Kernel);
+
+        let missing_dir = TempDir::new("scx-missing");
+        fs::create_dir_all(missing_dir.path().join("kernel/sched_ext")).unwrap();
+        let mut missing = ScxKnob::with_command(
+            &[
+                "/bin/sh",
+                "-c",
+                "echo 'Call failed: The name is not activatable' >&2; exit 1",
+                "busctl",
+            ],
+            missing_dir.path().to_path_buf(),
+        );
+        assert_eq!(missing.read(), None);
+        assert_eq!(
+            missing.loader().unwrap_err(),
+            ScxMissing::Loader("Call failed: The name is not activatable".to_string())
+        );
+        let error = missing.write("none").unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "scx_loader: Call failed: The name is not activatable"
+        );
+        // where the list cannot be had the value is tried, and the refusal is the write's
+        assert_eq!(missing.offers("scx_lavd/auto"), Ok(()));
+    }
+
+    #[test]
+    fn a_scheduler_goes_back_to_none_when_none_ran_before_the_game() {
+        let dir = TempDir::new("scx-tuner");
+        let knobs: Vec<(String, Box<dyn Knob>)> =
+            vec![(SCHED_EXT.to_string(), Box::new(fake_scx(&dir)))];
+        let mut tuner = Tuner::new(knobs, Some(dir.path().join("restore.json")), false);
+        tuner.apply(&wanted(&[(SCHED_EXT, "scx_lavd/gaming")]));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("current"))
+                .unwrap()
+                .trim(),
+            "scx_lavd"
+        );
+        assert_eq!(
+            tuner.changed()[SCHED_EXT],
+            Changed {
+                saved: "none".to_string(),
+                set: "scx_lavd/gaming".to_string()
+            }
+        );
+        // a scheduler scx_loader does not list is skipped, and what was set goes back
+        tuner.apply(&wanted(&[(SCHED_EXT, "scx_cake/auto")]));
+        assert_eq!(tuner.skipped()[SCHED_EXT].value, "scx_cake/auto");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("current"))
+                .unwrap()
+                .trim(),
+            "unknown"
+        );
+        tuner.apply(&wanted(&[(SCHED_EXT, "scx_lavd/gaming")]));
+        tuner.apply(&wanted(&[]));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("current"))
+                .unwrap()
+                .trim(),
+            "unknown"
+        );
+        assert!(tuner.changed().is_empty());
+    }
+
+    #[test]
+    fn only_a_scheduler_whose_program_is_where_scx_loader_looks_is_offered() {
+        let dir = TempDir::new("scx-installed");
+        let mut knob = fake_scx(&dir);
+        // scx_loader runs the program by name, from the PATH of its unit: two directories,
+        // scx_bpfland in neither, scx_rusty there but not executable
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        fs::create_dir_all(&one).unwrap();
+        fs::create_dir_all(&two).unwrap();
+        executable(&two.join("scx_lavd"));
+        fs::write(one.join("scx_rusty"), "not a program").unwrap();
+        knob = knob.with_path(format!("{}:{}", one.display(), two.display()));
+        let installed = knob.installed(&[
+            "scx_bpfland".to_string(),
+            "scx_lavd".to_string(),
+            "scx_rusty".to_string(),
+        ]);
+        assert_eq!(installed, ["scx_lavd"]);
+        assert_eq!(knob.offers("scx_lavd/gaming"), Ok(()));
+        assert_eq!(
+            knob.offers("scx_bpfland/auto"),
+            Err(
+                "scx_bpfland is not installed (scx_loader offers only scx_lavd on this machine)"
+                    .to_string()
+            )
+        );
+        // not in scx_loader's list at all: what is offered, as before
+        assert_eq!(
+            knob.offers("scx_cake/auto"),
+            Err("scx_loader offers only scx_lavd on this machine".to_string())
+        );
+        // force_settings: the detection may be wrong, the scheduler is handed to scx_loader
+        knob.set_forced(true);
+        assert_eq!(knob.offers("scx_bpfland/auto"), Ok(()));
+        // ... but not one scx_loader would refuse by name
+        assert!(knob.offers("scx_cake/auto").is_err());
+    }
+
+    #[test]
+    fn the_path_of_scx_loader_is_read_from_its_unit_and_only_the_path() {
+        assert_eq!(
+            unit_path("LOCALE_ARCHIVE=/x/locale PATH=/a/bin:/b/bin TZDIR=/zone"),
+            Some("/a/bin:/b/bin".to_string())
+        );
+        assert_eq!(
+            unit_path("\"PATH=/a b/bin:/c\" OTHER=1"),
+            Some("/a b/bin:/c".to_string())
+        );
+        // no PATH in the unit, no unit: systemd's own
+        assert_eq!(unit_path("LANG=C"), None);
+        assert_eq!(unit_path(""), None);
+        assert!(SYSTEMD_PATH.split(':').any(|dir| dir == "/usr/bin"));
+    }
+
+    #[test]
+    fn a_forced_setting_reaches_its_knob() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        struct Told(Rc<Cell<Option<bool>>>);
+        impl Knob for Told {
+            fn read(&mut self) -> Option<String> {
+                None
+            }
+            fn write(&mut self, _: &str) -> io::Result<()> {
+                Ok(())
+            }
+            fn set_forced(&mut self, forced: bool) {
+                self.0.set(Some(forced));
+            }
+        }
+        let told = Rc::new(Cell::new(None));
+        let knobs: Vec<(String, Box<dyn Knob>)> =
+            vec![(SCHED_EXT.to_string(), Box::new(Told(told.clone())))];
+        let mut tuner = Tuner::new(knobs, None, false);
+        tuner.force(&[SCHED_EXT.to_string()].into());
+        assert_eq!(told.get(), Some(true));
+        tuner.force(&BTreeSet::new());
+        assert_eq!(told.get(), Some(false));
     }
 }

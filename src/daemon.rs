@@ -30,10 +30,15 @@ struct ActiveGame {
     env: BTreeMap<String, String>,
     since: u64,
     last_seen: Instant,
+    /// The order the games became active in, oldest first; kept across a restart through the
+    /// order of `games.json`. The oldest game decides a free setting and the sched_ext
+    /// scheduler (`Daemon::wanted`).
+    seq: u64,
 }
 
 /// What `games.json` keeps of an active game, so that a restarted daemon can take it over. The
-/// profile is not part of it: the new daemon takes that from its own configuration.
+/// profile is not part of it: the new daemon takes that from its own configuration. The file
+/// lists the games oldest first.
 #[derive(Serialize, Deserialize)]
 struct SavedGame {
     key: String,
@@ -275,6 +280,20 @@ pub struct SettingStatus {
     /// Nothing is written for it; a remark, not an error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped: Option<knobs::Skipped>,
+    /// Games that want another value than the one set, which belongs to a game that started
+    /// before them; their wish waits for that game to end. Only the sched_ext scheduler has
+    /// such wishes: it is not switched under a running game.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<Waiting>,
+}
+
+/// A game's wish for a setting that waits for an earlier game to end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waiting {
+    pub key: String,
+    pub name: String,
+    /// The value the game wants.
+    pub value: String,
 }
 
 /// What happened to a game, for whoever follows the daemon through its socket.
@@ -329,6 +348,10 @@ pub struct Daemon {
     gamemode_left: Option<Instant>,
     /// What happened to the games since `take_events`; None while nobody collects it.
     events: Option<Vec<Event>>,
+    /// `seq` of the next game to become active.
+    next_seq: u64,
+    /// The waiting wishes already said in the log, as (game, value).
+    waiting_said: BTreeSet<(String, String)>,
 }
 
 impl Daemon {
@@ -339,6 +362,8 @@ impl Daemon {
         status_file: Option<PathBuf>,
         dry_run: bool,
     ) -> Daemon {
+        let mut tuner = tuner;
+        tuner.set_free(config.free_names());
         Daemon {
             names: config.process_names(),
             steam_ids: config.steam_ids(),
@@ -362,6 +387,8 @@ impl Daemon {
             gamemode_probe: Box::new(|_| None),
             gamemode_left: None,
             events: None,
+            next_seq: 0,
+            waiting_said: BTreeSet::new(),
         }
     }
 
@@ -421,8 +448,8 @@ impl Daemon {
                 changed.then(|| Affected {
                     key: key.clone(),
                     name: game.label.clone(),
-                    before: game.profile.describe(),
-                    after: after.map(|profile| profile.describe()),
+                    before: describe(&game.profile, &self.tuner),
+                    after: after.map(|profile| describe(&profile, &self.tuner)),
                 })
             })
             .collect()
@@ -443,12 +470,18 @@ impl Daemon {
         self.tuner.leave_alone(settings);
     }
 
+    /// The settings `force_settings` names, by the name of the setting (`Tuner::force`).
+    pub fn force(&mut self, settings: &BTreeSet<String>) {
+        self.tuner.force(settings);
+    }
+
     /// Replace the configuration. A running game stays active and gets its new profile; the next
     /// scan brings the settings to what the profiles ask for now, so only the difference is
     /// written. No start or stop command runs for that.
     pub fn set_config(&mut self, config: Config) {
         self.names = config.process_names();
         self.steam_ids = config.steam_ids();
+        self.tuner.set_free(config.free_names());
         self.config = config;
         let resolved: Vec<Resolved> = self
             .active
@@ -461,15 +494,16 @@ impl Daemon {
             if profile != game.profile {
                 game.label = label(&profile, game.uid);
                 if !profile.ignore {
+                    self.tuner.probe(profile.wishes().keys());
                     log::info(format!(
                         "new profile for running game {}: {}",
                         game.label,
-                        profile.describe()
+                        describe(&profile, &self.tuner)
                     ));
                 }
                 game.profile = profile;
                 if !game.profile.ignore {
-                    changed.push(game_status(game));
+                    changed.push(game_status(game, &self.tuner));
                 }
             }
         }
@@ -510,7 +544,9 @@ impl Daemon {
                             env: game.env,
                             since: game.since,
                             last_seen: now,
+                            seq: self.next_seq,
                         };
+                        self.next_seq += 1;
                         self.active.insert(game.key, taken);
                     }
                     self.review = true;
@@ -606,16 +642,21 @@ impl Daemon {
                 last_seen: now,
                 profile,
                 why,
+                seq: self.next_seq,
             };
+            self.next_seq += 1;
+            // what is said about it knows already which of its settings this machine lacks
+            self.tuner.probe(game.profile.wishes().keys());
             log::info(format!(
                 "game started: {} (pid {}): {}; profile: {}",
                 game.label,
                 game.pids[0],
-                game.profile.describe(),
+                describe(&game.profile, &self.tuner),
                 game.why.describe()
             ));
             self.run_script("start", &game);
-            self.note(|| Event::Started(game_status(&game)));
+            let started = game_status(&game, &self.tuner);
+            self.note(|| Event::Started(started));
             self.active.insert(key.clone(), game);
         }
 
@@ -665,6 +706,7 @@ impl Daemon {
                 }
             }
             self.tuner.apply(&wanted);
+            self.say_waiting();
         }
         self.collect_commands();
         self.save_games();
@@ -811,9 +853,10 @@ impl Daemon {
         let text = if self.active.is_empty() {
             String::new()
         } else {
-            let games: Vec<SavedGame> = self
-                .active
-                .iter()
+            let mut oldest_first: Vec<(&String, &ActiveGame)> = self.active.iter().collect();
+            oldest_first.sort_by_key(|(_, game)| game.seq);
+            let games: Vec<SavedGame> = oldest_first
+                .into_iter()
                 .map(|(key, game)| SavedGame {
                     key: key.clone(),
                     uid: game.uid,
@@ -883,9 +926,67 @@ impl Daemon {
         }
     }
 
+    /// The wishes of the running games for the sched_ext scheduler, the game that started
+    /// first first (`ActiveGame::seq`). That one has its way; switching the scheduler
+    /// would hold every running game up for a moment, so a later game's other wish waits.
+    fn scx_wishes(&self) -> Vec<(&ActiveGame, String)> {
+        let mut wishes: Vec<(&ActiveGame, String)> = self
+            .active
+            .values()
+            .filter_map(|game| Some((game, game.profile.scx_wish()?)))
+            .collect();
+        wishes.sort_by_key(|(game, _)| game.seq);
+        wishes
+    }
+
+    /// The games whose sched_ext wish waits for the game that has its way.
+    fn scx_waiting(&self) -> Vec<Waiting> {
+        let wishes = self.scx_wishes();
+        let Some((_, first)) = wishes.first() else {
+            return Vec::new();
+        };
+        wishes
+            .iter()
+            .filter(|(_, wish)| wish != first)
+            .map(|(game, wish)| Waiting {
+                key: game.profile.key.clone(),
+                name: game.label.clone(),
+                value: wish.clone(),
+            })
+            .collect()
+    }
+
+    /// Say once in the log that a game's wish waits, and for which game.
+    fn say_waiting(&mut self) {
+        let waiting = self.scx_waiting();
+        let now: BTreeSet<(String, String)> = waiting
+            .iter()
+            .map(|wish| (wish.key.clone(), wish.value.clone()))
+            .collect();
+        if let Some((first, set)) = self.scx_wishes().first() {
+            for wish in &waiting {
+                if !self
+                    .waiting_said
+                    .contains(&(wish.key.clone(), wish.value.clone()))
+                {
+                    log::info(format!(
+                        "{}: '{}' for {} waits until {} ends, which started first and runs with '{set}'",
+                        knobs::SCHED_EXT,
+                        wish.value,
+                        wish.name,
+                        first.label
+                    ));
+                }
+            }
+        }
+        self.waiting_said = now;
+    }
+
     /// What the running games ask for together: the cache wins over the clock, a switch is on
     /// as soon as one game wants it, and of the power profiles the strongest wins
-    /// ([`PowerProfile::strongest`]).
+    /// ([`PowerProfile::strongest`]). A free setting and the sched_ext scheduler have no order
+    /// of their values: the game that started first has them, until it ends and the next
+    /// oldest one does ([`Daemon::scx_wishes`]).
     fn wanted(&self) -> BTreeMap<String, String> {
         let mut wanted = BTreeMap::new();
         let profiles = || self.active.values().map(|game| &game.profile);
@@ -905,7 +1006,23 @@ impl Daemon {
         if let Some(profile) = PowerProfile::strongest(profiles().map(|p| p.power_profile)).name() {
             wanted.insert(knobs::POWER_PROFILE.to_string(), profile.to_string());
         }
+        if let Some((_, wish)) = self.scx_wishes().into_iter().next() {
+            wanted.insert(knobs::SCHED_EXT.to_string(), wish);
+        }
+        let mut by_age: Vec<&ActiveGame> = self.active.values().collect();
+        by_age.sort_by_key(|game| game.seq);
+        for game in by_age.into_iter().filter(|game| !game.profile.ignore) {
+            for (name, value) in &game.profile.free {
+                wanted.entry(name.clone()).or_insert_with(|| value.clone());
+            }
+        }
         wanted
+    }
+
+    /// Name and current value of each free setting the daemon looks after; None where the
+    /// machine lacks it.
+    pub fn read_free(&mut self) -> Vec<(String, Option<String>)> {
+        self.tuner.read_free()
     }
 
     fn run_script(&mut self, event: &str, game: &ActiveGame) {
@@ -971,9 +1088,19 @@ impl Daemon {
     /// The games being looked after and what was done to each setting. The current values are
     /// not part of it: whoever shows the status reads them at that moment (`read_status`).
     pub fn status(&self) -> Status {
-        let games = self.active.values().map(game_status).collect();
+        let games = self
+            .active
+            .values()
+            .map(|game| game_status(game, &self.tuner))
+            .collect();
         let changed = self.tuner.changed();
         let skipped = self.tuner.skipped();
+        // while GameMode is in use nothing is set, so nothing waits either
+        let waiting = if self.gamemode.is_none() {
+            self.scx_waiting()
+        } else {
+            Vec::new()
+        };
         let settings = self
             .tuner
             .names()
@@ -984,6 +1111,11 @@ impl Daemon {
                     set: entry.map(|entry| entry.set.clone()),
                     restore: entry.map(|entry| entry.saved.clone()),
                     skipped: skipped.get(name).cloned(),
+                    waiting: if name == knobs::SCHED_EXT {
+                        waiting.clone()
+                    } else {
+                        Vec::new()
+                    },
                 };
                 (name.to_string(), setting)
             })
@@ -1008,13 +1140,19 @@ impl Daemon {
     }
 }
 
-fn game_status(game: &ActiveGame) -> GameStatus {
+/// A profile in words, a setting that is not written on this machine marked with why.
+fn describe(profile: &Profile, tuner: &Tuner) -> String {
+    profile.describe_here(&tuner.not_written(&profile.wishes()))
+}
+
+/// A game as the status shows it.
+fn game_status(game: &ActiveGame, tuner: &Tuner) -> GameStatus {
     GameStatus {
         key: game.profile.key.clone(),
         name: game.label.clone(),
         pids: game.pids.clone(),
         since: game.since,
-        profile: game.profile.describe(),
+        profile: describe(&game.profile, tuner),
         why: game.why.clone(),
     }
 }
@@ -1171,7 +1309,13 @@ mod tests {
         config: &str,
         now: Instant,
     ) -> Daemon {
-        let mut tuner = Tuner::new(knobs, Some(dir.join("restore.json")), false);
+        // free settings below `free/sys` and `free/proc/sys`
+        let free = dir.join("free");
+        let tuner = Tuner::new(knobs, Some(dir.join("restore.json")), false);
+        let mut tuner = tuner.with_free_knobs(Box::new(move |name| {
+            let knob = crate::free::knob_under(name, &crate::hardware::Roots::under(&free))?;
+            Some(Box::new(knob) as Box<dyn Knob>)
+        }));
         tuner.recover();
         let mut daemon = Daemon::new(
             Config::parse(config).unwrap(),
@@ -1238,6 +1382,220 @@ mod tests {
             };
             (read("x3d"), read("split"), read("power"))
         }
+    }
+
+    const THP: &str = "/sys/kernel/mm/transparent_hugepage/enabled";
+    const COMPACTION: &str = "vm.compaction_proactiveness";
+
+    /// Free settings only: one sysctl for every game, one sysfs file per game.
+    const FREE: &str = r#"
+        grace = 0
+        min_uid = 0
+        [default]
+        x3d_mode = "keep"
+        disable_split_lock = false
+        power_profile = "keep"
+        [default.sysctl]
+        "vm.compaction_proactiveness" = 0
+        [games."first.exe".sysfs]
+        "/sys/kernel/mm/transparent_hugepage/enabled" = "always"
+        [games."second.exe".sysfs]
+        "/sys/kernel/mm/transparent_hugepage/enabled" = "never"
+        [games."second.exe".sysctl]
+        "vm.compaction_proactiveness" = "keep"
+    "#;
+
+    impl Fixture {
+        /// A fixture whose fake system also has the files of the free settings in `FREE`.
+        fn with_free(config: &str) -> Fixture {
+            let dir = TempDir::new("daemon-free");
+            let free = dir.path().join("free");
+            fs::create_dir_all(free.join("sys/kernel/mm/transparent_hugepage")).unwrap();
+            fs::create_dir_all(free.join("proc/sys/vm")).unwrap();
+            fs::write(free.join("sys").join(&THP[5..]), "always [madvise] never\n").unwrap();
+            fs::write(free.join("proc/sys/vm/compaction_proactiveness"), "20\n").unwrap();
+            let sys = dir.path().join("sys");
+            fs::create_dir_all(dir.path().join("proc")).unwrap();
+            fs::create_dir_all(&sys).unwrap();
+            for (file, value) in [("x3d", "frequency"), ("split", "1"), ("power", "balanced")] {
+                fs::write(sys.join(file), value).unwrap();
+            }
+            let start = Instant::now();
+            let daemon = start_daemon(dir.path(), config, start);
+            Fixture { dir, daemon, start }
+        }
+
+        /// Transparent huge pages and compaction proactiveness as the fake system has them.
+        fn free(&self) -> (String, String) {
+            let free = self.dir.path().join("free");
+            let read = |path: PathBuf| crate::free::shown(&fs::read_to_string(path).unwrap());
+            (
+                read(free.join("sys").join(&THP[5..])),
+                read(free.join("proc/sys/vm/compaction_proactiveness")),
+            )
+        }
+    }
+
+    fn pair(a: &str, b: &str) -> (String, String) {
+        (a.to_string(), b.to_string())
+    }
+
+    #[test]
+    fn a_free_setting_this_machine_lacks_is_marked_in_the_games_line() {
+        let config =
+            format!("{FREE}\n        [games.\"third.exe\".sysctl]\n        \"vm.not_here\" = 1\n");
+        let mut f = Fixture::with_free(&config);
+        fake_proc(&f.proc(), 503, &[r"C:\third.exe"]);
+        f.tick_at(0);
+        let line = f.daemon.status().games[0].profile.clone();
+        assert!(
+            line.contains("vm.not_here=1 (not available here, not written)"),
+            "{line}"
+        );
+        // what the machine has is named as applied
+        assert!(line.contains("vm.compaction_proactiveness=0,"), "{line}");
+        assert!(!line.contains("compaction_proactiveness=0 ("), "{line}");
+        assert_eq!(f.free(), pair("madvise", "0"));
+    }
+
+    #[test]
+    fn a_free_setting_goes_to_the_game_that_started_first_and_back_after_the_last() {
+        let mut f = Fixture::with_free(FREE);
+        f.tick_at(0);
+        assert_eq!(f.free(), pair("madvise", "20"));
+        // idle, the settings the configuration names are listed with nothing to restore
+        let status = f.daemon.status();
+        assert_eq!(status.settings[THP].set, None);
+        assert_eq!(status.settings[COMPACTION].restore, None);
+
+        fake_proc(&f.proc(), 500, &[r"C:\first.exe"]);
+        f.tick_at(1);
+        assert_eq!(f.free(), pair("always", "0"));
+        fake_proc(&f.proc(), 501, &[r"C:\second.exe"]);
+        f.tick_at(2);
+        // the second game wants other values, the first one keeps its own
+        assert_eq!(f.free(), pair("always", "0"));
+        let status = f.daemon.status();
+        assert_eq!(status.settings[THP].set.as_deref(), Some("always"));
+        assert_eq!(status.settings[THP].restore.as_deref(), Some("madvise"));
+        assert_eq!(status.settings[COMPACTION].restore.as_deref(), Some("20"));
+        assert!(
+            status.games[0]
+                .profile
+                .contains("vm.compaction_proactiveness=0"),
+            "{}",
+            status.games[0].profile
+        );
+
+        // the first game ends: the second one's wishes, and it keeps compaction as it was
+        end_proc(&f.proc(), 500);
+        f.tick_at(3);
+        assert_eq!(f.free(), pair("never", "20"));
+        end_proc(&f.proc(), 501);
+        f.tick_at(4);
+        assert_eq!(f.free(), pair("madvise", "20"));
+        assert!(!f.dir.path().join("restore.json").exists());
+    }
+
+    #[test]
+    fn of_two_games_started_in_reverse_order_the_other_one_decides() {
+        let mut f = Fixture::with_free(FREE);
+        fake_proc(&f.proc(), 501, &[r"C:\second.exe"]);
+        f.tick_at(0);
+        assert_eq!(f.free(), pair("never", "20"));
+        fake_proc(&f.proc(), 500, &[r"C:\first.exe"]);
+        f.tick_at(1);
+        // the file stays with the game that was first; the sysctl only the newer one wants
+        assert_eq!(f.free(), pair("never", "0"));
+    }
+
+    #[test]
+    fn a_reload_changes_only_what_changed_and_restores_what_is_no_longer_named() {
+        let mut f = Fixture::with_free(FREE);
+        fake_proc(&f.proc(), 500, &[r"C:\first.exe"]);
+        f.tick_at(0);
+        assert_eq!(f.free(), pair("always", "0"));
+
+        // another value for the sysctl; the file is no longer named at all
+        let next = r#"
+            grace = 0
+            min_uid = 0
+            [default]
+            x3d_mode = "keep"
+            disable_split_lock = false
+            power_profile = "keep"
+            [default.sysctl]
+            "vm.compaction_proactiveness" = 5
+            [games."first.exe"]
+        "#;
+        f.daemon.set_config(Config::parse(next).unwrap());
+        f.tick_at(1);
+        assert_eq!(f.free(), pair("madvise", "5"));
+        let status = f.daemon.status();
+        // the value to restore is still the one from before the game
+        assert_eq!(status.settings[COMPACTION].restore.as_deref(), Some("20"));
+        assert!(!status.settings.contains_key(THP), "{:?}", status.settings);
+
+        end_proc(&f.proc(), 500);
+        f.tick_at(2);
+        assert_eq!(f.free(), pair("madvise", "20"));
+    }
+
+    #[test]
+    fn a_restarted_daemon_takes_free_settings_over_with_the_order_of_the_games() {
+        let mut f = Fixture::with_free(FREE);
+        fake_proc(&f.proc(), 500, &[r"C:\first.exe"]);
+        fake_proc(&f.proc(), 501, &[r"C:\second.exe"]);
+        // both found by the same scan: the order of the scan decides, here by key
+        f.tick_at(0);
+        assert_eq!(f.free(), pair("always", "0"));
+        f.restart_at(5, FREE);
+        assert_eq!(f.free(), pair("madvise", "20"));
+        f.tick_at(6);
+        assert_eq!(f.free(), pair("always", "0"));
+        end_proc(&f.proc(), 500);
+        f.tick_at(7);
+        assert_eq!(f.free(), pair("never", "20"));
+    }
+
+    #[test]
+    fn free_settings_left_by_a_killed_daemon_are_restored_even_when_no_longer_named() {
+        let mut f = Fixture::with_free(FREE);
+        fake_proc(&f.proc(), 500, &[r"C:\first.exe"]);
+        f.tick_at(0);
+        assert_eq!(f.free(), pair("always", "0"));
+        // kill -9: no shutdown; the game ends meanwhile and the configuration loses the file
+        end_proc(&f.proc(), 500);
+        let config =
+            "grace = 0\nmin_uid = 0\n[default.sysctl]\n\"vm.compaction_proactiveness\" = 0";
+        f.daemon = start_daemon(f.dir.path(), config, f.start + Duration::from_secs(5));
+        assert_eq!(f.free(), pair("madvise", "20"));
+        f.tick_at(6);
+        assert_eq!(f.free(), pair("madvise", "20"));
+        assert!(!f.daemon.status().settings.contains_key(THP));
+    }
+
+    #[test]
+    fn a_free_setting_whose_file_cannot_be_written_is_not_available_here() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut f = Fixture::with_free(FREE);
+        let file = f
+            .dir
+            .path()
+            .join("free/proc/sys/vm/compaction_proactiveness");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        fake_proc(&f.proc(), 500, &[r"C:\first.exe"]);
+        f.tick_at(0);
+        assert_eq!(f.free(), pair("always", "20"));
+        let status = f.daemon.status();
+        let skipped = status.settings[COMPACTION].skipped.as_ref().unwrap();
+        assert_eq!(skipped.value, "0");
+        assert!(
+            skipped.reason.starts_with("not available here"),
+            "{}",
+            skipped.reason
+        );
+        assert_eq!(status.settings[COMPACTION].restore, None);
     }
 
     fn triple(a: &str, b: &str, c: &str) -> (String, String, String) {
@@ -1444,6 +1802,157 @@ mod tests {
         assert_eq!(f.daemon.active_keys(), ["quiet.exe"]);
         assert_eq!(power(&f), "idle");
         assert_eq!(f.settings(), triple("frequency", "1", "idle"));
+    }
+
+    const SCX: &str = r#"
+        grace = 0
+        min_uid = 0
+        [default]
+        x3d_mode = "keep"
+        disable_split_lock = false
+        power_profile = "keep"
+        scx_mode = "gaming"
+        [games."lavd.exe"]
+        scx_scheduler = "scx_lavd"
+        [games."bpf.exe"]
+        scx_scheduler = "scx_bpfland"
+        [games."plain.exe"]
+        [games."also.exe"]
+        scx_scheduler = "scx_lavd"
+    "#;
+
+    /// A daemon whose only setting is the sched_ext scheduler, in the file `sys/sched`.
+    fn scx_daemon(dir: &TempDir, config: &str, start: Instant) -> Daemon {
+        let sys = dir.path().join("sys");
+        fs::create_dir_all(dir.path().join("proc")).unwrap();
+        fs::create_dir_all(&sys).unwrap();
+        fs::write(sys.join("sched"), "none").unwrap();
+        let knobs: Vec<(String, Box<dyn Knob>)> = vec![(
+            knobs::SCHED_EXT.to_string(),
+            Box::new(SetOnce(FileKnob::file(sys.join("sched")))),
+        )];
+        daemon_with(knobs, dir.path(), config, start)
+    }
+
+    #[test]
+    fn the_first_game_keeps_its_scheduler_and_a_later_wish_waits_for_it_to_end() {
+        let dir = TempDir::new("daemon-scx");
+        let start = Instant::now();
+        let mut daemon = scx_daemon(&dir, SCX, start);
+        let sched = || fs::read_to_string(dir.path().join("sys/sched")).unwrap();
+        let proc = dir.path().join("proc");
+        let game = |pid: u32, name: &str| fake_proc(&proc, pid, &[&format!(r"C:\{name}.exe")]);
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+
+        // a game that keeps the scheduler asks for nothing
+        game(10, "plain");
+        daemon.tick(at(0));
+        assert_eq!(sched(), "none");
+        assert_eq!(daemon.status().settings["sched_ext"].set, None);
+
+        game(11, "lavd");
+        daemon.tick(at(3));
+        assert_eq!(sched(), "scx_lavd/gaming");
+        // a later game with another scheduler waits; the running game is not switched under
+        game(12, "bpf");
+        daemon.tick(at(6));
+        assert_eq!(sched(), "scx_lavd/gaming");
+        // one with the same wish does not wait for anything
+        game(13, "also");
+        daemon.tick(at(9));
+        let status = daemon.status();
+        let setting = &status.settings["sched_ext"];
+        assert_eq!(setting.set.as_deref(), Some("scx_lavd/gaming"));
+        assert_eq!(setting.restore.as_deref(), Some("none"));
+        assert_eq!(
+            setting.waiting,
+            [Waiting {
+                key: "bpf.exe".to_string(),
+                name: "bpf.exe".to_string(),
+                value: "scx_bpfland/gaming".to_string(),
+            }]
+        );
+        let file: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.path().join("status.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            file["settings"]["sched_ext"]["waiting"][0]["value"],
+            "scx_bpfland/gaming"
+        );
+
+        // the first game ends: the next one in the order they started has its way
+        end_proc(&proc, 11);
+        daemon.tick(at(12));
+        assert_eq!(sched(), "scx_bpfland/gaming");
+        assert_eq!(
+            daemon.status().settings["sched_ext"].waiting[0].key,
+            "also.exe"
+        );
+        end_proc(&proc, 12);
+        daemon.tick(at(15));
+        assert_eq!(sched(), "scx_lavd/gaming");
+        assert!(daemon.status().settings["sched_ext"].waiting.is_empty());
+        // the last one that asks: back to no scheduler, as before the first
+        end_proc(&proc, 13);
+        daemon.tick(at(18));
+        assert_eq!(daemon.active_keys(), ["plain.exe"]);
+        assert_eq!(sched(), "none");
+    }
+
+    #[test]
+    fn a_scheduler_set_for_a_game_follows_a_reload_and_survives_a_restart_of_the_daemon() {
+        let dir = TempDir::new("daemon-scx-reload");
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut daemon = scx_daemon(&dir, SCX, start);
+        let sched_file = dir.path().join("sys/sched");
+        let sched = || fs::read_to_string(&sched_file).unwrap();
+        // the desktop runs a scheduler of its own
+        fs::write(&sched_file, "scx_rusty/auto").unwrap();
+        let proc = dir.path().join("proc");
+        fake_proc(&proc, 11, &[r"C:\lavd.exe"]);
+        daemon.tick(at(0));
+        assert_eq!(sched(), "scx_lavd/gaming");
+
+        // only the mode changes: the scheduler is switched while the game runs
+        let lowlatency = SCX.replace("scx_mode = \"gaming\"", "scx_mode = \"lowlatency\"");
+        daemon.set_config(Config::parse(&lowlatency).unwrap());
+        daemon.tick(at(1));
+        assert_eq!(sched(), "scx_lavd/lowlatency");
+        // none: the kernel's own scheduler while the game runs
+        let none = SCX.replace(
+            "scx_scheduler = \"scx_lavd\"\n        [games.\"bpf.exe\"]",
+            "scx_scheduler = \"none\"\n        [games.\"bpf.exe\"]",
+        );
+        assert_ne!(none, SCX);
+        daemon.set_config(Config::parse(&none).unwrap());
+        daemon.tick(at(2));
+        assert_eq!(sched(), "none");
+        assert_eq!(
+            daemon.status().settings["sched_ext"].restore.as_deref(),
+            Some("scx_rusty/auto")
+        );
+
+        // the daemon is killed with the game running: the next one puts back what was there
+        // before the game, takes the game over and sets its wish again
+        drop(daemon);
+        let mut next = scx_daemon_keep(&dir, &none, at(3));
+        assert_eq!(sched(), "scx_rusty/auto", "restored on start");
+        next.tick(at(3));
+        assert_eq!(next.active_keys(), ["lavd.exe"]);
+        assert_eq!(sched(), "none");
+        end_proc(&proc, 11);
+        next.tick(at(4));
+        assert_eq!(sched(), "scx_rusty/auto");
+    }
+
+    /// Like `scx_daemon`, over the files a previous daemon left in `dir`.
+    fn scx_daemon_keep(dir: &TempDir, config: &str, start: Instant) -> Daemon {
+        let knobs: Vec<(String, Box<dyn Knob>)> = vec![(
+            knobs::SCHED_EXT.to_string(),
+            Box::new(SetOnce(FileKnob::file(dir.path().join("sys/sched")))),
+        )];
+        daemon_with(knobs, dir.path(), config, start)
     }
 
     #[test]
@@ -1710,11 +2219,21 @@ mod tests {
             (None, None)
         );
         assert_eq!(status.settings["x3d_mode"].set.as_deref(), Some("cache"));
+        // and the game's line does not claim that it was switched off
+        assert_eq!(
+            status.games[0].profile,
+            "x3d_mode=cache, split-lock mitigation off (no effect here, not written), \
+             performance profile"
+        );
 
         // reload: the hardware is looked at again, and now the setting does something
         f.daemon.leave_alone(BTreeSet::new());
         f.tick_at(3);
         assert_eq!(f.settings(), triple("cache", "0", "performance"));
+        assert_eq!(
+            f.daemon.status().games[0].profile,
+            "x3d_mode=cache, split-lock mitigation off, performance profile"
+        );
         // and the other way round, while the game still runs: back to the value before
         f.daemon
             .leave_alone(BTreeSet::from([knobs::SPLIT_LOCK.to_string()]));

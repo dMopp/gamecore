@@ -10,6 +10,65 @@ change behaviour, the configuration format (`version` in the file) and the socke
 
 Pull requests add their entry here.
 
+## [0.1.0-alpha.2] - 2026-11-30
+
+Second pre-release, for others to try. The sched_ext scheduler and the free settings are new
+and have run only briefly on the development machine; the README says what was tested where.
+
+### Added
+
+- **sched_ext scheduler per game**, switched through scx_loader: `scx_scheduler` names the
+  scheduler that runs while the game runs (`"none"` runs none, `"keep"` – the default – leaves
+  it alone), `scx_mode` one of scx_loader's modes (`auto`, `gaming`, `powersave`,
+  `lowlatency`, `server`). Afterwards the scheduler from before the game comes back, in its
+  mode or with its arguments, or none; one switched by hand meanwhile stays. Offered are the
+  schedulers scx_loader supports and whose program is installed (`gamecore hardware`); another
+  one is skipped with a remark unless `force_settings` names it. Of several games the first
+  keeps its scheduler, and a later game's other wish waits, shown as `waiting` in the status.
+  Without sched_ext in the kernel or without scx_loader the setting is not applicable, and
+  `gamecore hardware` says why.
+- **Free settings:** a profile can set any file below `/sys` (table `sysfs`) and any sysctl
+  (table `sysctl`) while the game runs, under the rules of the built-in settings: merged key
+  by key, `"keep"` leaves an inherited one alone, put back when the last game that wanted it
+  ends and after a restart, a crash or `kill -9`; of several games the first decides. A file
+  that offers a choice (`always [madvise] never`) takes only its words. A file that is missing
+  or cannot be written, and a sysctl of the service's own network or host name namespace, is
+  not written. New ones are set up in the declarative file only; the window, the socket and
+  the daemon's own file choose, per setting declared there, `"keep"` or one of its values.
+  `gamecore check` lists them and notes what does not fit the machine.
+- **Optimisation advice:** `gamecore advice [--json] [--all]` and an Advice page in the
+  window run eight read-only checks – `ntsync`, the file limit esync needs,
+  `vm.max_map_count`, `amd-pstate` instead of `acpi-cpufreq`, NVIDIA kernel modesetting under
+  Wayland, resizable BAR, falcond or auto-cpufreq running beside GameCore, a running btrfs
+  balance. Each tip says what it found, why it matters, what to do on this distribution (a
+  configuration line on NixOS, which the window copies with one button) and its sources. The
+  checks run as the user who asks and change nothing. A tip can be hidden per user
+  (`gamecore advice hide|unhide ID`, "Hide this hint"); `gamecore status` and the window's
+  overview show how many tips there are.
+- **The window:** the sched_ext scheduler and mode in profiles and status; the free settings
+  the configuration declares, to choose from, each with what it is for – a sentence of its
+  own for transparent huge pages, `vm.compaction_proactiveness`, `vm.swappiness` and
+  `vm.max_map_count`, a link to docs.kernel.org for every sysctl, and the configuration's own
+  words from `[descriptions]`; the Advice page (<kbd>Alt</kbd>+<kbd>4</kbd>).
+- **The socket** has keys for all of this and stays at protocol version 2
+  (`docs/protocol.md`, "Added within version 2").
+- **A binary cache for NixOS:** the Nix packages of a release are in
+  `https://gamecore.cachix.org`, so a system that takes GameCore's own packages downloads
+  them instead of building them (README, "NixOS").
+
+### Fixed
+
+- **Wine template, `wine-steam`:** a Windows program from a Steam library in the root of a
+  drive (`S:\steamapps\common\…`) was not recognised as part of its Steam game, which then
+  counted twice – by its AppId and as its `.exe`. The pattern is now
+  `^[a-z]:\\(.*\\)?steamapps\\common\\`. A configuration that copied the template text
+  takes the new pattern from `gamecore template wine`; `lib.templates.wine` brings it along.
+- **A setting that is not written is marked as such.** The game's line in `gamecore status`,
+  in the log and in the socket's `status` named every setting of the profile as applied,
+  also one that is not written on this machine. Each is now marked with why: "(no effect
+  here, not written)", "(not available here, not written)" or "(not set here: …)" with the
+  reason – as the window shows it.
+
 ## [0.1.0-alpha.1] - 2026-11-30
 
 First public version, a pre-release. It has run on one kind of machine – NixOS on an AMD
@@ -64,5 +123,6 @@ Ryzen 9 9950X3D; the README says what was tested where.
 - **NixOS module and flake** (`services.gamecore`), a plain unit file for other distributions
   (`data/gamecore.service`), and packages for Arch-, Fedora- and Debian-based systems.
 
-[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.1.0-alpha.1...HEAD
+[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.1.0-alpha.2...HEAD
+[0.1.0-alpha.2]: https://github.com/dMopp/gamecore/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/dMopp/gamecore/releases/tag/v0.1.0-alpha.1

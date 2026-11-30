@@ -4,6 +4,7 @@
 pub mod backend;
 pub mod config;
 pub mod edit;
+pub mod free;
 pub mod model;
 pub mod protocol;
 pub mod view;

@@ -1,9 +1,11 @@
 //! GameCore: per-game system tuning. See README.md.
 
+mod advice;
 mod api;
 mod client;
 mod config;
 mod daemon;
+mod free;
 mod hardware;
 mod knobs;
 mod log;
@@ -57,6 +59,9 @@ Usage:
   gamecore template [NAME]                   print a ready-made part of a configuration
   gamecore hardware [--json] [--config FILE] [--root DIR]
                                              the CPU and which settings fit it
+  gamecore advice [--json] [--all] [--root DIR]
+                                             what else could be set up for games here
+  gamecore advice hide|unhide ID             do not show a tip, or show it again
   gamecore call [--socket PATH] [--follow] METHOD [PARAMS]
                                              ask the running daemon through its socket
 
@@ -66,6 +71,8 @@ it does (debug level in the journal). 'check' adds notes about settings that do 
 machine's CPU (never an error; --no-hardware leaves them out). 'hardware' reads the
 configuration for its force_settings. '--root DIR' reads DIR/sys and DIR/proc instead of this
 machine, e.g. a tree from tests/fixtures/hardware; then only a --config FILE applies.
+'advice' only reads and changes nothing; run it as the user who plays (some tips are about
+that user). Hidden tips are kept in ~/.config/gamecore/advice.toml; --all shows them too.
 'call' sends one request (PARAMS is a JSON object) and prints the result; docs/protocol.md
 lists the methods, e.g. 'gamecore call profiles.list'. '--follow' then prints every event.";
 
@@ -90,6 +97,7 @@ fn main() -> ExitCode {
         "check" => check(rest),
         "template" => template(rest),
         "hardware" => hardware(rest),
+        "advice" => advice(rest),
         "call" => match call(rest) {
             Ok(code) => return code,
             Err(message) => Err(message),
@@ -265,6 +273,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut hardware = hardware::detect(&hardware::Roots::system(), None);
     hardware.force(&config.force_settings);
     tuner.leave_alone(hardware.without_effect());
+    tuner.force(&hardware.forced_settings());
 
     let stop = Arc::new(AtomicBool::new(false));
     let reload = Arc::new(AtomicBool::new(false));
@@ -337,6 +346,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 // configuration forces applies at once.
                 hardware.force(&daemon.config().force_settings);
                 daemon.leave_alone(hardware.without_effect());
+                daemon.force(&hardware.forced_settings());
             }
         }
         daemon.tick(Instant::now());
@@ -354,7 +364,8 @@ fn run(args: &[String]) -> Result<(), String> {
             hardware.force(&daemon.config().force_settings);
             log_remarks(hardware.remarks());
             daemon.leave_alone(hardware.without_effect());
-            log::info(format!("settings now: {}", settings_now()));
+            daemon.force(&hardware.forced_settings());
+            log::info(format!("settings now: {}", settings_now(&mut daemon)));
         }
         if let Some(server) = &mut server {
             service.after_scan(&mut daemon, server);
@@ -422,9 +433,10 @@ fn ask_the_bus() -> hardware::Hardware {
 
 /// The value of every setting at this moment, for the log. It asks the bus as well, so the
 /// same holds as for `ask_the_bus`.
-fn settings_now() -> String {
+fn settings_now(daemon: &mut Daemon) -> String {
     knobs::read_all(&mut knobs::system_knobs())
         .into_iter()
+        .chain(daemon.read_free())
         .map(|(name, value)| match value {
             Some(value) => format!("{name}={value}"),
             None => format!("{name}: not available"),
@@ -442,6 +454,7 @@ fn look_again(known: &mut hardware::Hardware, mut found: hardware::Hardware, dae
         log::info(change);
     }
     daemon.leave_alone(found.without_effect());
+    daemon.force(&found.forced_settings());
     *known = found;
 }
 
@@ -465,15 +478,89 @@ fn check(args: &[String]) -> Result<(), String> {
         };
         found.force(&config.force_settings);
         let power = found.value_notes(knobs::POWER_PROFILE, &power_profiles_used(&config));
+        let (schedulers, modes) = scx_used(&config);
+        let schedulers = found.value_notes(knobs::SCHED_EXT, &schedulers);
+        let roots = match &options.root {
+            Some(root) => hardware::Roots::under(Path::new(root)),
+            None => hardware::Roots::system(),
+        };
+        let free = free_notes(&config, &roots);
         for note in found
             .notes(&settings_used(&config))
             .into_iter()
             .chain(power)
+            .chain(schedulers)
+            .chain(found.mode_notes(&modes))
+            .chain(free)
         {
             println!("{note}");
         }
     }
     Ok(())
+}
+
+/// Per free setting, who sets it to which value: like [`settings_used`]. "keep" is left out.
+fn free_used(config: &Config) -> BTreeMap<String, BTreeMap<String, Vec<String>>> {
+    use profile::{Layer, Origin};
+    let mut used: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    let mut add = |who: String, layer: &Layer| {
+        for (name, value) in &layer.free {
+            if let Some(value) = value {
+                let values = used.entry(name.clone()).or_default();
+                values.entry(value.clone()).or_default().push(who.clone());
+            }
+        }
+    };
+    add(Origin::General.to_string(), &config.general);
+    for rule in config.regex.in_order().filter(|rule| !rule.ignore) {
+        add(rule.origin().to_string(), &rule.layer);
+    }
+    for (key, game) in config.games.iter().filter(|(_, game)| !game.ignore) {
+        add(Origin::Game { key: key.clone() }.to_string(), &game.layer);
+    }
+    used
+}
+
+/// What `gamecore check` says about the free settings on the machine below `roots`: one that
+/// is not there, cannot be written or leads outside its tree, and a value its file does not
+/// offer. Notes, as for the built-in settings: the configuration may be right for another
+/// machine. A setting that leads outside its tree is a warning.
+fn free_notes(config: &Config, roots: &hardware::Roots) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (name, values) in free_used(config) {
+        let Some(mut knob) = free::knob_under(&name, roots) else {
+            continue;
+        };
+        let kind = free::Kind::of(&name).map_or("", free::Kind::table);
+        // `check` runs outside the service and cannot see its namespaces
+        if let Some(option) = free::namespaced(&name) {
+            notes.push(format!(
+                "note: {kind} {name} is skipped by the service as it is packaged: it runs with \
+                 {option}, in a namespace of its own, where this sysctl does not reach the system"
+            ));
+            continue;
+        }
+        if let Some(trouble) = knob.trouble() {
+            let level = if trouble.starts_with("refused") {
+                "warning"
+            } else {
+                "note"
+            };
+            notes.push(format!(
+                "{level}: {kind} {name} is skipped on this machine: {trouble}"
+            ));
+            continue;
+        }
+        for (value, who) in values {
+            if let Err(reason) = knobs::Knob::offers(&mut knob, &value) {
+                notes.push(format!(
+                    "note: {kind} {name} = \"{value}\" (set by {}) is skipped on this machine: {reason}",
+                    who.join(", ")
+                ));
+            }
+        }
+    }
+    notes
 }
 
 /// Per setting, who switches it on: the general profile, every regex profile and every game
@@ -494,6 +581,13 @@ fn settings_used(config: &Config) -> BTreeMap<&'static str, Vec<String>> {
                 layer
                     .power_profile
                     .is_some_and(|profile| profile.name().is_some()),
+            ),
+            (
+                knobs::SCHED_EXT,
+                layer
+                    .scx_scheduler
+                    .as_ref()
+                    .is_some_and(|scheduler| *scheduler != profile::ScxScheduler::Keep),
             ),
         ] {
             if on {
@@ -558,6 +652,53 @@ fn power_profiles_used(config: &Config) -> BTreeMap<String, Vec<String>> {
     wanted
 }
 
+/// Who asks for which sched_ext scheduler, and for which mode with it: per scheduler name the
+/// profiles that name it themselves, per (scheduler, mode) the profiles that set either of the
+/// two themselves. A regex or game profile is taken on top of [default]; `none` and `keep` start
+/// no scheduler and are left out, as are profiles with `ignore = true`.
+#[allow(clippy::type_complexity)]
+fn scx_used(
+    config: &Config,
+) -> (
+    BTreeMap<String, Vec<String>>,
+    BTreeMap<(String, String), Vec<String>>,
+) {
+    use profile::{Layer, Origin, ScxScheduler};
+    let mut schedulers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut modes: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    let general = &config.general;
+    let mut add = |origin: Origin, layer: &Layer| {
+        let mut layers = vec![(Origin::General, general)];
+        if origin != Origin::General {
+            layers.push((origin.clone(), layer));
+        }
+        let profile = profile::resolve("", "", false, &layers).profile;
+        let ScxScheduler::Named(name) = &profile.scx_scheduler else {
+            return;
+        };
+        if layer.scx_scheduler.is_some() {
+            schedulers
+                .entry(name.clone())
+                .or_default()
+                .push(origin.to_string());
+        }
+        if layer.scx_scheduler.is_some() || layer.scx_mode.is_some() {
+            modes
+                .entry((name.clone(), profile.scx_mode.key().to_string()))
+                .or_default()
+                .push(origin.to_string());
+        }
+    };
+    add(Origin::General, general);
+    for rule in config.regex.in_order().filter(|rule| !rule.ignore) {
+        add(rule.origin(), &rule.layer);
+    }
+    for (key, game) in config.games.iter().filter(|(_, game)| !game.ignore) {
+        add(Origin::Game { key: key.clone() }, &game.layer);
+    }
+    (schedulers, modes)
+}
+
 /// What `gamecore check` prints for a valid configuration.
 fn check_report(path: &str, config: &Config) -> String {
     let mut out = format!(
@@ -577,6 +718,19 @@ fn check_report(path: &str, config: &Config) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+    }
+    let free = free_used(config);
+    if !free.is_empty() {
+        out.push_str("free settings, by the profiles that set them (others can only choose among these values):\n");
+    }
+    for (name, values) in &free {
+        let kind = free::Kind::of(name).map_or("", free::Kind::table);
+        for (value, who) in values {
+            out.push_str(&format!(
+                "  {kind:<6} {name} = \"{value}\": {}\n",
+                who.join(", ")
+            ));
+        }
     }
     if config.regex.len() > 0 {
         out.push_str("regex profiles, the first that matches applies:\n");
@@ -790,16 +944,105 @@ fn status(args: &[String]) -> Result<(), String> {
     // The daemon reports what it did; what the settings are right now is read here, so the
     // answer is true even when something else changed a setting since.
     let mut knobs = knobs::system_knobs();
-    let status = daemon::read_status(&path, knobs::read_all(&mut knobs))?;
+    let mut status = daemon::read_status(&path, knobs::read_all(&mut knobs))?;
+    // a free setting's knob follows from its name
+    for (name, setting) in &mut status.settings {
+        if let Some(mut knob) = free::knob(name) {
+            setting.current = knob.read();
+        }
+    }
     let hardware = status_hardware(&status, hardware::detect_system());
+    // the advice is about the user who asks, so it is counted here and not by the daemon
+    let hints = advice_now(&advice::Roots::system()).hints();
     if options.json {
-        println!("{}", status_json(&status, &hardware));
+        println!("{}", status_json(&status, &hardware, hints));
         return Ok(());
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     print!("{}", status_report(&status, now, &hardware));
+    print!("{}", advice_line(hints));
+    Ok(())
+}
+
+/// The last line of `gamecore status`: how many hints there are, never the hints.
+fn advice_line(hints: usize) -> String {
+    match hints {
+        0 => "\nAdvice:  no hints\n".to_string(),
+        1 => "\nAdvice:  1 hint, 'gamecore advice' shows it\n".to_string(),
+        n => format!("\nAdvice:  {n} hints, 'gamecore advice' shows them\n"),
+    }
+}
+
+/// The advice for the user who runs this, with the tips they hid. A broken file of hidden
+/// tips hides nothing; that is said once on stderr.
+fn advice_now(roots: &advice::Roots) -> advice::Advice {
+    let hidden = match advice::hidden_path().map(|path| advice::read_hidden(&path)) {
+        Some(Ok(hidden)) => hidden,
+        Some(Err(error)) => {
+            eprintln!("gamecore: {error} (no tip is hidden)");
+            Default::default()
+        }
+        None => Default::default(),
+    };
+    advice::check(roots, &advice::User::current(), &hidden)
+}
+
+/// `gamecore advice [--json] [--all] [--root DIR]`, `gamecore advice hide|unhide ID`.
+fn advice(args: &[String]) -> Result<(), String> {
+    let options = options(args)?;
+    match options.positional.as_slice() {
+        [] => {}
+        [action, id] if action == "hide" || action == "unhide" => {
+            return advice_hide(id, action == "hide")
+        }
+        _ => return Err(
+            "usage: gamecore advice [--json] [--all] [--root DIR] | gamecore advice hide|unhide ID"
+                .to_string(),
+        ),
+    }
+    let roots = match &options.root {
+        Some(root) => {
+            let root = Path::new(root);
+            if !root.join("proc").is_dir() {
+                return Err(format!("{}: no proc/ below it", root.display()));
+            }
+            advice::Roots::under(root)
+        }
+        None => advice::Roots::system(),
+    };
+    let found = advice_now(&roots);
+    if options.json {
+        println!("{}", found.to_json());
+    } else {
+        print!("{}", found.describe(options.all));
+    }
+    Ok(())
+}
+
+fn advice_hide(id: &str, hide: bool) -> Result<(), String> {
+    let known: Vec<&str> = advice::CATALOGUE.iter().map(|about| about.id).collect();
+    if !known.contains(&id) {
+        return Err(format!("no tip '{id}'; the tips are {}", known.join(", ")));
+    }
+    let path = advice::hidden_path()
+        .ok_or("neither XDG_CONFIG_HOME nor HOME is set, so there is no place to keep it")?;
+    let mut hidden = advice::read_hidden(&path)?;
+    let changed = if hide {
+        hidden.insert(id.to_string())
+    } else {
+        hidden.remove(id)
+    };
+    if changed {
+        advice::write_hidden(&path, &hidden)?;
+    }
+    match (hide, changed) {
+        (true, true) => println!("{id} is hidden ({})", path.display()),
+        (true, false) => println!("{id} was hidden already"),
+        (false, true) => println!("{id} is shown again"),
+        (false, false) => println!("{id} was not hidden"),
+    }
     Ok(())
 }
 
@@ -846,6 +1089,12 @@ fn status_report(status: &Status, now: u64, hardware: &hardware::Hardware) -> St
         ));
         if let Some(note) = effect_note(setting, support) {
             out.push_str(&format!("  {:<22} {note}\n", ""));
+        }
+        for wish in &setting.waiting {
+            out.push_str(&format!(
+                "  {:<22} waiting: {} wants {}, set once the game that started first ends\n",
+                "", wish.name, wish.value
+            ));
         }
     }
     out
@@ -901,8 +1150,10 @@ fn wrap(text: &str, first: &str, rest: &str) -> String {
 
 /// The status as JSON. `current` is always present here, null for a setting the machine lacks;
 /// `support` says whether the setting fits this machine and why (as `gamecore hardware --json`).
-fn status_json(status: &Status, hardware: &hardware::Hardware) -> String {
-    serde_json::to_string_pretty(&status_value(status, hardware)).unwrap_or_default()
+fn status_json(status: &Status, hardware: &hardware::Hardware, hints: usize) -> String {
+    let mut value = status_value(status, hardware);
+    value["advice"] = serde_json::json!({ "hints": hints });
+    serde_json::to_string_pretty(&value).unwrap_or_default()
 }
 
 /// The same as a JSON value; the socket's `status` answers with it.
@@ -976,6 +1227,7 @@ mod tests {
             set: set.map(str::to_string),
             restore: restore.map(str::to_string),
             skipped: None,
+            waiting: Vec::new(),
         }
     }
 
@@ -1029,6 +1281,104 @@ mod tests {
         let wanted = power_profiles_used(&general);
         assert_eq!(wanted.len(), 1);
         assert_eq!(wanted["balanced"], ["[default]"]);
+    }
+
+    #[test]
+    fn check_notes_a_scheduler_scx_loader_does_not_offer_and_a_mode_without_arguments() {
+        let config = Config::parse(
+            r#"
+            [default]
+            scx_scheduler = "scx_lavd"
+            scx_mode = "gaming"
+            [[regex]]
+            name = "wine"
+            pattern = '\.exe$'
+            scx_mode = "server"
+            [games.1]
+            scx_scheduler = "scx_cake"
+            [games.2]
+            scx_scheduler = "scx_rusty"
+            [games.3]
+            scx_scheduler = "none"
+            [games.4]
+            ignore = true
+            scx_scheduler = "scx_cake"
+            [games.5]
+            name = "inherits everything"
+            "#,
+        )
+        .unwrap();
+        let (schedulers, modes) = scx_used(&config);
+        let who = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        // a scheduler by the profiles that name it themselves; none starts nothing
+        assert_eq!(
+            schedulers,
+            [
+                ("scx_cake".to_string(), who(&["game \"1\""])),
+                ("scx_lavd".to_string(), who(&["[default]"])),
+                ("scx_rusty".to_string(), who(&["game \"2\""])),
+            ]
+            .into_iter()
+            .collect()
+        );
+        // a mode with the scheduler it goes with, by the profiles that set either
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            modes,
+            [
+                (pair("scx_cake", "gaming"), who(&["game \"1\""])),
+                (pair("scx_lavd", "gaming"), who(&["[default]"])),
+                (pair("scx_lavd", "server"), who(&["regex \"wine\""])),
+                (pair("scx_rusty", "gaming"), who(&["game \"2\""])),
+            ]
+            .into_iter()
+            .collect()
+        );
+        let used = settings_used(&config);
+        assert_eq!(
+            used[knobs::SCHED_EXT],
+            ["[default]", "game \"1\"", "game \"2\"", "game \"3\""]
+        );
+
+        // a kernel without sched_ext: one note that the setting is skipped
+        let notes = fixture("plain").notes(&used);
+        assert!(
+            notes.iter().any(|note| note.starts_with(
+                "note: scx_scheduler (set by [default], game \"1\", game \"2\", game \"3\") is \
+                 not applicable on this machine and is skipped here: the kernel has no sched_ext"
+            )),
+            "{notes:?}"
+        );
+        assert!(fixture("plain")
+            .value_notes(knobs::SCHED_EXT, &schedulers)
+            .is_empty());
+
+        // scx_loader with three schedulers, lavd with arguments for gaming only
+        let dir = crate::testutil::TempDir::new("check-scx");
+        std::fs::create_dir_all(dir.path().join("sys/kernel/sched_ext")).unwrap();
+        let offer = hardware::ScxOffer {
+            not_installed: Vec::new(),
+            schedulers: who(&["scx_bpfland", "scx_lavd", "scx_rusty"]),
+            modes: [
+                ("scx_lavd".to_string(), who(&["auto", "gaming"])),
+                ("scx_rusty".to_string(), who(&["auto", "gaming"])),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let found = hardware::detect_with(&hardware::Roots::under(dir.path()), None, Some(offer));
+        let notes: Vec<String> = found
+            .value_notes(knobs::SCHED_EXT, &schedulers)
+            .into_iter()
+            .chain(found.mode_notes(&modes))
+            .collect();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].starts_with(
+            "note: scx_scheduler = \"scx_cake\" (set by game \"1\") is skipped on this machine"
+        ));
+        assert!(notes[1].starts_with(
+            "note: scx_mode = \"server\" with scx_scheduler = \"scx_lavd\" (set by regex \"wine\") is set"
+        ));
     }
 
     #[test]
@@ -1201,6 +1551,31 @@ Settings:
     }
 
     #[test]
+    fn the_status_names_a_sched_ext_wish_that_waits_below_the_setting() {
+        let mut status = Status::default();
+        let mut sched = setting(
+            Some("scx_lavd/gaming"),
+            Some("scx_lavd/gaming"),
+            Some("none"),
+        );
+        sched.waiting = vec![daemon::Waiting {
+            key: "b.exe".to_string(),
+            name: "Game B (b.exe)".to_string(),
+            value: "scx_bpfland/auto".to_string(),
+        }];
+        status.settings.insert("sched_ext".to_string(), sched);
+        let report = status_report(&status, 0, &fixture("plain"));
+        let expected = "Games:
+  (none)
+
+Settings:
+  sched_ext              scx_lavd/gaming (will return to none)
+                         waiting: Game B (b.exe) wants scx_bpfland/auto, set once the game that started first ends
+";
+        assert_eq!(report, expected);
+    }
+
+    #[test]
     fn the_status_says_which_settings_are_forced() {
         let mut status = Status {
             forced: ["disable_split_lock", "x3d_mode"]
@@ -1229,7 +1604,7 @@ Settings:
         assert_eq!(status_report(&status, 0, &hardware), expected);
 
         let value: serde_json::Value =
-            serde_json::from_str(&status_json(&status, &hardware)).unwrap();
+            serde_json::from_str(&status_json(&status, &hardware, 0)).unwrap();
         assert_eq!(
             value["forced"],
             serde_json::json!(["disable_split_lock", "x3d_mode"])
@@ -1244,7 +1619,7 @@ Settings:
         // nothing forced: nothing said about it
         let quiet = Status::default();
         let value: serde_json::Value =
-            serde_json::from_str(&status_json(&quiet, &fixture("plain"))).unwrap();
+            serde_json::from_str(&status_json(&quiet, &fixture("plain"), 0)).unwrap();
         assert!(value.get("forced").is_none(), "{value}");
     }
 
@@ -1259,7 +1634,7 @@ Settings:
             setting(Some("performance"), Some("performance"), Some("balanced")),
         );
         let value: serde_json::Value =
-            serde_json::from_str(&status_json(&status, &fixture("plain"))).unwrap();
+            serde_json::from_str(&status_json(&status, &fixture("plain"), 0)).unwrap();
         assert!(value["settings"]["x3d_mode"]["current"].is_null());
         assert!(value["settings"]["x3d_mode"]
             .as_object()
@@ -1680,6 +2055,7 @@ Windows programs running now (a name from here can be a key in [games]):
         )];
         let mut tuner = Tuner::new(knobs, None, false);
         tuner.leave_alone(hardware.without_effect());
+        tuner.force(&hardware.forced_settings());
         let mut daemon = Daemon::new(config, tuner, proc_root.clone(), None, false);
         fake_proc(&proc_root, 11, &[r"C:\WoW\Wow.exe"]);
         let start = Instant::now();
@@ -1796,6 +2172,74 @@ Windows programs running now (a name from here can be a key in [games]):
     }
 
     #[test]
+    fn check_lists_the_free_settings_and_notes_what_does_not_fit_this_machine() {
+        let config = Config::parse(
+            r#"
+            [default.sysctl]
+            "vm.compaction_proactiveness" = 0
+            "vm.missing" = 1
+            [games.1.sysfs]
+            "/sys/kernel/mm/transparent_hugepage/enabled" = "sometimes"
+            "/sys/kernel/mm/escape" = "x"
+            [games.2.sysctl]
+            "vm.compaction_proactiveness" = "keep"
+            "net.core.somaxconn" = 4096
+            [games.3]
+            ignore = true
+            sysctl = { "vm.compaction_proactiveness" = 9 }
+            "#,
+        )
+        .unwrap();
+        let report = check_report("c.toml", &config);
+        assert!(
+            report.contains(
+                "free settings, by the profiles that set them (others can only choose among these values):\n\
+                 \x20 sysfs  /sys/kernel/mm/escape = \"x\": game \"1\"\n\
+                 \x20 sysfs  /sys/kernel/mm/transparent_hugepage/enabled = \"sometimes\": game \"1\"\n\
+                 \x20 sysctl net.core.somaxconn = \"4096\": game \"2\"\n\
+                 \x20 sysctl vm.compaction_proactiveness = \"0\": [default]\n\
+                 \x20 sysctl vm.missing = \"1\": [default]\n"
+            ),
+            "{report}"
+        );
+
+        let dir = crate::testutil::TempDir::new("check-free");
+        let roots = hardware::Roots::under(dir.path());
+        let mm = roots.sys.join("kernel/mm");
+        std::fs::create_dir_all(mm.join("transparent_hugepage")).unwrap();
+        std::fs::create_dir_all(roots.proc.join("sys/vm")).unwrap();
+        std::fs::write(
+            mm.join("transparent_hugepage/enabled"),
+            "always [madvise] never",
+        )
+        .unwrap();
+        std::fs::write(roots.proc.join("sys/vm/compaction_proactiveness"), "20").unwrap();
+        std::fs::write(dir.path().join("secret"), "x").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("secret"), mm.join("escape")).unwrap();
+        let notes = free_notes(&config, &roots);
+        let secret = std::fs::canonicalize(dir.path().join("secret")).unwrap();
+        assert_eq!(
+            notes,
+            [
+                format!(
+                    "warning: sysfs /sys/kernel/mm/escape is skipped on this machine: refused: it \
+                     leads outside /sys (to {})",
+                    secret.display()
+                ),
+                "note: sysfs /sys/kernel/mm/transparent_hugepage/enabled = \"sometimes\" (set by \
+                 game \"1\") is skipped on this machine: the file offers only always, madvise, never"
+                    .to_string(),
+                "note: sysctl net.core.somaxconn is skipped by the service as it is packaged: it \
+                 runs with PrivateNetwork=, in a namespace of its own, where this sysctl does not \
+                 reach the system"
+                    .to_string(),
+                "note: sysctl vm.missing is skipped on this machine: there is no such file here"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn check_lists_the_forced_settings() {
         let config =
             Config::parse("force_settings = [\"x3d_mode\", \"disable_split_lock\"]").unwrap();
@@ -1882,7 +2326,7 @@ regex profiles, the first that matches applies:
         assert_eq!(verdict(&example, &[r"C:\WoW\Wow.exe"]), "game wow.exe");
 
         let blocks = toml_blocks(&readme);
-        assert_eq!(blocks.len(), 7, "{blocks:#?}");
+        assert_eq!(blocks.len(), 10, "{blocks:#?}");
         // every block is a valid configuration on its own ...
         for block in &blocks {
             Config::parse(block).unwrap_or_else(|error| panic!("{block}\n{error}"));
@@ -1902,14 +2346,61 @@ regex profiles, the first that matches applies:
         assert_eq!(
             wow.why.describe_fields(),
             "x3d_mode: regex \"blizzard\", disable_split_lock: [default], power_profile: game \
-             \"wow.exe\", start: built-in, stop: built-in"
+             \"wow.exe\", scx_scheduler: built-in, scx_mode: built-in, start: built-in, stop: built-in"
         );
+
+        // ... one shows free settings ...
+        let free = blocks
+            .iter()
+            .find(|block| block.contains(".sysfs]"))
+            .map(|block| Config::parse(block).unwrap())
+            .expect("the free settings example");
+        let thp = "/sys/kernel/mm/transparent_hugepage/enabled";
+        let factorio = free.resolve("427520", None).profile;
+        assert_eq!(factorio.free.keys().collect::<Vec<_>>(), [thp]);
+        let wine = free.resolve("hots.exe", free.regex.winner("hots.exe", &[]));
+        assert_eq!(
+            wine.profile.free,
+            [
+                (thp, "madvise"),
+                ("vm.compaction_proactiveness", "0"),
+                ("vm.max_map_count", "2147483642"),
+            ]
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .into()
+        );
+        assert!(!free.free_names().is_empty() && free.state.free_names().is_empty());
+        // ... the sched_ext example does what its comments say
+        let scx = blocks
+            .iter()
+            .find(|block| block.contains("scx_scheduler"))
+            .map(|block| Config::parse(block).unwrap())
+            .expect("the sched_ext example");
+        let of = |key: &str| scx.resolve(key, None).profile.scx_wish();
+        assert_eq!(of("cyberpunk2077.exe").as_deref(), Some("scx_lavd/gaming"));
+        assert_eq!(of("factorio.exe").as_deref(), Some("none"));
+
+        // ... one describes a free setting in words of its own ...
+        let described = blocks
+            .iter()
+            .find(|block| block.contains("[descriptions]"))
+            .map(|block| Config::parse(block).unwrap())
+            .expect("the descriptions example");
+        assert!(described.descriptions["vm.compaction_proactiveness"].starts_with("Off while"));
 
         // ... and the others adjust the wine template the way the text around them says
         let adjusted = format!(
             "{}\n{}",
             template_text(Some("wine")).unwrap(),
-            blocks[1..].concat()
+            blocks[1..]
+                .iter()
+                .filter(|block| {
+                    !["scx_scheduler", ".sysfs]", "[descriptions]"]
+                        .iter()
+                        .any(|example| block.contains(example))
+                })
+                .cloned()
+                .collect::<String>()
         );
         let config = Config::parse(&adjusted).unwrap();
         // the last block takes out the Steam side of a non-Steam shortcut
@@ -1997,7 +2488,7 @@ Settings:
 
         // as JSON the same statement, for the UI
         let value: serde_json::Value =
-            serde_json::from_str(&status_json(&status, &fixture("plain"))).unwrap();
+            serde_json::from_str(&status_json(&status, &fixture("plain"), 0)).unwrap();
         assert_eq!(value["gamemode"]["users"][0], "alice");
         assert_eq!(value["gamemode"]["advice"].as_array().unwrap().len(), 8);
 
@@ -2026,7 +2517,7 @@ Settings:
         status.gamemode = None;
         assert!(status_report(&status, 0, &fixture("plain")).starts_with("Games:\n"));
         let value: serde_json::Value =
-            serde_json::from_str(&status_json(&status, &fixture("plain"))).unwrap();
+            serde_json::from_str(&status_json(&status, &fixture("plain"), 0)).unwrap();
         assert!(value["gamemode"].is_null());
         assert!(value.as_object().unwrap().contains_key("gamemode"));
     }
@@ -2062,7 +2553,7 @@ Settings:
   World of Warcraft (wow.exe)  -  running for 2 min, pids 11
       x3d_mode=cache, split-lock mitigation off
       profile: [default] < regex "wine" < game "wow.exe"
-      x3d_mode: game "wow.exe", disable_split_lock: built-in, power_profile: [default], start: built-in, stop: built-in
+      x3d_mode: game "wow.exe", disable_split_lock: built-in, power_profile: [default], scx_scheduler: built-in, scx_mode: built-in, start: built-in, stop: built-in
 
 Settings:
 "#;
@@ -2075,5 +2566,38 @@ Settings:
             status_report(&status, 0, &fixture("plain")),
             "Games:\n  One  -  running for 0 min, pids 5\n      no changes\n\nSettings:\n"
         );
+    }
+
+    #[test]
+    fn status_says_how_many_hints_there_are_and_nothing_more() {
+        assert_eq!(advice_line(0), "\nAdvice:  no hints\n");
+        assert_eq!(
+            advice_line(1),
+            "\nAdvice:  1 hint, 'gamecore advice' shows it\n"
+        );
+        assert_eq!(
+            advice_line(3),
+            "\nAdvice:  3 hints, 'gamecore advice' shows them\n"
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&status_json(&Status::default(), &fixture("plain"), 2)).unwrap();
+        assert_eq!(value["advice"], serde_json::json!({ "hints": 2 }));
+    }
+
+    #[test]
+    fn advice_reads_a_tree_and_knows_its_tips() {
+        let tree = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/advice/fedora-old-kernel"
+        );
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert!(advice(&args(&["--root", tree, "--json"])).is_ok());
+        assert!(advice(&args(&["--root", "/nonexistent"]))
+            .unwrap_err()
+            .contains("no proc/"));
+        assert!(advice_hide("thp", true)
+            .unwrap_err()
+            .contains("the tips are ntsync, fd-limit"));
+        assert!(advice(&args(&["hide"])).unwrap_err().starts_with("usage:"));
     }
 }

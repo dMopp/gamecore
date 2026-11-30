@@ -22,6 +22,7 @@ installation from a package or from source, the section says so.
 - [A setting has no effect or is not available](#a-setting-has-no-effect-or-is-not-available)
 - [GameMode is in use](#gamemode-is-in-use)
 - [The Hardware page shows an error](#the-hardware-page-shows-an-error)
+- [The Advice page shows an error](#the-advice-page-shows-an-error)
 - [Reporting a problem](#reporting-a-problem)
 
 ## GameCore is not running
@@ -398,6 +399,25 @@ systemctl status gamecore
 ```
 
 If `gamecore hardware` itself fails, please [report it](#reporting-a-problem) with its output.
+
+## The Advice page shows an error
+
+**What you see:** the Advice page shows an error instead of the tips.
+
+**Why:** the window runs `gamecore advice --json` itself, as you, whether the service runs or
+not. That failed: the `gamecore` program is missing or older than the window (`unknown command
+'advice'`), it did not answer in time, or the file of hidden tips cannot be read.
+
+**What to do:**
+
+```bash
+gamecore advice                    # the same tips on the command line
+gamecore --version                 # the window and the program should be the same version
+cat ~/.config/gamecore/advice.toml # the tips you hid; a broken file can be deleted
+```
+
+Deleting `~/.config/gamecore/advice.toml` only shows hidden tips again. If `gamecore advice`
+itself fails, please [report it](#reporting-a-problem) with its output.
 
 ## Reporting a problem
 

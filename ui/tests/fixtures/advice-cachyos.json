@@ -1,0 +1,179 @@
+{
+  "distribution": {
+    "id": "cachyos",
+    "name": "CachyOS",
+    "family": "arch",
+    "atomic": false
+  },
+  "tips": [
+    {
+      "id": "ntsync",
+      "title": "Fast synchronisation for Wine and Proton (ntsync)",
+      "why": "Wine 11 and Proton use the kernel's ntsync driver when /dev/ntsync is there, which makes the synchronisation that Windows games do all the time faster; without it they fall back to a slower way.",
+      "outcome": "hint",
+      "found": "/dev/ntsync is missing: the ntsync module of kernel 6.17.9-2-cachyos is not loaded",
+      "remedy": {
+        "text": "Load the module now and at every boot. If modprobe finds no module, the kernel was built without CONFIG_NTSYNC and another kernel is needed.",
+        "copy": "echo ntsync | sudo tee /etc/modules-load.d/ntsync.conf && sudo modprobe ntsync"
+      },
+      "sources": [
+        {
+          "title": "Wine 11.0 release notes: Synchronization / Threading",
+          "url": "https://gitlab.winehq.org/wine/wine/-/releases/wine-11.0"
+        },
+        {
+          "title": "Linux kernel documentation: NT synchronization primitive driver",
+          "url": "https://docs.kernel.org/userspace-api/ntsync.html"
+        },
+        {
+          "title": "Proton README: runtime options (PROTON_NO_NTSYNC)",
+          "url": "https://github.com/ValveSoftware/Proton/blob/proton_11.0/README.md"
+        }
+      ],
+      "hidden": false
+    },
+    {
+      "id": "fd-limit",
+      "title": "File limit for esync",
+      "why": "Without ntsync, Wine builds with esync (wine-staging, Proton before 11.0) keep one file descriptor per synchronisation object, and a game that needs more than the hard limit allows fails with \"too many open files\".",
+      "outcome": "fine",
+      "found": "the hard limit for open files is 524288",
+      "remedy": null,
+      "sources": [
+        {
+          "title": "README.esync: the file descriptor limit",
+          "url": "https://github.com/zfigura/wine/blob/esync/README.esync"
+        },
+        {
+          "title": "systemd 240 NEWS: the default hard RLIMIT_NOFILE becomes 512K",
+          "url": "https://github.com/systemd/systemd/blob/main/NEWS"
+        }
+      ],
+      "hidden": false
+    },
+    {
+      "id": "max-map-count",
+      "title": "Memory map limit (vm.max_map_count)",
+      "why": "Some Windows games under Wine and Proton (DayZ, Hogwarts Legacy, Counter-Strike 2 are named) map more memory areas than the kernel's old default of 65530 allows and crash or do not start; Fedora, Arch and NixOS ship 1048576.",
+      "outcome": "hint",
+      "found": "vm.max_map_count is 65530, below 1048576",
+      "remedy": {
+        "text": "Arch ships 1048576 since filesystem 2024.04.07, so a file in /etc/sysctl.d probably lowers it; remove that line, or set it again:",
+        "copy": "echo 'vm.max_map_count = 1048576' | sudo tee /etc/sysctl.d/99-max-map-count.conf && sudo sysctl --system"
+      },
+      "sources": [
+        {
+          "title": "Fedora change: Increase vm.max_map_count value",
+          "url": "https://fedoraproject.org/wiki/Changes/IncreaseVmMaxMapCount"
+        },
+        {
+          "title": "Arch Linux news: Increasing the default vm.max_map_count value",
+          "url": "https://archlinux.org/news/increasing-the-default-vmmax_map_count-value/"
+        }
+      ],
+      "hidden": false
+    },
+    {
+      "id": "cpufreq-driver",
+      "title": "Frequency driver amd-pstate",
+      "why": "On AMD processors the kernel documents amd-pstate as the faster and more efficient frequency driver; acpi-cpufreq only knows the few fixed steps the ACPI tables offer, usually three.",
+      "outcome": "hint",
+      "found": "the frequency driver is acpi-cpufreq although the firmware offers CPPC; the kernel command line has amd_pstate=disable",
+      "remedy": {
+        "text": "Remove amd_pstate=disable from the kernel command line. Add amd_pstate=active to the kernel command line of your boot loader and reboot. With GRUB: add it to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub, then run sudo grub-mkconfig -o /boot/grub/grub.cfg.",
+        "copy": null
+      },
+      "sources": [
+        {
+          "title": "Linux kernel documentation: amd-pstate CPU Performance Scaling Driver",
+          "url": "https://docs.kernel.org/admin-guide/pm/amd-pstate.html"
+        }
+      ],
+      "hidden": false
+    },
+    {
+      "id": "nvidia-modeset",
+      "title": "Kernel modesetting for the NVIDIA driver",
+      "why": "Without kernel modesetting (nvidia_drm modeset) the NVIDIA driver has no GBM backend, so Wayland programs, and Xwayland's accelerated path for X11 games, cannot render on the card.",
+      "outcome": "hint",
+      "found": "nvidia_drm modeset is N in a Wayland session; the kernel command line has nvidia_drm.modeset=0",
+      "remedy": {
+        "text": "Remove nvidia_drm.modeset=0 from the kernel command line. Current NVIDIA drivers switch it on by default, so something switches it off: look for modeset=0 in /etc/modprobe.d/ and remove it. Or switch it on explicitly, rebuild the initramfs if the NVIDIA modules are in it (sudo mkinitcpio -P) and reboot:",
+        "copy": "echo 'options nvidia_drm modeset=1' | sudo tee /etc/modprobe.d/nvidia-drm-modeset.conf"
+      },
+      "sources": [
+        {
+          "title": "NVIDIA driver README: GBM and GBM-based Wayland compositors",
+          "url": "https://download.nvidia.com/XFree86/Linux-x86_64/620.73.04/README/gbm.html"
+        },
+        {
+          "title": "NVIDIA driver README: Direct Rendering Manager Kernel Modesetting",
+          "url": "https://download.nvidia.com/XFree86/Linux-x86_64/620.73.04/README/kms.html"
+        }
+      ],
+      "hidden": false
+    },
+    {
+      "id": "resizable-bar",
+      "title": "Resizable BAR",
+      "why": "With a large BAR the processor reaches all of the graphics memory at once instead of through a 256 MiB window, which NVIDIA reports to raise performance in certain games.",
+      "outcome": "hint",
+      "found": "0000:0b:00.0 (NVIDIA): BAR 1 is 256 MiB, the card supports up to 32 GiB",
+      "remedy": {
+        "text": "Switch on \"Above 4G Decoding\" and \"Re-Size BAR Support\" (on AMD boards also called Smart Access Memory) in the firmware setup, with CSM off, and reboot. A firmware update of the mainboard or the card may be needed first. There is no command for this.",
+        "copy": null
+      },
+      "sources": [
+        {
+          "title": "NVIDIA: GeForce RTX 30 Series performance accelerates with Resizable BAR",
+          "url": "https://www.nvidia.com/en-us/geforce/news/geforce-rtx-30-series-resizable-bar-support/"
+        },
+        {
+          "title": "Linux kernel ABI: sysfs-bus-pci, resourceN_resize",
+          "url": "https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-bus-pci"
+        }
+      ],
+      "hidden": false
+    },
+    {
+      "id": "competitors",
+      "title": "Other tuning tools",
+      "why": "Two programs that switch the same settings undo each other's changes, and which value is in effect then depends on who wrote last.",
+      "outcome": "hint",
+      "found": "falcond is running (pid 812); auto-cpufreq is running (pid 905)",
+      "remedy": {
+        "text": "falcond switches the X3D cache mode, split-lock mitigation and a performance mode per game, as GameCore does: use one of the two, or leave those settings out of GameCore's profiles. auto-cpufreq switches power-profiles-daemon off, through which GameCore changes the power profile. After stopping it, switch power-profiles-daemon back on: sudo systemctl unmask power-profiles-daemon, then sudo systemctl enable --now power-profiles-daemon (on Fedora 41 and later the service is tuned-ppd). To stop falcond and auto-cpufreq:",
+        "copy": "sudo systemctl disable --now falcond\nsudo systemctl disable --now auto-cpufreq"
+      },
+      "sources": [
+        {
+          "title": "falcond README: what a profile switches",
+          "url": "https://github.com/PikaOS-Linux/falcond"
+        },
+        {
+          "title": "auto-cpufreq README: conflicts with power-profiles-daemon",
+          "url": "https://github.com/AdnanHodzic/auto-cpufreq"
+        }
+      ],
+      "hidden": false
+    },
+    {
+      "id": "background-load",
+      "title": "Background load: btrfs balance",
+      "why": "A btrfs balance is very I/O and quite CPU intensive, which slows down a game that loads from the same disks while it runs.",
+      "outcome": "hint",
+      "found": "a btrfs balance is running right now on 4f1c2b9e-1a2b-4c3d-9e8f-0a1b2c3d4e5f, mounted on /",
+      "remedy": {
+        "text": "Let it finish before playing, or pause it while you play and resume it later with sudo btrfs balance resume /:",
+        "copy": "sudo btrfs balance pause /"
+      },
+      "sources": [
+        {
+          "title": "btrfs documentation: Balance, performance implications",
+          "url": "https://btrfs.readthedocs.io/en/latest/Balance.html"
+        }
+      ],
+      "hidden": false
+    }
+  ]
+}

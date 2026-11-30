@@ -1,0 +1,34 @@
+pkgbase = gamecore
+	pkgdesc = Per-game system tuning: AMD X3D cache mode, split-lock mitigation, power profile
+	pkgver = 0.1.0alpha.1
+	pkgrel = 1
+	url = https://github.com/dMopp/gamecore
+	arch = x86_64
+	license = MIT
+	makedepends = cargo
+	makedepends = gtk4
+	makedepends = libadwaita
+	source = gamecore-0.1.0-alpha.1.tar.gz::https://github.com/dMopp/gamecore/archive/refs/tags/v0.1.0-alpha.1.tar.gz
+	sha256sums = 3928d31cb94199b4184c351acbe9a6003e2ca160f5bd7b7ab31c40bd32ae99a7
+
+pkgname = gamecore
+	pkgdesc = Per-game system tuning: AMD X3D cache mode, split-lock mitigation, power profile (daemon and command line)
+	install = gamecore.install
+	depends = glibc
+	depends = libgcc
+	depends = systemd
+	optdepends = power-profiles-daemon: switch the power profile while a game runs (else: CPU governor)
+	optdepends = tuned-ppd: the same through TuneD, instead of power-profiles-daemon
+	optdepends = gamecore-ui: window that shows what the daemon does and edits profiles
+	backup = etc/gamecore/config.toml
+
+pkgname = gamecore-ui
+	pkgdesc = Window for GameCore: what the daemon does for the running games, and its profiles
+	depends = gamecore=0.1.0alpha.1-1
+	depends = glib2
+	depends = glibc
+	depends = gtk4
+	depends = hicolor-icon-theme
+	depends = libadwaita
+	depends = libgcc
+	depends = pango

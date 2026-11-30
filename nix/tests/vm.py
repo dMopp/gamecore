@@ -840,12 +840,14 @@ def wine_game(s: Scenario) -> None:
     end_game(unit)
     wait_restored()
 
-@scenario("k2", "Wine template: launchers, Wine's own programs and the .exe of a Steam game are no games", "README: Wine and Proton games outside Steam")
+@scenario("k2", "Wine template: launchers, Wine's own programs and the .exe of a Steam game (also from a drive's root) are no games", "README: Wine and Proton games outside Steam")
 def wine_exceptions(s: Scenario) -> None:
     cases = [
         ("battle.net.exe", "wine-launchers", r"C:\Program Files (x86)\Battle.net\Battle.net.exe"),
         ("explorer.exe", "wine-system", r"C:\windows\system32\explorer.exe"),
         ("game2.exe", "wine-steam", r"Z:\home\alice\.local\share\Steam\steamapps\common\Game\Game2.exe"),
+        # a Steam library in the root of a drive (Oaken Tower, Steam 3400960)
+        ("oakentower.exe", "wine-steam", r"S:\steamapps\common\Oaken Tower\oakenTower.exe"),
     ]
     units = [start_game("exe", path)[0] for _, _, path in cases]
     # The exception 4242 starts afterwards: once it is in the status, the service has seen the others.
@@ -1055,6 +1057,12 @@ def without_effect(s: Scenario) -> None:
     s.check(knobs() == only_profile, f"knobs are at {knobs()} instead of {only_profile}")
     touched = written(journal_since(cursor), "split_lock_mitigate")
     s.check(touched == [], f"split_lock_mitigate was written: {touched}")
+    # the game's line names what is applied, and marks the setting that is not
+    marked = "split-lock mitigation off (no effect here, not written)"
+    described = ((games() or {}).get("game.exe") or {}).get("profile", "")
+    s.check(marked in described, f"the game's line in the status does not mark it: {described!r}")
+    started = [z for z in journal_since(cursor) if z.startswith("game started:") and "game.exe" in z]
+    s.check(any(marked in z for z in started), f"the 'game started' line does not mark it: {started}")
 
     entry = (status() or {"settings": {}})["settings"].get("split_lock_mitigate", {})
     s.check(
@@ -1142,6 +1150,51 @@ def forcing_dropped(s: Scenario) -> None:
     end_game(unit)
     wait_restored()
     count_traces(s, "stop", "game.exe", 1, "after the game ended")
+
+# --- Advice -------------------------------------------------------------------------------------
+
+
+@scenario("q", "Advice: read-only checks as the user who asks, a NixOS remedy, hiding per user; the service is untouched", "README: Optimisation advice", fresh=False)
+def advice(s: Scenario) -> None:
+    before, pid = knobs(), main_pid()
+    cursor = journal_cursor()
+    found = json.loads(machine.succeed("su alice -c 'gamecore advice --json'"))
+    s.check(found["distribution"]["family"] == "nixos", f"distribution {found['distribution']}")
+    tips = {tip["id"]: tip for tip in found["tips"]}
+    machine.log(f"q: outcomes in the VM: { {id: tip['outcome'] for id, tip in tips.items()} }")
+    expected = ["ntsync", "fd-limit", "max-map-count", "cpufreq-driver", "nvidia-modeset",
+                "resizable-bar", "competitors", "background-load"]
+    s.require(list(tips) == expected, f"tips {list(tips)} instead of {expected}")
+    for id, tip in tips.items():
+        s.check(tip["sources"] and all(source["url"].startswith("https://") for source in tip["sources"]),
+                f"{id} has no source")
+        s.check(tip["outcome"] in ("hint", "fine", "not-applicable"), f"{id}: outcome {tip['outcome']}")
+        s.check((tip["remedy"] is not None) == (tip["outcome"] == "hint"), f"{id}: remedy {tip['remedy']}")
+        copy = (tip["remedy"] or {}).get("copy") or ""
+        if id != "background-load":
+            s.check("sudo" not in copy and "/etc/" not in copy, f"{id}: a command on NixOS: {copy!r}")
+    # NixOS sets vm.max_map_count to 1048576 by default
+    s.check(tips["max-map-count"]["outcome"] == "fine", f"max-map-count: {tips['max-map-count']}")
+
+    # hiding is the user's own: a file in their home, nothing anywhere else
+    machine.succeed("su alice -c 'gamecore advice hide max-map-count'")
+    owner = machine.succeed("stat -c %U /home/alice/.config/gamecore/advice.toml").strip()
+    s.check(owner == "alice", f"advice.toml belongs to {owner}")
+    hidden = json.loads(machine.succeed("su alice -c 'gamecore advice --json'"))
+    s.check([t["id"] for t in hidden["tips"] if t["hidden"]] == ["max-map-count"], "hidden tip not marked")
+    other = json.loads(machine.succeed("su bob -c 'gamecore advice --json'"))
+    s.check(not any(t["hidden"] for t in other["tips"]), "bob sees alice's hidden tips")
+    machine.succeed("su alice -c 'gamecore advice unhide max-map-count'")
+
+    last = machine.succeed("gamecore status").rstrip().splitlines()[-1]
+    s.check(last.startswith("Advice:  "), f"'gamecore status' ends with {last!r}")
+    count = json.loads(machine.succeed("gamecore status --json")).get("advice", {}).get("hints")
+    s.check(isinstance(count, int), f"'gamecore status --json' has no advice count: {count}")
+
+    s.check(knobs() == before, f"knobs changed from {before} to {knobs()}")
+    s.check(main_pid() == pid, "the daemon was restarted")
+    lines = journal_since(cursor)
+    s.check(not any("advice" in line for line in lines), f"the daemon logged advice: {lines}")
 
 # --- Result -------------------------------------------------------------------------------------
 

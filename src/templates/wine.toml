@@ -32,7 +32,8 @@
 [[regex]]
 name = "wine-steam"
 target = "cmdline"
-pattern = '^[a-z]:\\.*\\steamapps\\common\\'
+# The library may lie in a folder or in the root of a drive (`S:\steamapps\common\…`).
+pattern = '^[a-z]:\\(.*\\)?steamapps\\common\\'
 priority = 100
 ignore = true
 

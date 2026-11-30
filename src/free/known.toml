@@ -1,0 +1,54 @@
+# What GameCore says about free settings it knows (README, "Free settings"). The window and
+# `gamecore call profiles.list` show it next to the setting, together with the link to the
+# kernel documentation that every sysctl gets (kernel-docs.tsv). Each text says what its
+# sources say and no more; where a tip (`gamecore tips`) speaks about the same setting, the two
+# say the same. The configuration can add its own words under [descriptions].
+
+[[setting]]
+name = "vm.compaction_proactiveness"
+about = """How eagerly the kernel compacts memory in the background, 0 to 100 (default 20). \
+0 turns proactive compaction off. The kernel documentation warns that compaction moves \
+pages of all processes around and can cause latency spikes in applications."""
+sources = [
+  { title = "Linux kernel documentation: /proc/sys/vm, compaction_proactiveness", url = "https://docs.kernel.org/admin-guide/sysctl/vm.html#compaction-proactiveness" },
+]
+
+[[setting]]
+name = "/sys/kernel/mm/transparent_hugepage/enabled"
+about = """Transparent huge pages for anonymous memory: "always" everywhere, "madvise" only \
+in memory a program marks with madvise(MADV_HUGEPAGE), "never" not even there (a program \
+can still ask with MADV_COLLAPSE)."""
+sources = [
+  { title = "Linux kernel documentation: Transparent Hugepage Support, global THP controls", url = "https://docs.kernel.org/admin-guide/mm/transhuge.html#global-thp-controls" },
+]
+
+[[setting]]
+name = "/sys/kernel/mm/transparent_hugepage/defrag"
+about = """How hard the kernel works for a huge page that is not free right away: "always" \
+makes the program wait while memory is reclaimed and compacted, "defer" leaves that to \
+kswapd and kcompactd in the background, "madvise" (the default) waits only for memory \
+marked with madvise(MADV_HUGEPAGE), "defer+madvise" waits there and defers elsewhere, \
+"never" takes normal pages instead."""
+sources = [
+  { title = "Linux kernel documentation: Transparent Hugepage Support, global THP controls", url = "https://docs.kernel.org/admin-guide/mm/transhuge.html#global-thp-controls" },
+]
+
+[[setting]]
+name = "vm.swappiness"
+about = """How costly the kernel takes swapping to be against dropping file pages, 0 to 200 \
+(default 60): lower values keep memory of programs in RAM longer and drop file cache \
+first. At 0 it does not start swapping until free and file-backed memory run low."""
+sources = [
+  { title = "Linux kernel documentation: /proc/sys/vm, swappiness", url = "https://docs.kernel.org/admin-guide/sysctl/vm.html#swappiness" },
+]
+
+[[setting]]
+name = "vm.max_map_count"
+about = """The most memory map areas one process may have. Some Windows games under Wine \
+and Proton (DayZ, Hogwarts Legacy, Counter-Strike 2 are named) map more memory areas than \
+the kernel's old default of 65530 allows and crash or do not start; Fedora, Arch and NixOS \
+ship 1048576."""
+sources = [
+  { title = "Fedora change: Increase vm.max_map_count value", url = "https://fedoraproject.org/wiki/Changes/IncreaseVmMaxMapCount" },
+  { title = "Arch Linux news: Increasing the default vm.max_map_count value", url = "https://archlinux.org/news/increasing-the-default-vmmax_map_count-value/" },
+]

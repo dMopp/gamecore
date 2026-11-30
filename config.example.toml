@@ -15,7 +15,8 @@ detect_steam = true   # every game Steam starts counts, listed below or not
 
 # Settings GameCore writes although its hardware detection says they have no effect on this
 # machine - for a machine the detection gets wrong. Names as in the profiles: "x3d_mode",
-# "disable_split_lock", "power_profile". A setting the machine does not have cannot be forced.
+# "disable_split_lock", "power_profile", "scx_scheduler". A setting the machine does not have
+# cannot be forced.
 # `gamecore hardware` shows what the detection found and what is forced.
 force_settings = []
 
@@ -40,8 +41,31 @@ disable_split_lock = true   # kernel.split_lock_mitigate = 0 while the game runs
 # (Older files say `performance = true` / `false`, which still means "performance" / "keep";
 # both keys in one profile are an error.)
 power_profile = "performance"
+# The sched_ext scheduler while the game runs, started and stopped by scx_loader: a name
+# scx_loader lists, such as "scx_lavd" (`gamecore hardware` shows them on this machine),
+# "none" (no sched_ext scheduler: the kernel's own) or "keep" (leave it alone, the built-in
+# value). One scx_loader does not list is passed over with a remark. Afterwards the scheduler
+# from before the game comes back, as it was. With several games at once the one that started
+# first keeps its scheduler; a later game's other wish waits until it ends.
+scx_scheduler = "keep"
+# The mode scx_loader starts it in: "auto" | "gaming" | "powersave" | "lowlatency" |
+# "server". Inherited apart from scx_scheduler; only of use with a scheduler by name.
+scx_mode = "auto"
 start = ""                  # shell command when the game starts, run as the playing user
 stop = ""                   # shell command when the game ends
+
+# Free settings: any file below /sys and any sysctl, with the value it has while the game runs
+# (README, "Free settings"). In every kind of profile, merged key by key; "keep" leaves an
+# inherited one alone. Of several games the one that started first decides. Only this file
+# brings new ones: the window, the socket and the daemon's own file can only choose among the
+# settings and values named here, or "keep". [descriptions] says in your words what one is for.
+#
+# [descriptions]
+# "vm.compaction_proactiveness" = "Off while playing"
+# [default.sysfs]
+# "/sys/kernel/mm/transparent_hugepage/enabled" = "madvise"
+# [default.sysctl]
+# "vm.compaction_proactiveness" = 0
 
 # Regex profiles: one table per profile, for every program its pattern matches. Such a
 # program is a game, keyed by its program name. If several profiles match, the highest

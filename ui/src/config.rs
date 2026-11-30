@@ -79,6 +79,44 @@ impl fmt::Display for PowerProfile {
     }
 }
 
+/// The mode scx_loader starts a sched_ext scheduler in, by the word scxctl uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScxMode {
+    Auto,
+    Gaming,
+    PowerSave,
+    LowLatency,
+    Server,
+}
+
+impl ScxMode {
+    pub const ALL: [ScxMode; 5] = [
+        ScxMode::Auto,
+        ScxMode::Gaming,
+        ScxMode::PowerSave,
+        ScxMode::LowLatency,
+        ScxMode::Server,
+    ];
+}
+
+impl fmt::Display for ScxMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ScxMode::Auto => "auto",
+            ScxMode::Gaming => "gaming",
+            ScxMode::PowerSave => "powersave",
+            ScxMode::LowLatency => "lowlatency",
+            ScxMode::Server => "server",
+        })
+    }
+}
+
+/// What a profile's `scx_scheduler` asks for: a scheduler by the name scx_loader gives it,
+/// `none` (no sched_ext scheduler while the game runs) or `keep`.
+pub const SCX_NONE: &str = "none";
+pub const SCX_KEEP: &str = "keep";
+
 /// The settings one profile table sets. `None`: the table says nothing, the value is inherited.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(from = "WrittenLayer")]
@@ -86,8 +124,56 @@ pub struct Layer {
     pub x3d_mode: Option<X3dMode>,
     pub disable_split_lock: Option<bool>,
     pub power_profile: Option<PowerProfile>,
+    pub scx_scheduler: Option<String>,
+    pub scx_mode: Option<ScxMode>,
     pub start: Option<String>,
     pub stop: Option<String>,
+    /// Free settings (`sysfs`, `sysctl`), by name, with the value as written; `"keep"` leaves
+    /// an inherited one alone. Outside the declarative file a choice among what it offers.
+    pub free: BTreeMap<String, String>,
+}
+
+/// The value of a free setting: text, or a whole number as the file may write it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FreeValue(pub String);
+
+impl<'de> Deserialize<'de> for FreeValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<FreeValue, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = FreeValue;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a text or a whole number")
+            }
+            fn visit_str<E>(self, text: &str) -> Result<FreeValue, E> {
+                Ok(FreeValue(text.to_string()))
+            }
+            fn visit_i64<E>(self, number: i64) -> Result<FreeValue, E> {
+                Ok(FreeValue(number.to_string()))
+            }
+            fn visit_u64<E>(self, number: u64) -> Result<FreeValue, E> {
+                Ok(FreeValue(number.to_string()))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// The value that leaves an inherited free setting alone.
+pub const KEEP: &str = "keep";
+
+/// The table a free setting is written in: `sysfs` for a path, `sysctl` for a dotted name.
+pub fn free_kind(name: &str) -> &'static str {
+    if name.starts_with('/') {
+        "sysfs"
+    } else {
+        "sysctl"
+    }
+}
+
+/// Is this the name of a free setting, as the daemon reports settings?
+pub fn is_free(name: &str) -> bool {
+    name.starts_with('/') || name.contains('.')
 }
 
 /// A profile table as it may be written: with `power_profile`, or with `performance` as
@@ -98,8 +184,12 @@ struct WrittenLayer {
     disable_split_lock: Option<bool>,
     power_profile: Option<PowerProfile>,
     performance: Option<bool>,
+    scx_scheduler: Option<String>,
+    scx_mode: Option<ScxMode>,
     start: Option<String>,
     stop: Option<String>,
+    sysfs: Option<BTreeMap<String, FreeValue>>,
+    sysctl: Option<BTreeMap<String, FreeValue>>,
 }
 
 impl From<WrittenLayer> for Layer {
@@ -110,8 +200,16 @@ impl From<WrittenLayer> for Layer {
             power_profile: written
                 .power_profile
                 .or(written.performance.map(PowerProfile::from_switch)),
+            scx_scheduler: written.scx_scheduler,
+            scx_mode: written.scx_mode,
             start: written.start,
             stop: written.stop,
+            free: [written.sysfs, written.sysctl]
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|(name, value)| (name, value.0))
+                .collect(),
         }
     }
 }
@@ -171,6 +269,9 @@ pub struct Config {
     pub detect_steam: bool,
     #[serde(default)]
     pub force_settings: Vec<String>,
+    /// What the configuration says free settings are for, by name.
+    #[serde(default)]
+    pub descriptions: BTreeMap<String, String>,
     /// The general profile, `[default]`.
     #[serde(default, rename = "default")]
     pub general: Layer,
@@ -253,8 +354,12 @@ pub struct Effective {
     pub x3d_mode: Decided<X3dMode>,
     pub disable_split_lock: Decided<bool>,
     pub power_profile: Decided<PowerProfile>,
+    pub scx_scheduler: Decided<String>,
+    pub scx_mode: Decided<ScxMode>,
     pub start: Decided<String>,
     pub stop: Decided<String>,
+    /// The free settings the profile gets, by name; one a layer keeps is not here.
+    pub free: BTreeMap<String, Decided<String>>,
 }
 
 fn pick<T: Clone>(
@@ -286,8 +391,18 @@ pub fn resolve(layers: &[(Origin, &Layer)]) -> Effective {
         power_profile: pick(PowerProfile::Performance, layers, |l| {
             l.power_profile.as_ref()
         }),
+        scx_scheduler: pick(SCX_KEEP.to_string(), layers, |l| l.scx_scheduler.as_ref()),
+        scx_mode: pick(ScxMode::Auto, layers, |l| l.scx_mode.as_ref()),
         start: pick(String::new(), layers, |l| l.start.as_ref()),
         stop: pick(String::new(), layers, |l| l.stop.as_ref()),
+        free: layers
+            .iter()
+            .flat_map(|(_, layer)| layer.free.keys())
+            .filter_map(|name| {
+                let decided = pick(String::new(), layers, |l| l.free.get(name));
+                (decided.value != KEEP).then(|| (name.clone(), decided))
+            })
+            .collect(),
     }
 }
 

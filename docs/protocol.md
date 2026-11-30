@@ -117,6 +117,16 @@ power-profiles-daemon). Nothing else changed; no method, error code or event was
 | `status.forced`, `force_settings` | `"performance"` | `"power_profile"` (`"performance"` is still read in the configuration) |
 | `profiles.export` | `performance = true` | `power_profile = "performance"` |
 
+### Added within version 2
+
+Only keys were added, so the number stayed:
+
+- the settings `scx_scheduler` and `scx_mode` in every profile, in `builtin`, in
+  `profiles.effective` and in `why.fields`;
+- the setting `sched_ext` in `status.settings` and `hardware.settings`, with `values`,
+  `modes` and `not_installed` in `hardware`;
+- `status.settings.<name>.waiting`, also in the event `setting_changed`.
+
 ## Methods for everyone (read)
 
 ### `hello`
@@ -127,7 +137,7 @@ No parameters. Who the daemon is and what this connection may do.
 {"jsonrpc":"2.0","id":1,"method":"hello"}
 {"jsonrpc":"2.0","id":1,"result":{
   "protocol": 2,
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "pid": 1234,
   "started": 1764412800,
   "dry_run": false,
@@ -145,7 +155,9 @@ No parameters. Who the daemon is and what this connection may do.
 
 ### `status`
 
-No parameters. The same object as `gamecore status --json`.
+No parameters. The same object as `gamecore status --json`, except `advice`: the number of
+hints there is counted by the command line for the user who runs it (`gamecore advice`). The
+daemon runs no advice checks and the socket has no method for them.
 
 ```json
 {"jsonrpc":"2.0","id":2,"method":"status"}
@@ -163,6 +175,8 @@ No parameters. The same object as `gamecore status --json`.
           "x3d_mode": {"kind":"regex","name":"wine-games"},
           "disable_split_lock": {"kind":"general"},
           "power_profile": {"kind":"builtin"},
+          "scx_scheduler": {"kind":"builtin"},
+          "scx_mode": {"kind":"builtin"},
           "start": {"kind":"game","key":"wow.exe"},
           "stop": {"kind":"builtin"}
         }
@@ -181,6 +195,10 @@ No parameters. The same object as `gamecore status --json`.
     "power_profile": {
       "current": "performance", "set": "performance", "restore": "balanced",
       "support": {"state":"applicable","reason":"power-profiles-daemon is running; its profile is switched","hint":null,"profile_key":"power_profile","forced":false,"values":["performance","balanced","power-saver"]}
+    },
+    "sched_ext": {
+      "current": "none", "set": null, "restore": null,
+      "support": {"state":"applicable","reason":"scx_loader is running; it starts the sched_ext scheduler a profile names","hint":null,"profile_key":"scx_scheduler","forced":false,"values":["scx_bpfland","scx_lavd"],"modes":{"scx_bpfland":["auto","gaming","powersave","lowlatency","server"],"scx_lavd":["auto","gaming","powersave","lowlatency","server"]}}
     }
   },
   "forced": [],
@@ -189,7 +207,9 @@ No parameters. The same object as `gamecore status --json`.
 ```
 
 - `games[]`: `key` is the Steam AppId or the lower-case program name; `name` is how the game
-  is called in messages; `since` unix time; `profile` the effective settings in words; `why`
+  is called in messages; `since` unix time; `profile` the effective settings in words, a
+  setting that is not written on this machine marked with why ("(no effect here, not
+  written)", "(not available here, not written)", "(not set here: …)"); `why`
   which profiles apply (weakest first) and which of them decided each setting. An entry of
   `why` is a **profile reference** (see [Profiles](#profiles)); `{"kind":"builtin"}` means no
   profile sets the field.
@@ -199,10 +219,29 @@ No parameters. The same object as `gamecore status --json`.
   `hardware`.
 - `settings.<name>.skipped`: absent, or `{"value":"power-saver","reason":"…"}` while the
   running games want a value this machine does not offer. Nothing is written then (`set` is
-  null); it is a remark, not an error. Today only `power_profile` can have it.
+  null); it is a remark, not an error. Today `power_profile`, `sched_ext` and free settings can have it.
+- A **free setting** (`sysfs`, `sysctl` in a declarative profile) is listed under its name –
+  the path of a sysfs file (`"/sys/kernel/mm/transparent_hugepage/enabled"`) or the dotted
+  name of a sysctl (`"vm.compaction_proactiveness"`) – with the same keys and no `support`
+  (null): the hardware detection does not judge free settings. A name that begins with `/` or
+  holds a dot is a free setting; the built-in names hold neither. Every free setting the
+  configuration names is listed, whether a game wants it or not; one whose file is missing
+  has `current` null. `skipped` also says why one that is there is not written (it cannot be
+  written, it belongs to the service's own network namespace, its file does not offer the
+  value). With several games at once the game that started first decides a free setting.
+- `why.fields.free`: per free setting the game gets, the profile that decided it; absent when
+  the game gets none. Daemons from before free settings never send it.
 - `settings.power_profile.set`: with several games at once the strongest wish wins:
   `"performance"` over `"balanced"` over `"power-saver"`; a game with `"keep"` asks for
   nothing.
+- `settings.sched_ext`: the sched_ext scheduler, as scx_loader reports it. A value is
+  `"none"` (no sched_ext scheduler runs), a scheduler with its mode, `"scx_lavd/gaming"`, or a
+  scheduler someone started with arguments of their own instead of a mode, with those
+  arguments as a JSON list: `"scx_bpfland/[\"-m\",\"all\"]"`. Of several games the one that
+  started first has its way.
+- `settings.<name>.waiting`: absent, or the games whose wish waits for a game that started
+  before them, `[{"key":"bpf.exe","name":"bpf.exe","value":"scx_bpfland/auto"}]`. Only
+  `sched_ext` has it: the scheduler is not switched under a running game.
 - `forced`: the settings named in `force_settings`, by the name profiles use.
 - `gamemode`: null, or while Feral GameMode is in use
   `{"users":["alice"],"pids":[900],"clients":1,"since":1764413100,"message":"…","advice":["…"]}`
@@ -225,7 +264,8 @@ No parameters. The same object as `gamecore hardware --json`, as the daemon sees
   "settings": {
     "x3d_mode": {"state":"applicable","reason":"…","hint":null,"profile_key":"x3d_mode","forced":false},
     "split_lock_mitigate": {"state":"no_effect","reason":"…","hint":null,"profile_key":"disable_split_lock","forced":false},
-    "power_profile": {"state":"applicable","reason":"…","hint":null,"profile_key":"power_profile","forced":false,"values":["performance","balanced","power-saver"]}
+    "power_profile": {"state":"applicable","reason":"…","hint":null,"profile_key":"power_profile","forced":false,"values":["performance","balanced","power-saver"]},
+    "sched_ext": {"state":"applicable","reason":"…","hint":null,"profile_key":"scx_scheduler","forced":false,"values":["scx_bpfland","scx_lavd"],"modes":{"scx_bpfland":["auto","gaming"],"scx_lavd":["auto","gaming","powersave","lowlatency","server"]}}
   }
 }}
 ```
@@ -243,7 +283,17 @@ No parameters. The same object as `gamecore hardware --json`, as the daemon sees
   do `["performance"]`. `[]` when the setting is not applicable. `"keep"` is always possible
   and never listed. A profile may still name a value that is missing here: it is accepted
   (one configuration is shared between machines) and skipped on this machine, see
-  `status.settings.<name>.skipped`. The other settings have no `values`.
+  `status.settings.<name>.skipped`.
+- `settings.sched_ext.values`: the schedulers scx_loader can start here: those of its
+  property `SupportedSchedulers`, in its order, whose program is installed where scx_loader
+  looks for it (the PATH of `scx_loader.service`). `settings.sched_ext.not_installed`: the
+  others of that property; they are not offered (with `forced` a profile may still name
+  them). `[]` when the setting is not applicable (no sched_ext in the kernel, scx_loader does
+  not answer, or none of its schedulers is installed). `"none"` and `"keep"` are always possible
+  and never listed. `settings.sched_ext.modes`: per scheduler the modes scx_loader has
+  arguments of its own for (`SchedulerModes`, `"auto"` always among them); in another mode
+  the scheduler runs with its own defaults, as in `"auto"`, and is set all the same. The other
+  settings have neither `values` nor `modes`.
 
 ## Profiles
 
@@ -261,8 +311,10 @@ No parameters. The same object as `gamecore hardware --json`, as the daemon sees
 - Regex profiles of both layers are tried in one order: highest `priority` first; on a tie
   `state` before `config`; within a layer the order of the file. A `config` regex profile
   that is overridden is not tried.
-- `force_settings`, `poll_interval`, `grace`, `min_uid` and `detect_steam` exist in `config`
-  only.
+- `force_settings`, `poll_interval`, `grace`, `min_uid`, `detect_steam` and `descriptions`
+  exist in `config` only. Free settings (`sysfs`, `sysctl`) in `state` are a choice among what
+  `config` offers (see `profiles.list`, `free`). A `state` entry replaces the `config` entry
+  of the same identity as a whole, free settings included.
 
 ### A profile as JSON
 
@@ -277,14 +329,32 @@ two keys are the **profile reference** that names a profile everywhere in this p
 
 - Settings, each optional: `x3d_mode` (`"cache"`, `"frequency"`, `"keep"`),
   `disable_split_lock` (bool), `power_profile` (`"performance"`, `"balanced"`,
-  `"power-saver"`, `"keep"`), `start` (string), `stop` (string). A setting that is absent or
-  null is inherited from the weaker layers (game > regex > general > built-in).
+  `"power-saver"`, `"keep"`), `scx_scheduler` (a scheduler name, `"none"`, `"keep"`),
+  `scx_mode` (`"auto"`, `"gaming"`, `"powersave"`, `"lowlatency"`, `"server"`), `start`
+  (string), `stop` (string). A setting that is absent or null is inherited from the weaker
+  layers (game > regex > general > built-in); `scx_scheduler` and `scx_mode` are inherited
+  apart.
+- `scx_scheduler` names the sched_ext scheduler scx_loader starts while the game runs, by the
+  name scx_loader gives it (any name of lower-case letters, digits, `_` and `-` is taken; one
+  scx_loader does not list is skipped on that machine). `"none"` stops a running scheduler
+  for the game, `"keep"` (built-in) leaves it alone. `scx_mode` is the mode it is started
+  in; it only matters with a scheduler by name.
 - `power_profile` names the profile of power-profiles-daemon a game runs with; `"keep"` leaves
   the profile alone. It goes back to what it was before the game, unless someone else changed
   it meanwhile.
 - The older key `performance` (bool) is still read in requests and in TOML text: `true` is
   `"performance"`, `false` is `"keep"`. A profile with both keys is `invalid_profile`.
   Results never carry it.
+- Free settings: `sysfs` (an object of absolute paths below `/sys`) and `sysctl` (an object
+  of sysctl names), each value a string as written or `"keep"`, which leaves an inherited
+  value alone; a setting that is absent is inherited. In results each object is present only
+  where the profile has an entry. In requests (`profiles.check`, `profiles.set`) and in TOML
+  text (`profiles.import`) each entry must be a choice the `config` layer offers: the setting
+  must be one a `config` profile names, and its value `"keep"` or one that some `config`
+  profile gives this very setting (`profiles.list`, `free`). Anything else is
+  `invalid_profile` – a setting `config` does not name also as `"keep"` –, because free
+  settings have the daemon write files as root and these methods are open to more users than
+  root. A number is taken as text, as in the file.
 - Mind the two meanings of `name`: for a regex profile it is the identity, for a game profile
   the display name; the identity of a game profile is `key` (Steam AppId, or the program name;
   the daemon lower-cases it).
@@ -312,7 +382,7 @@ No parameters. Every profile of both layers.
     "config": {"path": "/etc/gamecore/config.toml", "present": true},
     "state": {"path": "/var/lib/gamecore/profiles.toml", "present": true, "error": null}
   },
-  "builtin": {"x3d_mode":"cache","disable_split_lock":true,"power_profile":"performance","start":"","stop":""},
+  "builtin": {"x3d_mode":"cache","disable_split_lock":true,"power_profile":"performance","scx_scheduler":"keep","scx_mode":"auto","start":"","stop":""},
   "profiles": [
     {"kind":"general","source":"config","shadowed":false,"x3d_mode":"cache","power_profile":"performance"},
     {"kind":"regex","name":"wine-games","source":"config","shadowed":true,"order":null,
@@ -326,7 +396,17 @@ No parameters. Every profile of both layers.
     {"kind":"game","key":"wow.exe","source":"state","shadowed":false,"name":"World of Warcraft","ignore":false,"start":"notify-send hi"}
   ],
   "regex_order": ["launchers", "wine-games"],
-  "templates": {"wine": ["wine-steam", "wine-system", "wine-launchers", "wine-launcher-dirs", "wine-games"]}
+  "templates": {"wine": ["wine-steam", "wine-system", "wine-launchers", "wine-launcher-dirs", "wine-games"]},
+  "free": {
+    "vm.compaction_proactiveness": {
+      "kind": "sysctl", "values": ["0", "10"],
+      "about": "How eagerly the kernel compacts memory in the background, 0 to 100 (default 20). …",
+      "sources": [{"title": "Linux kernel documentation: /proc/sys/vm, compaction_proactiveness",
+                   "url": "https://docs.kernel.org/admin-guide/sysctl/vm.html#compaction-proactiveness"}],
+      "docs": "https://docs.kernel.org/admin-guide/sysctl/vm.html#compaction-proactiveness",
+      "description": "Off while playing"
+    }
+  }
 }}
 ```
 
@@ -343,6 +423,13 @@ No parameters. Every profile of both layers.
   names of its regex profiles: `{"wine": ["wine-steam", "wine-system", "wine-launchers",
   "wine-launcher-dirs", "wine-games"]}`. Which of them are in use is said by `template` on
   each regex profile.
+- `free`: every free setting a `config` profile names, by name: `kind` (`"sysfs"` or
+  `"sysctl"`), `values` (what a `state` profile may set it to besides `"keep"`: every value a
+  `config` profile gives it, sorted), `about` (GameCore's own sentence about it, null for one
+  it has none for), `sources` (where `about` comes from), `docs` (the section of
+  docs.kernel.org about a sysctl, else its page; null for a sysfs file) and `description`
+  (the configuration's own words from `[descriptions]`, or null). Daemons from before free
+  settings do not send it.
 
 ### `profiles.effective`
 
@@ -363,12 +450,13 @@ What a game gets after merging. Parameters – exactly one of `key` and `pid`:
   "ignore": false,
   "running": true,
   "regex": "wine-games",
-  "profile": {"x3d_mode":"frequency","disable_split_lock":true,"power_profile":"performance","start":"notify-send hi","stop":""},
+  "profile": {"x3d_mode":"frequency","disable_split_lock":true,"power_profile":"performance","scx_scheduler":"keep","scx_mode":"auto","start":"notify-send hi","stop":""},
   "describe": "x3d_mode=frequency, split-lock mitigation off, performance profile",
   "why": {
     "layers": [{"kind":"general"}, {"kind":"regex","name":"wine-games"}, {"kind":"game","key":"wow.exe"}],
     "fields": {"x3d_mode":{"kind":"regex","name":"wine-games"},"disable_split_lock":{"kind":"builtin"},
-               "power_profile":{"kind":"general"},"start":{"kind":"game","key":"wow.exe"},"stop":{"kind":"builtin"}}
+               "power_profile":{"kind":"general"},"scx_scheduler":{"kind":"builtin"},"scx_mode":{"kind":"builtin"},
+               "start":{"kind":"game","key":"wow.exe"},"stop":{"kind":"builtin"}}
   }
 }}
 ```
@@ -377,6 +465,8 @@ What a game gets after merging. Parameters – exactly one of `key` and `pid`:
   game profile, or a regex profile matches). False: the profile is what it would get.
 - `ignore`: the configuration says it is no game. `running`: the daemon looks after it now.
 - `regex`: the name of the regex profile that applies, or null.
+- `profile.sysfs`, `profile.sysctl`: the free settings the game gets, by name, each with its
+  value as a string; absent where it gets none. One a profile keeps (`"keep"`) is not there.
 - Errors: `not_found` (no process `pid`, or it belongs to a user this connection may not
   see, see `processes.list`).
 
@@ -478,7 +568,7 @@ connecting, read the state (`status`, `profiles.list`) and then follow the event
 | `game_started` | the daemon begins to look after a game | the game as in `status.games[]` |
 | `game_changed` | a running game got another profile through a configuration change | the game as in `status.games[]` |
 | `game_ended` | the daemon stops looking after a game | `{"key","name","reason"}`; `reason` is `"ended"` (its processes are gone; the stop command ran) or `"configuration"` (the new configuration no longer counts it as a game; no stop command) |
-| `setting_changed` | the daemon wrote or restored a setting, or no longer holds it; or a wanted value is passed over because the machine does not offer it, or no longer is | `{"name","set","restore"}` as in `status.settings` (`set` null: GameCore holds it no longer); `skipped` as in `status.settings` is added while there is one |
+| `setting_changed` | the daemon wrote or restored a setting, or no longer holds it; or a wanted value is passed over because the machine does not offer it, or no longer is; or the list of waiting wishes changed | `{"name","set","restore"}` as in `status.settings` (`set` null: GameCore holds it no longer); `skipped` and `waiting` as in `status.settings` are added while there is one |
 | `gamemode_changed` | Feral GameMode came into use or went out of use, or what `status.gamemode` says changed (another number of registered games) | `{"gamemode": …}` as `status.gamemode` (null: out of use) |
 | `config_changed` | the daemon adopted a configuration | `{"revision": 4, "cause": "reload"}`; `cause` is `"reload"` (SIGHUP, `systemctl reload`) or `"socket"` (a *write* method) |
 
@@ -587,7 +677,9 @@ Profiles as TOML text in the format of the configuration file.
 ```
 
 The text holds `version`, `[default]`, `[[regex]]` and `[games.*]` only – no `force_settings`
-or other top-level keys. Regex profiles are in the order they are tried.
+or other top-level keys. Free settings are written; `profiles.import` takes them where the
+`config` layer of the receiving daemon offers the same. Regex profiles are in the order they
+are tried.
 
 ### `profiles.import`
 
@@ -620,7 +712,9 @@ Take profiles from TOML text into the `state` layer, all or nothing.
 - `mode: "replace"` also works while the file on disk is broken (`state_invalid`): it is the
   way out of that without root.
 - Errors: `invalid_profile` (the text is not valid, an invalid pattern included; `message`
-  names line and key), `conflict`, `permission_denied`, `storage_failed`.
+  names line and key; a free setting that is no choice of `config`, also with `dry_run`),
+  `conflict`,
+  `permission_denied`, `storage_failed`.
 - A request without `dry_run` from a connection that may only read is `permission_denied`.
 
 ## Trying it by hand

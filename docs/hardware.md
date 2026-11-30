@@ -146,6 +146,47 @@ a remark, never an error (`gamecore check`, the log, `skipped` in the status). T
 power-profiles-daemon again at the moment a game wants the value, so the list of
 `gamecore hardware` is the view of that moment, not a promise.
 
+## sched_ext scheduler
+
+- **applicable** when the kernel has sched_ext – the directory `/sys/kernel/sched_ext` exists
+  (`CONFIG_SCHED_CLASS_EXT`, Linux 6.12 or later; `Documentation/scheduler/sched-ext.rst`) –
+  and scx_loader answers on the system bus (`org.scx.Loader` at `/org/scx/Loader`; the bus
+  starts it on the first question where it is installed),
+- **not applicable** otherwise, with the cause: no sched_ext in the kernel comes first, since
+  scx_loader would have nothing to run a scheduler on.
+
+GameCore reads scx_loader's properties in one call (`busctl --system --json=short call …
+org.freedesktop.DBus.Properties GetAll s org.scx.Loader`):
+
+- `SupportedSchedulers`, the schedulers scx_loader knows. There is no list in GameCore. This
+  one is built into scx_loader and names every scheduler it knows, installed or not, so it is
+  not offered as it is: a scheduler counts as installed when its program is where scx_loader
+  looks for it. scx_loader starts it by name (`Command::new(name)` in
+  `crates/scx_loader/src/main.rs`), that is through the PATH of its process, which is the PATH
+  of its unit `scx_loader.service` (the D-Bus service file names that unit with
+  `SystemdService=`). GameCore reads it from systemd
+  (`systemctl show --property=Environment --value scx_loader.service`, of which only `PATH=`
+  is kept) and, where the unit sets none, takes systemd's default
+  (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin`, with `/sbin:/bin`). An executable file
+  of the scheduler's name in one of those directories: the setting's `values`
+  (`-> offers: …`); the others: `not_installed` (`-> not installed, not offered: …`). None
+  installed: not applicable. `force_settings = ["scx_scheduler"]` hands a listed scheduler to
+  scx_loader even where its program is not found.
+- `CurrentScheduler` (`"unknown"` while none runs), `SchedulerMode` (0 Auto, 1 Gaming,
+  2 PowerSave, 3 LowLatency, 4 Server) and `CurrentSchedulerArgs` (set when the scheduler was
+  started with arguments instead of a mode): the value GameCore saves before a game and puts
+  back after it.
+
+Per scheduler it asks `SchedulerModes`, the modes scx_loader has arguments of its own for –
+the setting's `modes` (`-> modes with arguments of their own: …`, auto left out). In any other
+mode scx_loader runs the scheduler with that scheduler's own defaults, as in auto.
+
+It writes with `SwitchScheduler` (name and mode), `SwitchSchedulerWithArgs` (to put back a
+scheduler started with arguments) and `StopScheduler`. scx_loader answers at once and starts
+the program afterwards; whether the kernel took it shows in `/sys/kernel/sched_ext/state`
+(`enabled`). scx_loader asks polkit whether the caller may do this
+(`org.scx.loader.manage-schedulers`); root may.
+
 ## Hybrid processors (P- and E-cores)
 
 A processor is hybrid when both `/sys/bus/event_source/devices/cpu_core/cpus` and

@@ -23,6 +23,15 @@
   # offer is passed over with a remark. See power-profile.py.
   power-profile = pkgs.testers.runNixOSTest (import ./power-profile.nix { inherit self; });
 
+  # scx_scheduler: the real scx_loader starts and stops real sched_ext schedulers for the games,
+  # puts back what ran before, keeps the first game's scheduler when several run, and survives
+  # a restart and a kill of the service. See sched-ext.py.
+  sched-ext = pkgs.testers.runNixOSTest (import ./sched-ext.nix { inherit self; });
+
+  # Free settings: a sysfs file and a sysctl set and put back under the hardened unit, the first
+  # game decides, restart, kill -9 and reload, and the socket refusing them. See free-settings.py.
+  free-settings = pkgs.testers.runNixOSTest (import ./free-settings.nix { inherit self; });
+
   # The module validates services.gamecore.settings while the system is built.
   invalid-configuration = import ./invalid-configuration.nix { inherit self pkgs; };
 }

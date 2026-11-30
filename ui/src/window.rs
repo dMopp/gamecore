@@ -1,4 +1,4 @@
-//! The window: three pages built from `view::Pages`, refreshed by a worker thread.
+//! The window: four pages built from `view::Pages`, refreshed by a worker thread.
 //!
 //! Nothing here asks the daemon itself. The worker asks, with a time limit, and this side only
 //! turns finished answers into widgets - so the window stays usable whatever the daemon does.
@@ -76,11 +76,14 @@ struct Ui {
     overview: Page,
     profiles: Page,
     hardware: Page,
+    advice: Page,
     shown: RefCell<Option<Pages>>,
     /// What the daemon last said; the dialogs start from it.
     snapshot: RefCell<Option<Snapshot>>,
     /// The cards the user opened, by `Card::id`; they stay open across refreshes.
     expanded: Rc<RefCell<HashSet<String>>>,
+    /// The hints the user closed; every other hint is shown open.
+    closed_tips: Rc<RefCell<HashSet<String>>>,
     /// How many game rows the overview holds right now.
     games_shown: Cell<usize>,
     /// The buttons that keep a running game's settings, as shown: label, and "(off)" when
@@ -127,9 +130,11 @@ pub fn open(app: &adw::Application, source: Source, trace: bool) {
         overview: Page::new(),
         profiles: Page::new(),
         hardware: Page::new(),
+        advice: Page::new(),
         shown: RefCell::new(None),
         snapshot: RefCell::new(None),
         expanded: Rc::default(),
+        closed_tips: Rc::default(),
         games_shown: Cell::new(0),
         keep_shown: RefCell::new(Vec::new()),
         trace,
@@ -168,6 +173,12 @@ pub fn open(app: &adw::Application, source: Source, trace: bool) {
         Some("hardware"),
         "Hardware",
         "computer-symbolic",
+    );
+    ui.stack.add_titled_with_icon(
+        &ui.advice.root,
+        Some("advice"),
+        "Advice",
+        "dialog-information-symbolic",
     );
     ui.stack.connect_visible_child_name_notify(glib::clone!(
         #[weak]
@@ -344,10 +355,13 @@ impl Ui {
         if before.map(|pages| &pages.hardware) != Some(&pages.hardware) {
             self.hardware.set(hardware_groups(&pages.hardware));
         }
+        if before.map(|pages| &pages.advice) != Some(&pages.advice) {
+            self.advice.set(self.advice_groups(&pages.advice));
+        }
         if self.trace {
             // what the widgets show now, not what was asked for
             println!(
-                "state view={} games={} title={:?} profiles={} editing={} power={:?} keep={:?} template={:?} matched={}",
+                "state view={} games={} title={:?} profiles={} editing={} power={:?} keep={:?} template={:?} matched={} hints={}",
                 self.overview_stack.visible_child_name().unwrap_or_default(),
                 self.games_shown.get(),
                 if pages.overview.problem.is_some() {
@@ -386,6 +400,10 @@ impl Ui {
                     .as_ref()
                     .and_then(|note| note.matches.as_ref())
                     .map_or(0, Vec::len),
+                match &pages.advice.error {
+                    Some(_) => "error".to_string(),
+                    None => pages.advice.hints.len().to_string(),
+                },
             );
         }
         *shown = Some(pages);
@@ -479,8 +497,197 @@ impl Ui {
         }
         groups.push(settings);
 
+        if let Some(hints) = overview.advice {
+            let group = adw::PreferencesGroup::builder().title("Advice").build();
+            let row = plain_row(
+                &match hints {
+                    0 => "No hints".to_string(),
+                    1 => "1 hint".to_string(),
+                    n => format!("{n} hints"),
+                },
+                "What else could be set up for games on this machine.",
+            );
+            let open = gtk::Button::builder()
+                .label("Show")
+                .valign(gtk::Align::Center)
+                .build();
+            let stack = self.stack.clone();
+            open.connect_clicked(move |_| stack.set_visible_child_name("advice"));
+            row.add_suffix(&open);
+            row.set_activatable_widget(Some(&open));
+            group.add(&row);
+            groups.push(group);
+        }
+
         self.overview.set(groups);
         self.overview_stack.set_visible_child_name("content");
+    }
+
+    fn advice_groups(self: &Rc<Self>, page: &view::AdvicePage) -> Vec<adw::PreferencesGroup> {
+        if let Some(error) = &page.error {
+            let group = adw::PreferencesGroup::builder().title("Advice").build();
+            let row = plain_row("The advice could not be read", error);
+            row.add_prefix(&gtk::Image::from_icon_name("dialog-error-symbolic"));
+            row.add_suffix(&help_button(view::help::ADVICE));
+            group.add(&row);
+            return vec![group];
+        }
+        let hints = adw::PreferencesGroup::builder()
+            .title(match page.hints.len() {
+                0 => "Hints".to_string(),
+                1 => "1 hint".to_string(),
+                n => format!("{n} hints"),
+            })
+            .description(&page.description)
+            .build();
+        if page.hints.is_empty() {
+            hints.add(&empty_row(
+                "Nothing to improve",
+                "GameCore knows of nothing more to set up for games on this machine.",
+            ));
+        }
+        for card in &page.hints {
+            hints.add(&self.tip_row(card, true));
+        }
+        let mut groups = vec![hints];
+        if !page.hidden.is_empty() {
+            let hidden = adw::PreferencesGroup::builder()
+                .title("Hidden")
+                .description("Hints you chose not to see. They are still checked.")
+                .build();
+            for card in &page.hidden {
+                hidden.add(&self.tip_row(card, false));
+            }
+            groups.push(hidden);
+        }
+        let rest = adw::PreferencesGroup::builder()
+            .title("Everything else")
+            .build();
+        for (id, title, cards) in [
+            ("advice-fine", "Fine", &page.fine),
+            (
+                "advice-not-applicable",
+                "Not applicable",
+                &page.not_applicable,
+            ),
+        ] {
+            if cards.is_empty() {
+                continue;
+            }
+            let expander = adw::ExpanderRow::builder()
+                .title(format!("{title} ({})", cards.len()))
+                .use_markup(false)
+                .build();
+            for card in cards {
+                let row = plain_row(&card.title, &card.found);
+                row.set_subtitle_selectable(true);
+                expander.add_row(&row);
+            }
+            self.remember_expansion(&expander, id);
+            rest.add(&expander);
+        }
+        if !page.fine.is_empty() || !page.not_applicable.is_empty() {
+            groups.push(rest);
+        }
+        groups
+    }
+
+    /// A hint: what was found in the title line; opened, why, what to do with a button that
+    /// copies the line, the sources, and a button that hides or shows it.
+    fn tip_row(self: &Rc<Self>, card: &view::TipCard, open: bool) -> adw::ExpanderRow {
+        let expander = adw::ExpanderRow::builder()
+            .title(&card.title)
+            .subtitle(&card.found)
+            .use_markup(false)
+            .build();
+        if let Some(pill) = &card.pill {
+            expander.add_suffix(&pill_widget(pill));
+        }
+        expander.add_row(&plain_row("Why it matters", &card.why));
+        if let Some(remedy) = &card.remedy {
+            expander.add_row(&plain_row("What to do", remedy));
+        }
+        if let Some(line) = &card.copy {
+            expander.add_row(&command_block(line));
+            let buttons = button_box();
+            let copy = gtk::Button::builder()
+                .label("Copy")
+                .tooltip_text("Copy it; GameCore runs nothing of this itself")
+                .build();
+            let (line, toasts) = (line.clone(), self.shared.toasts.clone());
+            copy.connect_clicked(move |button| {
+                button.clipboard().set_text(&line);
+                toasts.add_toast(adw::Toast::new("Copied"));
+            });
+            buttons.append(&copy);
+            expander.add_row(&button_row(&buttons));
+        }
+        for (title, url) in &card.sources {
+            let row = plain_row(title, url);
+            row.set_subtitle_lines(1);
+            let link = gtk::Button::builder()
+                .icon_name("adw-external-link-symbolic")
+                .tooltip_text(url.as_str())
+                .valign(gtk::Align::Center)
+                .css_classes(["flat"])
+                .build();
+            let url = url.clone();
+            link.connect_clicked(glib::clone!(
+                #[weak(rename_to = ui)]
+                self,
+                move |_| ui.open_link(&url)
+            ));
+            row.add_prefix(&gtk::Image::from_icon_name("help-about-symbolic"));
+            row.add_suffix(&link);
+            row.set_activatable_widget(Some(&link));
+            expander.add_row(&row);
+        }
+        let buttons = button_box();
+        let (label, action) = if open {
+            ("Hide this hint", "hide")
+        } else {
+            ("Show it again", "unhide")
+        };
+        let toggle = gtk::Button::builder().label(label).build();
+        let id = card.id.clone();
+        toggle.connect_clicked(glib::clone!(
+            #[weak(rename_to = ui)]
+            self,
+            move |_| ui.hide_tip(&id, action)
+        ));
+        buttons.append(&toggle);
+        expander.add_row(&button_row(&buttons));
+        // the hints are open unless the user closed them; hidden ones stay closed
+        let key = format!("tip-{}", card.id);
+        if open && !self.closed_tips.borrow().contains(&key) {
+            self.expanded.borrow_mut().insert(key.clone());
+        }
+        self.remember_expansion(&expander, &key);
+        let closed = self.closed_tips.clone();
+        expander.connect_expanded_notify(move |expander| {
+            if expander.is_expanded() {
+                closed.borrow_mut().remove(&key);
+            } else {
+                closed.borrow_mut().insert(key.clone());
+            }
+        });
+        expander
+    }
+
+    /// `gamecore advice hide|unhide ID`, as this user, off the main loop.
+    fn hide_tip(self: &Rc<Self>, id: &str, action: &'static str) {
+        let answer = self.shared.worker.command(&["advice", action, id]);
+        let toasts = self.shared.toasts.clone();
+        let id = id.to_string();
+        glib::spawn_future_local(async move {
+            let text = match answer.recv().await {
+                Ok(Ok(_)) if action == "hide" => format!("Hidden: {id}"),
+                Ok(Ok(_)) => format!("Shown again: {id}"),
+                Ok(Err(error)) => format!("Not changed: {error}"),
+                Err(_) => return,
+            };
+            toasts.add_toast(adw::Toast::new(&text));
+        });
     }
 
     fn profile_groups(self: &Rc<Self>, profiles: &view::Profiles) -> Vec<adw::PreferencesGroup> {
@@ -1174,11 +1381,20 @@ fn hardware_groups(page: &view::HardwarePage) -> Vec<adw::PreferencesGroup> {
 /// Text as it is written, in a fixed-width font, in a box that scrolls once it is taller than
 /// a few lines: a pattern may list a hundred names.
 fn block_row(text: &str) -> gtk::ListBoxRow {
+    text_block(text, gtk::WrapMode::None)
+}
+
+/// The same for a command, broken across lines so that all of it can be read.
+fn command_block(text: &str) -> gtk::ListBoxRow {
+    text_block(text, gtk::WrapMode::WordChar)
+}
+
+fn text_block(text: &str, wrap: gtk::WrapMode) -> gtk::ListBoxRow {
     let view = gtk::TextView::builder()
         .editable(false)
         .cursor_visible(false)
         .monospace(true)
-        .wrap_mode(gtk::WrapMode::None)
+        .wrap_mode(wrap)
         .top_margin(8)
         .bottom_margin(8)
         .left_margin(10)
@@ -1187,7 +1403,11 @@ fn block_row(text: &str) -> gtk::ListBoxRow {
     view.buffer().set_text(text);
     let scrolled = gtk::ScrolledWindow::builder()
         .child(&view)
-        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .hscrollbar_policy(if wrap == gtk::WrapMode::None {
+            gtk::PolicyType::Automatic
+        } else {
+            gtk::PolicyType::Never
+        })
         .vscrollbar_policy(gtk::PolicyType::Automatic)
         .propagate_natural_height(true)
         .max_content_height(240)
@@ -1264,10 +1484,24 @@ fn row_widget(row: &Row) -> adw::ActionRow {
         }
         widget.add_suffix(&value);
     }
+    if let Some(link) = &row.link {
+        widget.add_suffix(&link_icon(link));
+    }
     if let Some(help) = row.help {
         widget.add_suffix(&help_icon(help, "What this means, and what to do"));
     }
     widget
+}
+
+/// A small icon that opens a page of documentation in the browser.
+pub fn link_icon(link: &str) -> gtk::LinkButton {
+    gtk::LinkButton::builder()
+        .uri(link)
+        .icon_name("web-browser-symbolic")
+        .tooltip_text(format!("Read more: {link}"))
+        .valign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .build()
 }
 
 /// "Troubleshooting": opens the section of the troubleshooting page about something, in the

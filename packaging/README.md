@@ -83,6 +83,7 @@ packaging/ci/local.sh verify arch      # install, check, remove in a fresh conta
 packaging/ci/local.sh verify arch docker.io/cachyos/cachyos:latest
 packaging/ci/local.sh verify deb docker.io/library/ubuntu:26.04
 packaging/ci/local.sh test             # what CI runs on every push
+packaging/ci/local.sh aur              # packaging/aur from the tag on GitHub, then verify
 ```
 
 `verify` installs the packages in a fresh container and runs `gamecore --version`,
@@ -96,6 +97,18 @@ desktop, or an update from an earlier version. The NixOS VM tests under `nix/tes
 service and the socket with the same unit options (a test compares `data/gamecore.service`
 with the module); the packages themselves are not started anywhere yet.
 
+## The AUR package
+
+[`aur/`](aur) holds exactly what the AUR repository `gamecore` holds: the PKGBUILD of
+[`arch/`](arch) with the checksum of the release tarball filled in, `gamecore.install`,
+`.SRCINFO`, a `LICENSE` for these files (0BSD, as the AUR submission guidelines suggest) and a
+`.gitignore` that keeps everything else out. [`update-aur.sh`](update-aur.sh) makes it from
+`arch/` once the tag is on GitHub; `arch/PKGBUILD` itself keeps `SKIP`, since the tarball of
+a tag only exists after the tag. CI (`ci/test.sh`) fails when `aur/` and `arch/` differ for
+the same version. `local.sh aur` builds `aur/` as an AUR user would – makepkg as an
+unprivileged user, the source from GitHub against the checksum, namcap – and installs the
+result in a fresh container.
+
 ## Releasing
 
 `.github/workflows/release.yml` runs for a tag `v*`: it takes the tarball GitHub serves for
@@ -104,6 +117,22 @@ and 44, Debian 13, Ubuntu 26.04 and 24.04) and attaches the packages, the PKGBUI
 filled in, and `SHA256SUMS` to the release of the tag – a draft, if there is none yet. Before
 tagging, set the version in `Cargo.toml`, `ui/Cargo.toml`, `arch/PKGBUILD` (`_pkgver`),
 `rpm/gamecore.spec` (`upstream_version`, `Version`, `%changelog`) and `deb/debian/changelog`.
+
+The same run builds the Nix packages from the tarball and pushes them to the Cachix cache
+(job `cachix`), when the repository has the secret `CACHIX_AUTH_TOKEN`; without it the job
+pushes nothing and the release goes on.
+
+After the tag, for the AUR:
+
+```sh
+packaging/update-aur.sh                # on NixOS: nix shell nixpkgs#pacman -c packaging/update-aur.sh
+packaging/ci/local.sh aur
+git commit -m "AUR package: VERSION" packaging/aur
+cp -a packaging/aur/. ../aur-gamecore/
+```
+
+and commit and push in the clone of the AUR repository (`../aur-gamecore` here). A change to
+`arch/PKGBUILD` without a new version needs a higher `pkgrel` for the AUR to offer it.
 
 ## Notes per distribution
 

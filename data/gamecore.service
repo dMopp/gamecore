@@ -22,8 +22,8 @@ ExecStart=/usr/local/bin/gamecore run
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
-# SIGTERM to the daemon alone: the busctl it starts to put the power profile back must not
-# be stopped along with it
+# SIGTERM to the daemon alone: the busctl it starts to put the power profile and the
+# sched_ext scheduler back must not be stopped along with it
 KillMode=mixed
 RuntimeDirectory=gamecore
 RuntimeDirectoryPreserve=yes

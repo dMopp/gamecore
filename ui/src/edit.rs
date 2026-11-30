@@ -3,10 +3,12 @@
 
 use serde_json::{json, Value};
 
-use crate::config::{Layer, PowerProfile};
+use crate::config::{Layer, PowerProfile, ScxMode, SCX_KEEP, SCX_NONE};
 use crate::model::{Game, Origin, State};
 use crate::protocol::{reference_json, Imported, Kind, PowerForm, Profile, ProfileList, Source};
-use crate::view::{game_title, power_name, running_layer, Field, Machine};
+use crate::view::{
+    game_title, power_name, running_layer, scheduler_text, scx_mode_name, Field, Machine,
+};
 
 /// How the editor was opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,6 +310,17 @@ pub fn from_game(game: &Game, list: &ProfileList, machine: &Machine) -> Draft {
     layer.x3d_mode = layer.x3d_mode.or(running.x3d_mode);
     layer.disable_split_lock = layer.disable_split_lock.or(running.disable_split_lock);
     layer.power_profile = layer.power_profile.or(running.power_profile);
+    // a daemon from before the sched_ext scheduler would refuse its keys
+    let scx = list.knows_scx();
+    layer.scx_scheduler = layer
+        .scx_scheduler
+        .or(running.scx_scheduler.filter(|_| scx));
+    // a mode only means something with a scheduler by name
+    let named = layer
+        .scx_scheduler
+        .as_deref()
+        .is_some_and(|scheduler| scheduler != SCX_NONE && scheduler != SCX_KEEP);
+    layer.scx_mode = layer.scx_mode.or(running.scx_mode.filter(|_| named));
     layer.start = layer.start.or(running.start);
     layer.stop = layer.stop.or(running.stop);
     draft.profile.set_layer(layer);
@@ -336,6 +349,15 @@ fn effective_here(mut layer: Layer, machine: &Machine) -> Layer {
         .is_some_and(|profile| machine.offers(profile));
     if !works(Field::PowerProfile) || !offered {
         layer.power_profile = None;
+    }
+    let offered = layer
+        .scx_scheduler
+        .as_deref()
+        .is_some_and(|scheduler| machine.offers_scheduler(scheduler));
+    if !works(Field::ScxScheduler) || !offered {
+        // the mode is of no use without its scheduler
+        layer.scx_scheduler = None;
+        layer.scx_mode = None;
     }
     layer
 }
@@ -379,6 +401,82 @@ pub fn power_choices(
     }
     choices.push(choice("Leave alone", Some(PowerProfile::Keep)));
     choices
+}
+
+/// One choice of the row that sets the sched_ext scheduler.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchedulerChoice {
+    pub label: String,
+    /// None: the profile says nothing, the value is inherited. Else a scheduler by name,
+    /// `none` or `keep`.
+    pub value: Option<String>,
+    /// scx_loader does not offer this scheduler here; it is listed only because it is chosen.
+    pub missing: bool,
+}
+
+/// What the editor offers for the sched_ext scheduler: saying nothing (`inherit`), the
+/// schedulers scx_loader offers here, no scheduler, and leaving the scheduler alone. A
+/// scheduler that is chosen (`current`) although it is not offered stays in the list, marked.
+/// Where nothing is known about the machine only the chosen one is listed by name.
+pub fn scheduler_choices(
+    inherit: &str,
+    current: Option<&str>,
+    machine: &Machine,
+) -> Vec<SchedulerChoice> {
+    let choice = |label: String, value: Option<&str>, missing| SchedulerChoice {
+        label,
+        value: value.map(str::to_string),
+        missing,
+    };
+    let mut choices = vec![choice(inherit.to_string(), None, false)];
+    let offered = machine.schedulers.clone().unwrap_or_default();
+    for name in &offered {
+        choices.push(choice(name.clone(), Some(name), false));
+    }
+    if let Some(name) = current.filter(|name| {
+        *name != SCX_NONE && *name != SCX_KEEP && !offered.iter().any(|other| other == name)
+    }) {
+        if machine.offers_scheduler(name) {
+            choices.push(choice(name.to_string(), Some(name), false));
+        } else {
+            choices.push(choice(
+                format!("{name} (not available here)"),
+                Some(name),
+                true,
+            ));
+        }
+    }
+    choices.push(choice(scheduler_text(SCX_NONE), Some(SCX_NONE), false));
+    choices.push(choice(scheduler_text(SCX_KEEP), Some(SCX_KEEP), false));
+    choices
+}
+
+/// What the editor offers for the scheduler mode: saying nothing (`inherit`) and the modes of
+/// scx_loader, as (label, value).
+pub fn mode_choices(inherit: &str) -> Vec<(String, Option<ScxMode>)> {
+    std::iter::once((inherit.to_string(), None))
+        .chain(
+            ScxMode::ALL
+                .into_iter()
+                .map(|mode| (scx_mode_name(mode).to_string(), Some(mode))),
+        )
+        .collect()
+}
+
+/// What the mode row says about `mode` with the scheduler the profile ends up with: that it
+/// is of no use without a scheduler, or that scx_loader has no arguments of its own for it.
+pub fn mode_note(scheduler: &str, mode: ScxMode, machine: &Machine) -> Option<String> {
+    if scheduler == SCX_NONE || scheduler == SCX_KEEP {
+        return Some("Only used with a scheduler".to_string());
+    }
+    (machine.offers_scheduler(scheduler) && !machine.mode_has_arguments(scheduler, mode)).then(
+        || {
+            format!(
+                "scx_loader has no arguments of its own for this mode of {scheduler}: it runs \
+                 with the scheduler's defaults"
+            )
+        },
+    )
 }
 
 /// What deleting a profile does, as the question to the user.
@@ -460,6 +558,34 @@ mod tests {
 
     fn game(key: &str) -> Origin {
         Origin::Game { key: key.into() }
+    }
+
+    #[test]
+    fn free_settings_are_sent_as_they_were_chosen() {
+        let declared: Profile = serde_json::from_value(json!({
+            "kind": "game", "key": "wow.exe", "source": "config", "x3d_mode": "keep",
+            "sysfs": {"/sys/kernel/mm/transparent_hugepage/enabled": "always"},
+            "sysctl": {"vm.compaction_proactiveness": "keep"}
+        }))
+        .unwrap();
+        assert_eq!(declared.layer().free.len(), 2);
+        // overriding starts from what the declarative profile says
+        let mut draft = Draft::edit(&declared, 3);
+        let sent = draft.params(true, PowerForm::Named);
+        assert_eq!(
+            sent["profile"]["sysfs"],
+            json!({"/sys/kernel/mm/transparent_hugepage/enabled": "always"})
+        );
+        assert_eq!(
+            sent["profile"]["sysctl"],
+            json!({"vm.compaction_proactiveness": "keep"})
+        );
+        // inherited: not sent at all
+        draft.profile.sysfs.clear();
+        draft.profile.sysctl.clear();
+        let sent = draft.params(true, PowerForm::Named);
+        assert!(sent["profile"].get("sysfs").is_none(), "{sent}");
+        assert!(sent["profile"].get("sysctl").is_none(), "{sent}");
     }
 
     #[test]
@@ -649,6 +775,115 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(named.power_form(), PowerForm::Named);
+    }
+
+    #[test]
+    fn the_scheduler_choices_are_what_scx_loader_offers_and_the_mode_says_when_it_sets_nothing() {
+        use crate::config::ScxMode;
+        let labels = |choices: &[SchedulerChoice]| -> Vec<String> {
+            choices.iter().map(|choice| choice.label.clone()).collect()
+        };
+        let machine = Machine {
+            schedulers: Some(vec!["scx_bpfland".to_string(), "scx_lavd".to_string()]),
+            scheduler_modes: [
+                ("scx_bpfland".to_string(), ScxMode::ALL.to_vec()),
+                ("scx_lavd".to_string(), vec![ScxMode::Auto, ScxMode::Gaming]),
+            ]
+            .into(),
+            ..Machine::default()
+        };
+        let offered = scheduler_choices("Inherit", None, &machine);
+        assert_eq!(
+            labels(&offered),
+            [
+                "Inherit",
+                "scx_bpfland",
+                "scx_lavd",
+                "None (kernel scheduler)",
+                "Leave alone"
+            ]
+        );
+        assert_eq!(offered[0].value, None);
+        assert_eq!(offered[2].value.as_deref(), Some("scx_lavd"));
+        assert_eq!(offered[3].value.as_deref(), Some("none"));
+        assert_eq!(offered[4].value.as_deref(), Some("keep"));
+        // a chosen scheduler scx_loader does not offer stays, marked
+        let chosen = scheduler_choices("Inherit", Some("scx_cake"), &machine);
+        assert_eq!(chosen[3].label, "scx_cake (not available here)");
+        assert!(chosen[3].missing && !chosen[1].missing);
+        // nothing known about the machine: only what is chosen, besides none and keep
+        let unknown = scheduler_choices("Inherit", Some("scx_lavd"), &Machine::default());
+        assert_eq!(
+            labels(&unknown),
+            [
+                "Inherit",
+                "scx_lavd",
+                "None (kernel scheduler)",
+                "Leave alone"
+            ]
+        );
+        assert!(!unknown[1].missing);
+
+        // the modes, always all five; a remark where scx_loader has nothing of its own
+        let modes = mode_choices("Inherit");
+        assert_eq!(
+            labels(
+                &modes
+                    .iter()
+                    .map(|m| SchedulerChoice {
+                        label: m.0.clone(),
+                        value: None,
+                        missing: false
+                    })
+                    .collect::<Vec<_>>()
+            ),
+            [
+                "Inherit",
+                "Auto",
+                "Gaming",
+                "Power save",
+                "Low latency",
+                "Server"
+            ]
+        );
+        assert_eq!(modes[2].1, Some(ScxMode::Gaming));
+        assert_eq!(mode_note("scx_lavd", ScxMode::Gaming, &machine), None);
+        assert_eq!(
+            mode_note("scx_lavd", ScxMode::Server, &machine).as_deref(),
+            Some("scx_loader has no arguments of its own for this mode of scx_lavd: it runs with the scheduler's defaults")
+        );
+        assert_eq!(
+            mode_note("none", ScxMode::Server, &machine).as_deref(),
+            Some("Only used with a scheduler")
+        );
+        assert_eq!(
+            mode_note("keep", ScxMode::Server, &machine).as_deref(),
+            Some("Only used with a scheduler")
+        );
+        assert_eq!(mode_note("scx_cake", ScxMode::Server, &machine), None);
+    }
+
+    #[test]
+    fn a_running_game_keeps_its_scheduler_in_its_own_profile_where_scx_loader_offers_it() {
+        let machine = Machine {
+            schedulers: Some(vec!["scx_lavd".to_string()]),
+            ..Machine::default()
+        };
+        let layer = Layer {
+            scx_scheduler: Some("scx_lavd".to_string()),
+            scx_mode: Some(crate::config::ScxMode::Gaming),
+            ..Layer::default()
+        };
+        let kept = effective_here(layer.clone(), &machine);
+        assert_eq!(kept.scx_scheduler.as_deref(), Some("scx_lavd"));
+        assert_eq!(kept.scx_mode, Some(crate::config::ScxMode::Gaming));
+        // a scheduler that is not offered here: neither it nor its mode is written down
+        let other = Layer {
+            scx_scheduler: Some("scx_cake".to_string()),
+            ..layer
+        };
+        let dropped = effective_here(other, &machine);
+        assert_eq!((dropped.scx_scheduler, dropped.scx_mode), (None, None));
     }
 
     #[test]

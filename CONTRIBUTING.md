@@ -74,5 +74,25 @@ nix build .#checks.x86_64-linux.vm -L        # also: systemd, gamemode, socket, 
 ## Releases (maintainers)
 
 Versions follow [Semantic Versioning](https://semver.org/). The version stands in `Cargo.toml`
-and `ui/Cargo.toml` (and both `Cargo.lock`); the tag is `v` plus that version. Before tagging,
-`scripts/check-tarball-input.sh` checks that the tag's tarball will work as a flake input.
+and `ui/Cargo.toml` (and both `Cargo.lock`) and in the three package definitions under
+`packaging/`; the tag is `v` plus that version. Before tagging:
+
+1. **Dependencies are current.** Every open Dependabot pull request is merged or answered, and
+   `cargo outdated --root-deps-only` (in the top directory and in `ui/`) lists nothing – or
+   the release notes say why an older major version stays. Dependabot only proposes updates
+   once a week; this catches what it has not proposed yet.
+2. **One version everywhere:** `packaging/ci/check-versions.sh`.
+3. **The changelog and the release text.** *Unreleased* becomes the section
+   `## [VERSION] - YYYY-MM-DD`, with an empty *Unreleased* above it again, and the link
+   references at the bottom get the new version. `docs/releases/vVERSION.md` says what the
+   version is about, what was tested where and what is known not to work yet.
+   `packaging/ci/changelog.sh check` tells whether the changelog is in order, and
+   `packaging/ci/changelog.sh notes VERSION` prints the text the release will get: that file
+   followed by the section. Without the section the release workflow stops before it builds
+   anything.
+4. **NixOS:** `scripts/check-tarball-input.sh` checks that the tag's tarball will work as a
+   flake input.
+
+The tag starts [the release workflow](.github/workflows/release.yml), which builds, installs
+and attaches the packages and puts the release text into a draft release. Read the draft, then
+publish it.

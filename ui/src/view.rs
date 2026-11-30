@@ -5,9 +5,14 @@
 use std::collections::BTreeMap;
 
 use crate::backend::{ConfigFile, Daemon, Snapshot};
-use crate::config::{self, is_appid, Config, Layer, PowerProfile, Target};
+use crate::config::{
+    self, is_appid, Config, Layer, PowerProfile, ScxMode, Target, SCX_KEEP, SCX_NONE,
+};
 use crate::edit::FromGame;
-use crate::model::{Game, GameMode, Hardware, Origin, SettingStatus, State, Status, Support, X3d};
+use crate::model::{
+    Advice, Game, GameMode, Hardware, Origin, Outcome, SettingStatus, State, Status, Support, Tip,
+    X3d,
+};
 use crate::protocol::{self, Effective, Kind, Process, ProfileList};
 
 /// A small coloured label at the end of a row.
@@ -49,6 +54,8 @@ pub struct Row {
     pub block: Option<String>,
     /// The section of the troubleshooting page about what the row says.
     pub help: Option<&'static str>,
+    /// A page to read more on (the kernel documentation of a free setting).
+    pub link: Option<String>,
 }
 
 impl Row {
@@ -153,6 +160,9 @@ pub struct Overview {
     /// What the wine template's list does to the programs running now; only while it is
     /// in use.
     pub template: Option<TemplateNote>,
+    /// How many hints the Advice page has; None while the advice could not be read. Only
+    /// the number: the tips themselves are on their page.
+    pub advice: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -192,6 +202,7 @@ pub struct Pages {
     pub banner: Option<String>,
     pub overview: Overview,
     pub hardware: HardwarePage,
+    pub advice: AdvicePage,
     pub profiles: Profiles,
 }
 
@@ -201,14 +212,18 @@ pub enum Field {
     X3dMode,
     DisableSplitLock,
     PowerProfile,
+    ScxScheduler,
+    ScxMode,
     Start,
     Stop,
 }
 
-pub const FIELDS: [Field; 5] = [
+pub const FIELDS: [Field; 7] = [
     Field::X3dMode,
     Field::DisableSplitLock,
     Field::PowerProfile,
+    Field::ScxScheduler,
+    Field::ScxMode,
     Field::Start,
     Field::Stop,
 ];
@@ -220,6 +235,8 @@ impl Field {
             Field::X3dMode => "x3d_mode",
             Field::DisableSplitLock => "disable_split_lock",
             Field::PowerProfile => "power_profile",
+            Field::ScxScheduler => "scx_scheduler",
+            Field::ScxMode => "scx_mode",
             Field::Start => "start",
             Field::Stop => "stop",
         }
@@ -230,6 +247,8 @@ impl Field {
             Field::X3dMode => "X3D mode",
             Field::DisableSplitLock => "Split-lock mitigation",
             Field::PowerProfile => "Power profile",
+            Field::ScxScheduler => "sched_ext scheduler",
+            Field::ScxMode => "Scheduler mode",
             Field::Start => "Start command",
             Field::Stop => "Stop command",
         }
@@ -245,16 +264,11 @@ impl Field {
             Field::X3dMode => layer.x3d_mode.map(x3d_text),
             Field::DisableSplitLock => layer.disable_split_lock.map(split_lock_text),
             Field::PowerProfile => layer.power_profile.map(power_text),
+            Field::ScxScheduler => layer.scx_scheduler.as_deref().map(scheduler_text),
+            Field::ScxMode => layer.scx_mode.map(scx_mode_text),
             Field::Start => layer.start.as_deref().map(command_text),
             Field::Stop => layer.stop.as_deref().map(command_text),
         }
-    }
-
-    /// The power profile the layer names, on the row that shows it.
-    fn power_in(self, layer: &Layer) -> Option<PowerProfile> {
-        (self == Field::PowerProfile)
-            .then_some(layer.power_profile)
-            .flatten()
     }
 
     /// GameCore's values where no profile sets a field.
@@ -263,8 +277,11 @@ impl Field {
             x3d_mode: Some(config::X3dMode::Cache),
             disable_split_lock: Some(true),
             power_profile: Some(PowerProfile::Performance),
+            scx_scheduler: Some(SCX_KEEP.to_string()),
+            scx_mode: Some(ScxMode::Auto),
             start: Some(String::new()),
             stop: Some(String::new()),
+            free: BTreeMap::new(),
         }
     }
 
@@ -278,6 +295,8 @@ impl Field {
             Field::X3dMode => &fields.x3d_mode,
             Field::DisableSplitLock => &fields.disable_split_lock,
             Field::PowerProfile => &fields.power_profile,
+            Field::ScxScheduler => &fields.scx_scheduler,
+            Field::ScxMode => &fields.scx_mode,
             Field::Start => &fields.start,
             Field::Stop => &fields.stop,
         }
@@ -311,6 +330,30 @@ fn power_text(profile: PowerProfile) -> String {
     power_name(profile).to_string()
 }
 
+/// A value of `scx_scheduler`, for people: the scheduler by the name scx_loader gives it.
+pub fn scheduler_text(scheduler: &str) -> String {
+    match scheduler {
+        SCX_KEEP => "Leave alone".to_string(),
+        SCX_NONE => "None (kernel scheduler)".to_string(),
+        name => name.to_string(),
+    }
+}
+
+/// A mode of scx_loader, for people.
+pub fn scx_mode_name(mode: ScxMode) -> &'static str {
+    match mode {
+        ScxMode::Auto => "Auto",
+        ScxMode::Gaming => "Gaming",
+        ScxMode::PowerSave => "Power save",
+        ScxMode::LowLatency => "Low latency",
+        ScxMode::Server => "Server",
+    }
+}
+
+fn scx_mode_text(mode: ScxMode) -> String {
+    scx_mode_name(mode).to_string()
+}
+
 fn command_text(command: &str) -> String {
     if command.is_empty() {
         "None".to_string()
@@ -319,13 +362,56 @@ fn command_text(command: &str) -> String {
     }
 }
 
-/// The name of a setting as the daemon reports it, for people.
+/// The name of a setting as the daemon reports it, for people. A free setting keeps its name:
+/// it is a path or a sysctl, and that is what people look it up by.
 pub fn setting_title(name: &str) -> String {
     match name {
         "x3d_mode" => "X3D mode".to_string(),
         "split_lock_mitigate" => "Split-lock mitigation".to_string(),
         "power_profile" => "Power profile".to_string(),
+        "sched_ext" => "sched_ext scheduler".to_string(),
+        free if config::is_free(free) => free.to_string(),
         other => other.replace('_', " "),
+    }
+}
+
+/// What a profile says about a free setting, in words.
+fn free_text(value: &str) -> String {
+    if value == config::KEEP {
+        "Leave alone".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+/// What a row of a free setting says about it: what it is for, in a few words. The link
+/// beside it leads to the rest.
+fn free_about(name: &str, support: &Machine) -> String {
+    support
+        .free
+        .get(name)
+        .and_then(crate::free::FreeInfo::short)
+        .unwrap_or_else(|| "A free setting of the configuration file.".to_string())
+}
+
+/// A row for a free setting: `value` as a profile writes it, `subtitle` where it is from.
+fn free_row(name: &str, value: &str, subtitle: &str, support: &Machine) -> Row {
+    let mut row = Row::new(
+        name,
+        free_text(value),
+        format!("{subtitle} \u{00b7} {}", free_about(name, support)),
+    );
+    row.code = true;
+    row.pill = pill(config::free_kind(name), Tone::Neutral);
+    row.link = free_link(name, support);
+    row
+}
+
+/// The page to read more about a free setting on.
+fn free_link(name: &str, support: &Machine) -> Option<String> {
+    match support.free.get(name) {
+        Some(info) => info.link().map(str::to_string),
+        None => crate::free::kernel_docs_link(name),
     }
 }
 
@@ -336,7 +422,25 @@ fn state_text(name: &str, value: &str) -> String {
         ("split_lock_mitigate", "1") => "On".to_string(),
         ("power_profile", "power-saver") => "Power saver".to_string(),
         ("x3d_mode" | "power_profile", word) => capitalized(word),
+        ("sched_ext", value) => sched_ext_text(value),
         (_, other) => other.to_string(),
+    }
+}
+
+/// A value of the sched_ext setting as the daemon reports it (`none`, `scx_lavd/gaming`,
+/// `scx_bpfland/["-m","all"]`), for people.
+fn sched_ext_text(value: &str) -> String {
+    let Some((name, rest)) = value.split_once('/') else {
+        return scheduler_text(value);
+    };
+    let mode = ScxMode::ALL
+        .into_iter()
+        .find(|mode| mode.to_string() == rest)
+        .map(|mode| scx_mode_name(mode).to_string());
+    match mode {
+        Some(mode) => format!("{name} ({mode})"),
+        // started with arguments of its own
+        None => format!("{name} {rest}"),
     }
 }
 
@@ -377,8 +481,9 @@ pub mod help {
     pub const SETTING: &str = "a-setting-has-no-effect-or-is-not-available";
     pub const GAMEMODE: &str = "gamemode-is-in-use";
     pub const HARDWARE: &str = "the-hardware-page-shows-an-error";
+    pub const ADVICE: &str = "the-advice-page-shows-an-error";
 
-    pub const ALL: [&str; 15] = [
+    pub const ALL: [&str; 16] = [
         NOT_RUNNING,
         NOT_INSTALLED,
         NO_ANSWER,
@@ -394,6 +499,7 @@ pub mod help {
         SETTING,
         GAMEMODE,
         HARDWARE,
+        ADVICE,
     ];
 }
 
@@ -413,12 +519,25 @@ pub struct Machine {
     /// The power profiles power-profiles-daemon offers here. None: the daemon does not say,
     /// so every profile is taken to be there.
     pub power_profiles: Option<Vec<PowerProfile>>,
+    /// The sched_ext schedulers scx_loader offers here. None: nothing is known, so a scheduler
+    /// a profile names is taken to be there.
+    pub schedulers: Option<Vec<String>>,
+    /// Per scheduler the modes scx_loader has arguments of its own for.
+    pub scheduler_modes: BTreeMap<String, Vec<ScxMode>>,
+    /// The free settings of the declarative file: what may be chosen for each and what it is
+    /// for (`ProfileList::free`).
+    pub free: BTreeMap<String, crate::free::FreeInfo>,
 }
 
 impl Machine {
     /// What the hardware detection says about a setting of a profile.
     pub fn support(&self, field: Field) -> Option<&Support> {
-        self.support.get(field.key()).or_else(|| {
+        // the mode goes with the scheduler and fits wherever that does
+        let key = match field {
+            Field::ScxMode => Field::ScxScheduler.key(),
+            field => field.key(),
+        };
+        self.support.get(key).or_else(|| {
             // daemons from before the power profile could be chosen call the key `performance`
             (field == Field::PowerProfile)
                 .then(|| self.support.get("performance"))
@@ -433,6 +552,24 @@ impl Machine {
                 .power_profiles
                 .as_ref()
                 .is_none_or(|offered| offered.contains(&profile))
+    }
+
+    /// Can scx_loader start this scheduler here? `none` and `keep` always work.
+    pub fn offers_scheduler(&self, scheduler: &str) -> bool {
+        scheduler == SCX_NONE
+            || scheduler == SCX_KEEP
+            || self
+                .schedulers
+                .as_ref()
+                .is_none_or(|offered| offered.iter().any(|name| name == scheduler))
+    }
+
+    /// Has scx_loader arguments of its own for the scheduler in this mode? Where nothing is
+    /// known, yes.
+    pub fn mode_has_arguments(&self, scheduler: &str, mode: ScxMode) -> bool {
+        self.scheduler_modes
+            .get(scheduler)
+            .is_none_or(|modes| modes.contains(&mode))
     }
 }
 
@@ -454,7 +591,38 @@ pub fn machine(snapshot: &Snapshot) -> Machine {
             .map(|support| (support.profile_key.clone(), support))
             .collect(),
         power_profiles: None,
+        schedulers: None,
+        scheduler_modes: BTreeMap::new(),
+        free: snapshot
+            .profiles
+            .as_ref()
+            .map(|list| list.free.clone())
+            .unwrap_or_default(),
     };
+    if let Some(support) = machine.support(Field::ScxScheduler).cloned() {
+        // forced, a scheduler whose program the daemon does not find is handed over anyway
+        let forced = support
+            .not_installed
+            .iter()
+            .flatten()
+            .filter(|_| support.forced)
+            .cloned();
+        machine.schedulers = support
+            .values
+            .map(|values| values.into_iter().chain(forced).collect());
+        machine.scheduler_modes = support
+            .modes
+            .into_iter()
+            .flatten()
+            .map(|(name, modes)| {
+                let modes = ScxMode::ALL
+                    .into_iter()
+                    .filter(|mode| modes.contains(&mode.to_string()))
+                    .collect();
+                (name, modes)
+            })
+            .collect();
+    }
     machine.power_profiles = machine
         .support(Field::PowerProfile)
         .and_then(|support| support.values.as_ref())
@@ -467,22 +635,73 @@ pub fn machine(snapshot: &Snapshot) -> Machine {
     machine
 }
 
-/// Mark a profile row whose setting does nothing on this machine, or whose power profile
-/// (`power`, where the row shows one) the machine does not have.
-fn mark_support(row: &mut Row, field: Field, power: Option<PowerProfile>, machine: &Machine) {
+/// The value a profile row shows, where the machine may not offer it.
+#[derive(Debug, Clone, PartialEq)]
+enum Shown {
+    Power(PowerProfile),
+    Scheduler(String),
+    /// The mode, with the scheduler it goes with.
+    Mode(String, ScxMode),
+}
+
+/// The value of `field` in an effective profile (`layer`, where it says nothing: `fallback`),
+/// for the row that shows it.
+fn shown(field: Field, layer: &Layer, fallback: &Layer) -> Option<Shown> {
+    let scheduler = || {
+        layer
+            .scx_scheduler
+            .clone()
+            .or(fallback.scx_scheduler.clone())
+    };
+    match field {
+        Field::PowerProfile => layer
+            .power_profile
+            .or(fallback.power_profile)
+            .map(Shown::Power),
+        Field::ScxScheduler => scheduler().map(Shown::Scheduler),
+        Field::ScxMode => Some(Shown::Mode(
+            scheduler()?,
+            layer.scx_mode.or(fallback.scx_mode)?,
+        )),
+        _ => None,
+    }
+}
+
+/// Mark a profile row whose setting does nothing on this machine, or whose value (`value`,
+/// where the row shows one that can be missing) the machine does not have.
+fn mark_support(row: &mut Row, field: Field, value: Option<Shown>, machine: &Machine) {
     // a setting that works here, or about which nothing is known: only the value can be amiss
     let missing_profile = |row: &mut Row| {
-        if let Some(profile) = power.filter(|profile| !machine.offers(*profile)) {
-            row.pill = pill("Not available here", Tone::Warning);
-            row.help = Some(help::SETTING);
-            append(
-                &mut row.subtitle,
-                &format!(
-                    "Skipped on this machine: it does not offer the power profile \u{201c}{}\u{201d}.",
-                    power_name(profile)
-                ),
-            );
-        }
+        let missing = match &value {
+            Some(Shown::Power(profile)) if !machine.offers(*profile) => format!(
+                "Skipped on this machine: it does not offer the power profile \u{201c}{}\u{201d}.",
+                power_name(*profile)
+            ),
+            Some(Shown::Scheduler(name)) if !machine.offers_scheduler(name) => format!(
+                "Skipped on this machine: scx_loader does not offer the scheduler \u{201c}{name}\u{201d}."
+            ),
+            Some(Shown::Mode(name, mode))
+                if name != SCX_KEEP
+                    && name != SCX_NONE
+                    && machine.offers_scheduler(name)
+                    && !machine.mode_has_arguments(name, *mode) =>
+            {
+                row.pill = pill("Scheduler defaults", Tone::Neutral);
+                row.help = Some(help::SETTING);
+                append(
+                    &mut row.subtitle,
+                    &format!(
+                        "scx_loader has no arguments of its own for this mode of {name}: it runs \
+                         with the scheduler's defaults, as in Auto."
+                    ),
+                );
+                return;
+            }
+            _ => return,
+        };
+        row.pill = pill("Not available here", Tone::Warning);
+        row.help = Some(help::SETTING);
+        append(&mut row.subtitle, &missing);
     };
     let Some(support) = machine.support(field) else {
         missing_profile(row);
@@ -536,21 +755,141 @@ pub fn pages(snapshot: &Snapshot, now: u64) -> Pages {
     Pages {
         banner: problem.as_ref().map(|problem| problem.title.clone()),
         overview: match &snapshot.daemon {
-            Daemon::Running(status) => overview(
-                status,
-                list,
-                &support,
-                &editing(snapshot),
-                snapshot.processes.as_deref(),
-                now,
-            ),
+            Daemon::Running(status) => Overview {
+                advice: snapshot.advice.as_ref().ok().map(hints),
+                ..overview(
+                    status,
+                    list,
+                    &support,
+                    &editing(snapshot),
+                    snapshot.processes.as_deref(),
+                    now,
+                )
+            },
             _ => Overview {
                 problem,
                 ..Overview::default()
             },
         },
         hardware: hardware_page(&snapshot.hardware),
+        advice: advice_page(&snapshot.advice),
         profiles: profiles(snapshot, &support),
+    }
+}
+
+/// One tip as the Advice page shows it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TipCard {
+    /// The tip's stable id, also what `gamecore advice hide` takes.
+    pub id: String,
+    pub title: String,
+    /// What the check found.
+    pub found: String,
+    pub why: String,
+    /// What to do; only for a hint.
+    pub remedy: Option<String>,
+    /// The command, or on NixOS the configuration line, that a button copies.
+    pub copy: Option<String>,
+    /// Title and address of each source.
+    pub sources: Vec<(String, String)>,
+    pub pill: Option<Pill>,
+}
+
+/// The Advice page: what else could be set up for games, hints first.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AdvicePage {
+    /// The advice could not be read (`help::ADVICE`).
+    pub error: Option<String>,
+    /// What the page is and which distribution the remedies are written for.
+    pub description: String,
+    pub hints: Vec<TipCard>,
+    /// Hints the user hid; they can be shown again.
+    pub hidden: Vec<TipCard>,
+    /// Nothing to do: folded away.
+    pub fine: Vec<TipCard>,
+    /// The machine lacks what the tip is about: folded away.
+    pub not_applicable: Vec<TipCard>,
+}
+
+/// The hints the user did not hide.
+pub fn hints(advice: &Advice) -> usize {
+    advice
+        .tips
+        .iter()
+        .filter(|tip| tip.outcome == Outcome::Hint && !tip.hidden)
+        .count()
+}
+
+fn tip_card(tip: &Tip) -> TipCard {
+    TipCard {
+        id: tip.id.clone(),
+        title: tip.title.clone(),
+        // as written: it often starts with a name (`vm.max_map_count`, `/dev/ntsync`)
+        found: tip.found.clone(),
+        why: tip.why.clone(),
+        remedy: tip.remedy.as_ref().map(|remedy| remedy.text.clone()),
+        copy: tip.remedy.as_ref().and_then(|remedy| remedy.copy.clone()),
+        sources: tip
+            .sources
+            .iter()
+            .map(|source| (source.title.clone(), source.url.clone()))
+            .collect(),
+        pill: match tip.outcome {
+            Outcome::Hint if tip.hidden => pill("Hidden", Tone::Neutral),
+            Outcome::Hint => pill("Hint", Tone::Warning),
+            Outcome::Fine => pill("Fine", Tone::Good),
+            Outcome::NotApplicable => pill("Not applicable", Tone::Neutral),
+        },
+    }
+}
+
+fn advice_page(advice: &Result<Advice, String>) -> AdvicePage {
+    let advice = match advice {
+        Ok(advice) => advice,
+        Err(error) => {
+            return AdvicePage {
+                error: Some(capitalized(error)),
+                ..AdvicePage::default()
+            }
+        }
+    };
+    let family = match advice.distribution.family.as_str() {
+        "nixos" => Some("NixOS"),
+        "arch" => Some("Arch"),
+        "fedora" => Some("Fedora"),
+        "debian" => Some("Debian"),
+        _ => None,
+    };
+    let written_for = match (family, advice.distribution.name.as_str()) {
+        (Some(family), "") => format!(" The remedies are written for the {family} family."),
+        (Some(family), name) => {
+            format!(" The remedies are written for {name} ({family} family).")
+        }
+        (None, "") => String::new(),
+        (None, name) => {
+            format!(" {name} is no distribution GameCore knows; the remedies are general.")
+        }
+    };
+    let cards = |wanted: Outcome, hidden: bool| -> Vec<TipCard> {
+        advice
+            .tips
+            .iter()
+            .filter(|tip| {
+                tip.outcome == wanted && (wanted != Outcome::Hint || tip.hidden == hidden)
+            })
+            .map(tip_card)
+            .collect()
+    };
+    AdvicePage {
+        error: None,
+        description: format!(
+            "What else could be set up for games on this machine. GameCore only checks, as \
+             you and read-only; it changes none of this itself.{written_for}"
+        ),
+        hints: cards(Outcome::Hint, false),
+        hidden: cards(Outcome::Hint, true),
+        fine: cards(Outcome::Fine, false),
+        not_applicable: cards(Outcome::NotApplicable, false),
     }
 }
 
@@ -620,6 +959,7 @@ fn overview(
 ) -> Overview {
     Overview {
         problem: None,
+        advice: None,
         template: list
             .and_then(|list| template_note(list, processes))
             .filter(|note| note.state.in_use()),
@@ -635,7 +975,7 @@ fn overview(
         settings: status
             .settings
             .iter()
-            .map(|(name, setting)| setting_row(name, setting))
+            .map(|(name, setting)| setting_row(name, setting, support))
             .collect(),
     }
 }
@@ -695,8 +1035,21 @@ pub fn running_layer(game: &Game, list: &ProfileList) -> Layer {
         disable_split_lock: decided(Field::DisableSplitLock)
             .and_then(|layer| layer.disable_split_lock),
         power_profile: decided(Field::PowerProfile).and_then(|layer| layer.power_profile),
+        scx_scheduler: decided(Field::ScxScheduler).and_then(|layer| layer.scx_scheduler),
+        scx_mode: decided(Field::ScxMode).and_then(|layer| layer.scx_mode),
         start: decided(Field::Start).and_then(|layer| layer.start),
         stop: decided(Field::Stop).and_then(|layer| layer.stop),
+        // what the game has now: values the declarative file offers, or "keep"
+        free: game
+            .why
+            .fields
+            .free
+            .iter()
+            .filter_map(|(name, origin)| {
+                let layer = deciding_layer(origin, Some(list))?;
+                Some((name.clone(), layer.free.get(name)?.clone()))
+            })
+            .collect(),
     }
 }
 
@@ -754,13 +1107,25 @@ fn game_card(
             );
         }
         row.code = field.is_command() && value.as_deref().is_some_and(|value| value != "None");
-        mark_support(
-            &mut row,
-            field,
-            layer.as_ref().and_then(|layer| field.power_in(layer)),
-            support,
-        );
+        // what the game runs with, each field as the layer that decided it says
+        let running = list.map(|list| running_layer(game, list));
+        let value = running
+            .as_ref()
+            .and_then(|running| shown(field, running, &Layer::default()));
+        mark_support(&mut row, field, value, support);
         rows.push(row);
+    }
+    for (name, origin) in &game.why.fields.free {
+        let layer = deciding_layer(origin, list);
+        let value = layer
+            .as_ref()
+            .and_then(|layer| layer.free.get(name).cloned());
+        rows.push(free_row(
+            name,
+            value.as_deref().unwrap_or("?"),
+            &format!("From the {origin}"),
+            support,
+        ));
     }
     rows.push(Row::new(
         "Processes",
@@ -795,18 +1160,25 @@ fn game_card(
     }
 }
 
-fn setting_row(name: &str, setting: &SettingStatus) -> Row {
+fn setting_row(name: &str, setting: &SettingStatus, support_of: &Machine) -> Row {
     let mut row = Row {
         title: setting_title(name),
         ..Row::default()
     };
     let support = setting.support.as_ref();
+    let free = config::is_free(name);
+    if free {
+        row.code = true;
+        row.pill = pill(config::free_kind(name), Tone::Neutral);
+        row.link = free_link(name, support_of);
+    }
     let Some(current) = &setting.current else {
         row.value = "Not available".to_string();
         row.dimmed = true;
         row.help = Some(help::SETTING);
         row.subtitle = match support {
             Some(support) if support.state != State::Applicable => capitalized(&support.explain()),
+            _ if free => "Not available here: there is no such file.".to_string(),
             _ => "This machine does not have the setting.".to_string(),
         };
         return row;
@@ -843,6 +1215,17 @@ fn setting_row(name: &str, setting: &SettingStatus) -> Row {
             skipped.reason.trim_end_matches('.')
         );
     }
+    for wish in &setting.waiting {
+        // a later game wants another sched_ext scheduler; the earlier game keeps its own
+        append(
+            &mut row.subtitle,
+            &format!(
+                "Waiting: {} wants {}, set once the game that started first ends.",
+                wish.name,
+                state_text(name, &wish.value)
+            ),
+        );
+    }
     if let Some(support) = support.filter(|support| support.state == State::NoEffect) {
         if support.forced {
             append(
@@ -861,6 +1244,9 @@ fn setting_row(name: &str, setting: &SettingStatus) -> Row {
                 &format!("GameCore leaves it alone: {}.", support.explain()),
             );
         }
+    }
+    if free {
+        append(&mut row.subtitle, &free_about(name, support_of));
     }
     row
 }
@@ -1005,6 +1391,14 @@ fn layer_rows(layer: &Layer, below: &[(Origin, &Layer)], support: &Machine) -> V
                             power_text(inherited.power_profile.value),
                             &inherited.power_profile.origin,
                         ),
+                        Field::ScxScheduler => (
+                            scheduler_text(&inherited.scx_scheduler.value),
+                            &inherited.scx_scheduler.origin,
+                        ),
+                        Field::ScxMode => (
+                            scx_mode_text(inherited.scx_mode.value),
+                            &inherited.scx_mode.origin,
+                        ),
                         Field::Start => (
                             command_text(&inherited.start.value),
                             &inherited.start.origin,
@@ -1023,11 +1417,33 @@ fn layer_rows(layer: &Layer, below: &[(Origin, &Layer)], support: &Machine) -> V
                 }
             };
             row.code = field.is_command() && row.value != "None";
-            let power = (field == Field::PowerProfile)
-                .then(|| layer.power_profile.unwrap_or(inherited.power_profile.value));
-            mark_support(&mut row, field, power, support);
+            let underneath = Layer {
+                power_profile: Some(inherited.power_profile.value),
+                scx_scheduler: Some(inherited.scx_scheduler.value.clone()),
+                scx_mode: Some(inherited.scx_mode.value),
+                ..Layer::default()
+            };
+            mark_support(&mut row, field, shown(field, layer, &underneath), support);
             row
         })
+        .chain(
+            layer
+                .free
+                .iter()
+                .map(|(name, value)| free_row(name, value, "Set here", support)),
+        )
+        .chain(
+            inherited
+                .free
+                .iter()
+                .filter(|(name, _)| !layer.free.contains_key(*name))
+                .map(|(name, decided)| {
+                    let from = format!("Not set here \u{00b7} from the {}", decided.origin);
+                    let mut row = free_row(name, &decided.value, &from, support);
+                    row.dimmed = true;
+                    row
+                }),
+        )
         .collect()
 }
 
@@ -1076,10 +1492,19 @@ fn effective_rows(effective: &Effective, own: &Origin, support: &Machine) -> Vec
             row
         };
         row.code = field.is_command() && row.value != "None";
-        let power = field
-            .power_in(&effective.profile)
-            .or_else(|| field.power_in(&Field::builtin_layer()));
-        mark_support(&mut row, field, power, support);
+        let value = shown(field, &effective.profile, &Field::builtin_layer());
+        mark_support(&mut row, field, value, support);
+        rows.push(row);
+    }
+    for (name, origin) in &effective.why.fields.free {
+        let value = effective.profile.free.get(name).map_or("?", String::as_str);
+        let mut row = if origin == own {
+            free_row(name, value, "Set here", support)
+        } else {
+            let from = format!("Not set here \u{00b7} from the {origin}");
+            free_row(name, value, &from, support)
+        };
+        row.dimmed = origin != own;
         rows.push(row);
     }
     rows
@@ -1796,19 +2221,34 @@ fn game_purpose(key: &str, layer: &Layer, ignored: bool) -> String {
         hands_off.power_profile,
     ) && no_command(&layer.start)
         && no_command(&layer.stop)
+        && layer
+            .scx_scheduler
+            .as_deref()
+            .is_none_or(|scheduler| scheduler == SCX_KEEP)
     {
         return "leaves every setting alone while it runs".to_string();
     }
-    let set: Vec<&str> = FIELDS
+    let free = match layer.free.len() {
+        0 => None,
+        1 => Some("a free setting".to_string()),
+        count => Some(format!("{count} free settings")),
+    };
+    let set: Vec<String> = FIELDS
         .iter()
         .filter(|field| field.written_in(layer).is_some())
-        .map(|field| match field {
-            Field::X3dMode => "the X3D mode",
-            Field::DisableSplitLock => "split-lock mitigation",
-            Field::PowerProfile => "the power profile",
-            Field::Start => "a start command",
-            Field::Stop => "a stop command",
+        .map(|field| {
+            match field {
+                Field::X3dMode => "the X3D mode",
+                Field::DisableSplitLock => "split-lock mitigation",
+                Field::PowerProfile => "the power profile",
+                Field::ScxScheduler => "the sched_ext scheduler",
+                Field::ScxMode => "the scheduler mode",
+                Field::Start => "a start command",
+                Field::Stop => "a stop command",
+            }
+            .to_string()
         })
+        .chain(free)
         .collect();
     format!("sets {}", set.join(", "))
 }
@@ -1859,6 +2299,8 @@ mod tests {
     const STATUS_WITH_GAME: &str = include_str!("../tests/fixtures/status-game.json");
     const STATUS_IDLE: &str = include_str!("../tests/fixtures/status-idle.json");
     const HARDWARE: &str = include_str!("../tests/fixtures/hardware-9950x3d.json");
+    const ADVICE_HINTS: &str = include_str!("../tests/fixtures/advice-cachyos.json");
+    const ADVICE_FINE: &str = include_str!("../tests/fixtures/advice-nixos.json");
     const CONFIG: &str = "[default]\nx3d_mode = \"cache\"\nperformance = true\n\
                           [games.1942280]\nname = \"Brotato\"\nx3d_mode = \"keep\"\nperformance = false\n\
                           [games.\"wow.exe\"]\nname = \"World of Warcraft\"\n";
@@ -1874,7 +2316,10 @@ mod tests {
     }
 
     fn snapshot(status: &str, config: &str) -> Snapshot {
-        file_snapshot(status, ConfigFile::Read(Config::parse(config).unwrap()))
+        file_snapshot(
+            status,
+            ConfigFile::Read(Box::new(Config::parse(config).unwrap())),
+        )
     }
 
     /// A daemon with socket: the profile list of docs/protocol.md, both layers in use.
@@ -1953,6 +2398,92 @@ mod tests {
             ("None", "From the built-in default")
         );
         assert!(!start.code);
+    }
+
+    const THP: &str = "/sys/kernel/mm/transparent_hugepage/enabled";
+    const FREE_CONFIG: &str = r#"
+        [default.sysctl]
+        "vm.compaction_proactiveness" = 0
+        [games.3493540.sysfs]
+        "/sys/kernel/mm/transparent_hugepage/enabled" = "always"
+        [games.3493540.sysctl]
+        "vm.compaction_proactiveness" = "keep"
+    "#;
+
+    #[test]
+    fn free_settings_are_shown_with_their_name_and_where_they_are_set() {
+        let mut status: serde_json::Value = serde_json::from_str(STATUS_WITH_GAME).unwrap();
+        status["games"][0]["why"]["fields"]["free"] =
+            serde_json::json!({THP: {"kind": "game", "key": "3493540"}});
+        status["settings"][THP] =
+            serde_json::json!({"current": "always", "set": "always", "restore": "madvise"});
+        status["settings"]["vm.compaction_proactiveness"] = serde_json::json!({"current": null});
+        let pages = pages(&snapshot(&status.to_string(), FREE_CONFIG), 1795951026);
+
+        // the settings right now: by their own name
+        let thp = row(&pages.overview.settings, THP);
+        assert_eq!(thp.value, "always");
+        assert!(thp.code);
+        assert!(
+            thp.subtitle
+                .starts_with("Returns to madvise when the last game")
+                && thp.subtitle.contains("Transparent huge pages"),
+            "{}",
+            thp.subtitle
+        );
+        // what it is for, and where to read more
+        assert!(
+            thp.subtitle
+                .contains("Transparent huge pages for anonymous memory"),
+            "{}",
+            thp.subtitle
+        );
+        assert_eq!(
+            thp.link.as_deref(),
+            Some("https://docs.kernel.org/admin-guide/mm/transhuge.html#global-thp-controls")
+        );
+        let missing = row(&pages.overview.settings, "vm.compaction_proactiveness");
+        assert_eq!(
+            missing.link.as_deref(),
+            Some("https://docs.kernel.org/admin-guide/sysctl/vm.html#compaction-proactiveness")
+        );
+        assert_eq!(missing.value, "Not available");
+        assert_eq!(
+            missing.subtitle,
+            "Not available here: there is no such file."
+        );
+
+        // the running game: its free settings after the built-in ones
+        let game = &pages.overview.games[0];
+        let titles: Vec<&str> = game.rows.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(titles[titles.len() - 2], THP, "{titles:?}");
+        let on_game = row(&game.rows, THP);
+        assert_eq!(on_game.value, "always");
+        assert!(
+            on_game.subtitle.contains("Transparent huge pages"),
+            "{}",
+            on_game.subtitle
+        );
+
+        // the profiles: set here, inherited, kept
+        let general = row(&pages.profiles.general, "vm.compaction_proactiveness");
+        assert_eq!(general.value, "0");
+        assert!(
+            general.subtitle.starts_with("Set here"),
+            "{}",
+            general.subtitle
+        );
+        let card = pages
+            .profiles
+            .games
+            .iter()
+            .find(|card| card.rows.iter().any(|row| row.title == THP))
+            .expect("the game profile");
+        assert_eq!(row(&card.rows, THP).value, "always");
+        assert_eq!(
+            row(&card.rows, "vm.compaction_proactiveness").value,
+            "Leave alone"
+        );
     }
 
     #[test]
@@ -2034,6 +2565,7 @@ mod tests {
             support: [("performance".to_string(), old)].into(),
             // and a list of profiles does not get a second remark beside it
             power_profiles: Some(vec![]),
+            ..Machine::default()
         };
         let rows = layer_rows(&general, &[], &without);
         let power = row(&rows, "Power profile");
@@ -2059,8 +2591,9 @@ mod tests {
 
     #[test]
     fn the_profiles_the_machine_offers_come_from_the_hardware_report_or_else_the_status() {
-        let config =
-            ConfigFile::Read(Config::parse("[default]\npower_profile = \"performance\"").unwrap());
+        let config = ConfigFile::Read(Box::new(
+            Config::parse("[default]\npower_profile = \"performance\"").unwrap(),
+        ));
         let path = PathBuf::from("/etc/gamecore/config.toml");
         // a desktop whose power-profiles-daemon has no performance profile
         let hardware = with_values(HARDWARE, &["balanced", "power-saver", "later-profile"]);
@@ -2149,6 +2682,102 @@ mod tests {
     }
 
     #[test]
+    fn the_sched_ext_scheduler_is_shown_with_its_mode_and_a_wish_that_waits() {
+        assert_eq!(setting_title("sched_ext"), "sched_ext scheduler");
+        assert_eq!(state_text("sched_ext", "none"), "None (kernel scheduler)");
+        assert_eq!(
+            state_text("sched_ext", "scx_lavd/gaming"),
+            "scx_lavd (Gaming)"
+        );
+        assert_eq!(
+            state_text("sched_ext", "scx_rusty/lowlatency"),
+            "scx_rusty (Low latency)"
+        );
+        assert_eq!(
+            state_text("sched_ext", r#"scx_bpfland/["-m","all"]"#),
+            r#"scx_bpfland ["-m","all"]"#
+        );
+
+        let mut status: serde_json::Value = serde_json::from_str(STATUS_WITH_GAME).unwrap();
+        status["settings"]["sched_ext"] = serde_json::json!({
+            "current": "scx_lavd/gaming", "set": "scx_lavd/gaming", "restore": "none",
+            "waiting": [{"key": "bpf.exe", "name": "Other game (bpf.exe)", "value": "scx_bpfland/auto"}],
+            "support": {"state": "applicable", "reason": "scx_loader is running", "profile_key": "scx_scheduler",
+                        "values": ["scx_bpfland", "scx_lavd"],
+                        "modes": {"scx_bpfland": ["auto", "gaming"], "scx_lavd": ["auto"]}}
+        });
+        let snapshot = snapshot(&status.to_string(), CONFIG);
+        let pages = pages(&snapshot, 0);
+        let sched = row(&pages.overview.settings, "sched_ext scheduler");
+        assert_eq!(sched.value, "scx_lavd (Gaming)");
+        assert_eq!(sched.pill, pill("Set by GameCore", Tone::Active));
+        assert_eq!(
+            sched.subtitle,
+            "Returns to None (kernel scheduler) when the last game that wants it ends.\n\
+             Waiting: Other game (bpf.exe) wants scx_bpfland (Auto), set once the game that \
+             started first ends."
+        );
+
+        // the machine knows the schedulers and, per scheduler, the modes with arguments
+        let machine = machine(&snapshot);
+        assert_eq!(
+            machine.schedulers,
+            Some(vec!["scx_bpfland".to_string(), "scx_lavd".to_string()])
+        );
+        assert!(machine.offers_scheduler("scx_lavd") && machine.offers_scheduler("none"));
+        assert!(!machine.offers_scheduler("scx_cake"));
+        assert!(machine.mode_has_arguments("scx_bpfland", ScxMode::Gaming));
+        assert!(!machine.mode_has_arguments("scx_lavd", ScxMode::Gaming));
+        // the mode row asks about the scheduler's support
+        assert_eq!(
+            machine
+                .support(Field::ScxMode)
+                .map(|s| s.profile_key.as_str()),
+            Some("scx_scheduler")
+        );
+
+        // a profile row: a scheduler scx_loader lacks, a mode that sets nothing of its own
+        let layer = |text: &str| -> Layer { toml::from_str(text).unwrap() };
+        let cake = layer("scx_scheduler = \"scx_cake\"\nscx_mode = \"gaming\"");
+        let rows = layer_rows(&cake, &[], &machine);
+        let scheduler = row(&rows, "sched_ext scheduler");
+        assert_eq!(scheduler.value, "scx_cake");
+        assert_eq!(scheduler.pill, pill("Not available here", Tone::Warning));
+        assert!(scheduler
+            .subtitle
+            .contains("scx_loader does not offer the scheduler"));
+        assert_eq!(row(&rows, "Scheduler mode").pill, None);
+        let lavd = layer("scx_scheduler = \"scx_lavd\"\nscx_mode = \"gaming\"");
+        let rows = layer_rows(&lavd, &[], &machine);
+        assert_eq!(row(&rows, "sched_ext scheduler").pill, None);
+        let mode = row(&rows, "Scheduler mode");
+        assert_eq!(mode.value, "Gaming");
+        assert_eq!(mode.pill, pill("Scheduler defaults", Tone::Neutral));
+        assert!(!mode.dimmed, "it is set all the same");
+        // the built-in value leaves the scheduler alone
+        let rows = layer_rows(&Layer::default(), &[], &machine);
+        assert_eq!(row(&rows, "sched_ext scheduler").value, "Leave alone");
+        assert_eq!(row(&rows, "Scheduler mode").pill, None);
+    }
+
+    #[test]
+    fn a_scheduler_that_is_not_installed_is_offered_only_when_forced() {
+        let mut status: serde_json::Value = serde_json::from_str(STATUS_IDLE).unwrap();
+        let support = serde_json::json!({
+            "state": "applicable", "reason": "scx_loader is running", "profile_key": "scx_scheduler",
+            "values": ["scx_lavd"], "not_installed": ["scx_rusty"]
+        });
+        status["settings"]["sched_ext"] =
+            serde_json::json!({"current": "none", "support": support});
+        let plain = machine(&snapshot(&status.to_string(), CONFIG));
+        assert!(plain.offers_scheduler("scx_lavd"));
+        assert!(!plain.offers_scheduler("scx_rusty"));
+        status["settings"]["sched_ext"]["support"]["forced"] = true.into();
+        let forced = machine(&snapshot(&status.to_string(), CONFIG));
+        assert!(forced.offers_scheduler("scx_rusty"));
+    }
+
+    #[test]
     fn the_settings_right_now_use_the_words_of_the_profiles() {
         assert_eq!(state_text("split_lock_mitigate", "1"), "On");
         assert_eq!(state_text("split_lock_mitigate", "0"), "Off");
@@ -2173,7 +2802,7 @@ mod tests {
             restore: Some("frequency".into()),
             ..SettingStatus::default()
         };
-        let row = setting_row("x3d_mode", &setting);
+        let row = setting_row("x3d_mode", &setting, &Machine::default());
         assert_eq!(row.pill.unwrap().text, "Changed by something else");
         assert_eq!(
             row.subtitle,
@@ -2192,7 +2821,7 @@ mod tests {
             }),
             ..SettingStatus::default()
         };
-        let row = setting_row("x3d_mode", &setting);
+        let row = setting_row("x3d_mode", &setting, &Machine::default());
         assert_eq!(row.value, "Not available");
         assert_eq!(row.subtitle, "This processor has no 3D V-Cache");
         assert!(row.dimmed);
@@ -2592,6 +3221,14 @@ mod tests {
                 false
             ),
             "sets the X3D mode, a start command"
+        );
+        assert_eq!(
+            game_purpose(
+                "427520",
+                &layer("[sysctl]\n\"vm.compaction_proactiveness\" = 10\n\"vm.max_map_count\" = 1"),
+                false
+            ),
+            "sets 2 free settings"
         );
     }
 
@@ -3146,5 +3783,123 @@ mod tests {
             ..snapshot(STATUS_IDLE, CONFIG)
         };
         assert!(super::pages(&missing, 0).hardware.error.is_some());
+    }
+
+    fn advice(json: &str) -> Advice {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn the_advice_page_lists_the_hints_first_and_folds_the_rest() {
+        let snapshot = Snapshot {
+            advice: Ok(advice(ADVICE_HINTS)),
+            ..snapshot(STATUS_IDLE, CONFIG)
+        };
+        let page = pages(&snapshot, 0).advice;
+        assert_eq!(page.error, None);
+        assert!(
+            page.description.contains("CachyOS (Arch family)"),
+            "{}",
+            page.description
+        );
+        let ids = |cards: &[TipCard]| cards.iter().map(|card| card.id.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            ids(&page.hints),
+            [
+                "ntsync",
+                "max-map-count",
+                "cpufreq-driver",
+                "nvidia-modeset",
+                "resizable-bar",
+                "competitors",
+                "background-load"
+            ]
+        );
+        assert_eq!(ids(&page.fine), ["fd-limit"]);
+        assert!(page.hidden.is_empty() && page.not_applicable.is_empty());
+
+        let ntsync = &page.hints[0];
+        assert!(ntsync.found.starts_with("/dev/ntsync is missing"));
+        assert_eq!(
+            ntsync.copy.as_deref(),
+            Some("echo ntsync | sudo tee /etc/modules-load.d/ntsync.conf && sudo modprobe ntsync")
+        );
+        assert!(ntsync
+            .remedy
+            .as_ref()
+            .unwrap()
+            .starts_with("Load the module"));
+        assert_eq!(ntsync.pill.as_ref().unwrap().tone, Tone::Warning);
+        assert!(ntsync.sources[0].1.starts_with("https://"));
+        // a hint without a line to copy has no button for it
+        let bar = page
+            .hints
+            .iter()
+            .find(|card| card.id == "resizable-bar")
+            .unwrap();
+        assert!(bar.copy.is_none() && bar.remedy.is_some());
+        // the overview names the number, not the tips
+        assert_eq!(pages(&snapshot, 0).overview.advice, Some(7));
+    }
+
+    #[test]
+    fn a_hidden_hint_moves_to_its_own_group_and_is_not_counted() {
+        let mut hidden = advice(ADVICE_HINTS);
+        for tip in hidden
+            .tips
+            .iter_mut()
+            .filter(|tip| tip.id == "ntsync" || tip.id == "fd-limit")
+        {
+            tip.hidden = true;
+        }
+        let snapshot = Snapshot {
+            advice: Ok(hidden),
+            ..snapshot(STATUS_IDLE, CONFIG)
+        };
+        let pages = pages(&snapshot, 0);
+        assert_eq!(pages.advice.hints.len(), 6);
+        // only a hint can be hidden; a fine tip stays where it is
+        assert_eq!(pages.advice.hidden.len(), 1);
+        assert_eq!(pages.advice.hidden[0].id, "ntsync");
+        assert_eq!(pages.advice.hidden[0].pill.as_ref().unwrap().text, "Hidden");
+        assert_eq!(pages.advice.fine.len(), 1);
+        assert_eq!(pages.overview.advice, Some(6));
+    }
+
+    #[test]
+    fn a_machine_without_hints_says_so_and_an_unreadable_advice_says_why() {
+        let fine = Snapshot {
+            advice: Ok(advice(ADVICE_FINE)),
+            ..snapshot(STATUS_IDLE, CONFIG)
+        };
+        let pages = super::pages(&fine, 0);
+        assert!(pages.advice.hints.is_empty());
+        assert_eq!(pages.advice.fine.len(), 7);
+        assert_eq!(pages.advice.not_applicable.len(), 1);
+        assert!(pages.advice.description.contains("(NixOS family)"));
+        assert_eq!(pages.overview.advice, Some(0));
+
+        let broken = Snapshot {
+            advice: Err("unknown command 'advice'".to_string()),
+            ..snapshot(STATUS_IDLE, CONFIG)
+        };
+        let pages = super::pages(&broken, 0);
+        assert_eq!(
+            pages.advice.error.as_deref(),
+            Some("Unknown command 'advice'")
+        );
+        assert_eq!(pages.overview.advice, None);
+
+        let unknown = Advice {
+            distribution: crate::model::Distribution {
+                name: "Void Linux".into(),
+                family: "other".into(),
+                ..Default::default()
+            },
+            tips: Vec::new(),
+        };
+        assert!(advice_page(&Ok(unknown))
+            .description
+            .contains("Void Linux is no distribution GameCore knows"));
     }
 }

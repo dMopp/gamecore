@@ -1,4 +1,5 @@
-//! What the daemon reports, as `gamecore status --json` and `gamecore hardware --json` print it.
+//! What the daemon reports, as `gamecore status --json`, `gamecore hardware --json` and
+//! `gamecore advice --json` print it.
 //!
 //! These types mirror the daemon's JSON. Every field has a default, so that a daemon that is a
 //! little older or newer than this program is still shown instead of refused.
@@ -54,8 +55,13 @@ pub struct FieldOrigins {
     /// Daemons from before the power profile could be chosen call it `performance`.
     #[serde(alias = "performance")]
     pub power_profile: Origin,
+    pub scx_scheduler: Origin,
+    pub scx_mode: Origin,
     pub start: Origin,
     pub stop: Origin,
+    /// The layer that decided each free setting the game gets. Daemons from before free
+    /// settings do not send it.
+    pub free: BTreeMap<String, Origin>,
 }
 
 /// Where a value comes from.
@@ -99,6 +105,18 @@ pub struct SettingStatus {
     /// Set while the running games want a value this machine does not offer; nothing is
     /// written then.
     pub skipped: Option<Skipped>,
+    /// Games whose wish waits for a game that started before them (the sched_ext scheduler
+    /// is not switched under a running game).
+    pub waiting: Vec<Waiting>,
+}
+
+/// A game's wish that waits for an earlier game to end.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Waiting {
+    pub key: String,
+    pub name: String,
+    pub value: String,
 }
 
 /// A value a game wants and the machine cannot set.
@@ -122,9 +140,15 @@ pub struct Support {
     pub profile_key: String,
     /// The configuration lists the setting in `force_settings`.
     pub forced: bool,
-    /// The values of the setting this machine can set (only the power profile has them);
-    /// None: the daemon does not say.
+    /// The values of the setting this machine can set (the power profiles, the sched_ext
+    /// schedulers); None: the daemon does not say.
     pub values: Option<Vec<String>>,
+    /// The sched_ext scheduler: per scheduler the modes scx_loader has arguments of its own
+    /// for. In the others the scheduler runs with its defaults, as in auto.
+    pub modes: Option<BTreeMap<String, Vec<String>>>,
+    /// The sched_ext scheduler: the schedulers scx_loader lists whose program it would not
+    /// find. Not offered, unless the setting is forced.
+    pub not_installed: Option<Vec<String>>,
 }
 
 impl Support {
@@ -224,6 +248,64 @@ pub struct Hybrid {
     pub performance_cpus: String,
     pub efficiency_cpus: String,
     pub low_power_cpus: Option<String>,
+}
+
+/// `gamecore advice --json`: what else could be set up for games on this machine. The window
+/// runs the command itself, as the user who plays, because some tips are about that user.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Advice {
+    pub distribution: Distribution,
+    /// In the order of the daemon's catalogue.
+    pub tips: Vec<Tip>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Distribution {
+    pub id: String,
+    pub name: String,
+    /// `nixos`, `arch`, `fedora`, `debian` or `other`: whose remedies are given.
+    pub family: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Tip {
+    pub id: String,
+    pub title: String,
+    pub why: String,
+    pub outcome: Outcome,
+    /// What the check looked at and the value it found.
+    pub found: String,
+    pub remedy: Option<Remedy>,
+    pub sources: Vec<Source>,
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Outcome {
+    Hint,
+    Fine,
+    #[default]
+    #[serde(other)]
+    NotApplicable,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Remedy {
+    pub text: String,
+    /// A command, or on NixOS a configuration line, to copy.
+    pub copy: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Source {
+    pub title: String,
+    pub url: String,
 }
 
 #[cfg(test)]

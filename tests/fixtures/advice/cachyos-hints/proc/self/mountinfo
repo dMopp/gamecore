@@ -1,0 +1,3 @@
+22 1 0:21 / /boot rw,relatime shared:2 - vfat /dev/nvme0n1p1 rw
+29 1 0:26 /@ / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw,ssd
+31 29 0:26 /@home /home rw,relatime shared:3 - btrfs /dev/nvme0n1p2 rw,ssd

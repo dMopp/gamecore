@@ -100,7 +100,12 @@ fn main() -> glib::ExitCode {
     ] {
         app.set_accels_for_action(action, &[keys]);
     }
-    for (key, page) in [("1", "overview"), ("2", "profiles"), ("3", "hardware")] {
+    for (key, page) in [
+        ("1", "overview"),
+        ("2", "profiles"),
+        ("3", "hardware"),
+        ("4", "advice"),
+    ] {
         app.set_accels_for_action(&format!("win.page('{page}')"), &[&format!("<Alt>{key}")]);
     }
     // the arguments are ours, GTK gets none

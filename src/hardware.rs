@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::knobs::{Knob, PowerProfileKnob, GOVERNOR_ONLY, POWER_PROFILE, SPLIT_LOCK, X3D_MODE};
+use crate::knobs::{
+    Knob, PowerProfileKnob, ScxKnob, GOVERNOR_ONLY, POWER_PROFILE, SCHED_EXT, SPLIT_LOCK, X3D_MODE,
+};
 use crate::profile::PowerProfile;
 
 /// The kernel release that brought the driver `amd_x3d_vcache`
@@ -140,6 +142,25 @@ pub struct Setting {
     /// listed. None: the setting has no such choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub values: Option<Vec<String>>,
+    /// For the sched_ext scheduler: per scheduler of `values`, the modes scx_loader has
+    /// arguments of its own for (`SchedulerModes`; auto is always among them). In any other
+    /// mode the scheduler runs with its own defaults, as in auto. None: no such list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modes: Option<BTreeMap<String, Vec<String>>>,
+    /// For the sched_ext scheduler: the schedulers scx_loader lists whose program it would not
+    /// find (not in the PATH of its unit). They are not offered. None: no such list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_installed: Option<Vec<String>>,
+}
+
+/// What scx_loader offers: the schedulers it lists (`SupportedSchedulers`) whose program it
+/// finds, per scheduler the modes it has arguments of its own for (`SchedulerModes`), and the
+/// listed ones whose program is not installed where it looks.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScxOffer {
+    pub schedulers: Vec<String>,
+    pub modes: BTreeMap<String, Vec<String>>,
+    pub not_installed: Vec<String>,
 }
 
 impl Setting {
@@ -151,6 +172,8 @@ impl Setting {
             profile_key: profile_key.to_string(),
             forced: false,
             values: None,
+            modes: None,
+            not_installed: None,
         }
     }
 
@@ -204,12 +227,47 @@ pub fn detect_system() -> Hardware {
             .profiles()
             .unwrap_or_else(|| PowerProfile::NAMES.map(String::from).to_vec())
     });
-    detect(&Roots::system(), profiles)
+    let mut scx = ScxKnob::default();
+    let offer = scx.loader().ok().map(|loader| {
+        let installed = scx.installed(&loader.schedulers);
+        let not_installed = loader
+            .schedulers
+            .iter()
+            .filter(|name| !installed.contains(name))
+            .cloned()
+            .collect();
+        let modes = installed
+            .iter()
+            .filter_map(|name| {
+                let modes = scx.modes(name)?;
+                Some((
+                    name.clone(),
+                    modes.iter().map(|m| m.key().to_string()).collect(),
+                ))
+            })
+            .collect();
+        ScxOffer {
+            schedulers: installed,
+            modes,
+            not_installed,
+        }
+    });
+    detect_with(&Roots::system(), profiles, offer)
 }
 
 /// The machine below `roots`. `power_profiles`: the profiles power-profiles-daemon offers
-/// (its property `Profiles`); None: it does not answer on the bus.
+/// (its property `Profiles`); None: it does not answer on the bus. scx_loader counts as not
+/// answering.
 pub fn detect(roots: &Roots, power_profiles: Option<Vec<String>>) -> Hardware {
+    detect_with(roots, power_profiles, None)
+}
+
+/// Like [`detect`], with what scx_loader offers; None: it does not answer on the bus.
+pub fn detect_with(
+    roots: &Roots,
+    power_profiles: Option<Vec<String>>,
+    scx: Option<ScxOffer>,
+) -> Hardware {
     let cpu = read_cpu(roots);
     let mut settings = BTreeMap::new();
     settings.insert(X3D_MODE.to_string(), x3d_setting(roots, &cpu));
@@ -218,6 +276,7 @@ pub fn detect(roots: &Roots, power_profiles: Option<Vec<String>>) -> Hardware {
         POWER_PROFILE.to_string(),
         power_setting(roots, power_profiles),
     );
+    settings.insert(SCHED_EXT.to_string(), scx_setting(roots, scx));
     Hardware { cpu, settings }
 }
 
@@ -233,6 +292,16 @@ impl Hardware {
         self.settings
             .iter()
             .filter(|(_, setting)| setting.state == State::NoEffect && !setting.written())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// The settings the configuration forces, by the name of the setting (as the knobs have
+    /// it), after [`Hardware::force`].
+    pub fn forced_settings(&self) -> BTreeSet<String> {
+        self.settings
+            .iter()
+            .filter(|(_, setting)| setting.forced)
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -333,6 +402,39 @@ impl Hardware {
                     values.join(", ")
                 ));
             }
+            let own: Vec<String> = setting
+                .modes
+                .iter()
+                .flatten()
+                .filter_map(|(scheduler, modes)| {
+                    let modes: Vec<&str> = modes
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|mode| *mode != "auto")
+                        .collect();
+                    (!modes.is_empty()).then(|| format!("{scheduler}: {}", modes.join(", ")))
+                })
+                .collect();
+            if !own.is_empty() {
+                out.push_str(&format!(
+                    "  {:<22} {:<15} -> modes with arguments of their own: {}\n",
+                    "",
+                    "",
+                    own.join("; ")
+                ));
+            }
+            if let Some(missing) = setting
+                .not_installed
+                .as_ref()
+                .filter(|list| !list.is_empty())
+            {
+                out.push_str(&format!(
+                    "  {:<22} {:<15} -> not installed, not offered: {}\n",
+                    "",
+                    "",
+                    missing.join(", ")
+                ));
+            }
             let forcing = match (setting.forced, setting.state) {
                 (true, State::NoEffect) => "listed in force_settings: written anyway",
                 (true, State::NotApplicable) => {
@@ -401,10 +503,21 @@ impl Hardware {
         let Some(offered) = &setting.values else {
             return Vec::new();
         };
+        let not_installed = setting.not_installed.clone().unwrap_or_default();
         wanted
             .iter()
             .filter(|(value, profiles)| !offered.contains(value) && !profiles.is_empty())
+            // forced, a scheduler whose program is not found is handed over all the same
+            .filter(|(value, _)| !(setting.forced && not_installed.contains(value)))
             .map(|(value, profiles)| {
+                if not_installed.contains(value) {
+                    return format!(
+                        "note: {} = \"{value}\" (set by {}) is not available here: {value} is \
+                         not installed where scx_loader looks for it",
+                        setting.profile_key,
+                        who(profiles)
+                    );
+                }
                 let mut who = profiles
                     .iter()
                     .take(4)
@@ -424,6 +537,95 @@ impl Hardware {
             })
             .collect()
     }
+}
+
+impl Hardware {
+    /// What `gamecore check` says about modes profiles ask for that scx_loader has no
+    /// arguments of its own for with the scheduler they go with. The value is set all the same:
+    /// scx_loader then runs the scheduler with its own defaults. `wanted`: per (scheduler,
+    /// mode), the profiles that ask for it.
+    pub fn mode_notes(&self, wanted: &BTreeMap<(String, String), Vec<String>>) -> Vec<String> {
+        let Some(setting) = self.settings.get(SCHED_EXT).filter(|s| s.written()) else {
+            return Vec::new();
+        };
+        let (Some(offered), Some(modes)) = (&setting.values, &setting.modes) else {
+            return Vec::new();
+        };
+        wanted
+            .iter()
+            .filter(|((scheduler, mode), profiles)| {
+                !profiles.is_empty()
+                    && offered.contains(scheduler)
+                    && modes.get(scheduler).is_some_and(|own| !own.contains(mode))
+            })
+            .map(|((scheduler, mode), profiles)| {
+                format!(
+                    "note: scx_mode = \"{mode}\" with scx_scheduler = \"{scheduler}\" (set by {}) \
+                     is set, but scx_loader has no arguments of its own for that mode: \
+                     {scheduler} runs with its own defaults, as in auto",
+                    who(profiles)
+                )
+            })
+            .collect()
+    }
+}
+
+/// Up to four profiles by name, and how many more there are.
+fn who(profiles: &[String]) -> String {
+    let mut who = profiles
+        .iter()
+        .take(4)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if profiles.len() > 4 {
+        who.push_str(&format!(" and {} more", profiles.len() - 4));
+    }
+    who
+}
+
+/// The sched_ext scheduler: the kernel has to have sched_ext, and scx_loader has to answer
+/// on the system bus. `scx`: what scx_loader offers; None: it does not answer.
+fn scx_setting(roots: &Roots, scx: Option<ScxOffer>) -> Setting {
+    let setting = |state, reason: &str| Setting::new("scx_scheduler", state, reason).values(&[]);
+    if !roots.sys.join("kernel/sched_ext").is_dir() {
+        return setting(
+            State::NotApplicable,
+            "the kernel has no sched_ext, so no scheduler of scx_loader can run",
+        )
+        .hint("use a kernel with sched_ext (Linux 6.12 or later, CONFIG_SCHED_CLASS_EXT)");
+    }
+    let Some(offer) = scx else {
+        return setting(
+            State::NotApplicable,
+            "scx_loader does not answer on the system bus",
+        )
+        .hint("install scx_loader and the scx schedulers (on NixOS: services.scx-loader.enable)");
+    };
+    if offer.schedulers.is_empty() && !offer.not_installed.is_empty() {
+        let mut found = setting(
+            State::NotApplicable,
+            "none of the schedulers scx_loader knows is installed where it looks for them",
+        )
+        .hint(
+            "install the scx schedulers in the PATH of scx_loader.service (on NixOS: \
+             services.scx-loader.schedsPackages)",
+        );
+        found.not_installed = Some(offer.not_installed);
+        return found;
+    }
+    let names: Vec<&str> = offer.schedulers.iter().map(String::as_str).collect();
+    let mut found = setting(
+        State::Applicable,
+        "scx_loader is running; it starts the sched_ext scheduler a profile names",
+    )
+    .values(&names);
+    // the modes of what is offered only
+    let mut modes = offer.modes;
+    modes.retain(|name, _| offer.schedulers.contains(name));
+    found.modes = Some(modes);
+    found.not_installed = Some(offer.not_installed);
+    found
 }
 
 fn read_trimmed(path: impl AsRef<Path>) -> Option<String> {
@@ -1247,6 +1449,9 @@ mod tests {
         hw
     }
 
+    /// The start-up remark on a machine whose kernel has no sched_ext.
+    const SCX_KERNEL_MISSING: &str = "sched_ext: not applicable on this machine: the kernel has no sched_ext, so no scheduler of scx_loader can run; use a kernel with sched_ext (Linux 6.12 or later, CONFIG_SCHED_CLASS_EXT)";
+
     const BUS_LOCK_ONLY: &str = "this processor reports bus-lock detection only, for which the kernel warns but never slows a program down";
 
     #[test]
@@ -1260,10 +1465,13 @@ mod tests {
         assert!(hw.without_effect().is_empty());
         assert_eq!(
             hw.remarks(),
-            [(
-                false,
-                format!("split_lock_mitigate: no effect on this machine, but written anyway (force_settings): {BUS_LOCK_ONLY}")
-            )]
+            [
+                (false, SCX_KERNEL_MISSING.to_string()),
+                (
+                    false,
+                    format!("split_lock_mitigate: no effect on this machine, but written anyway (force_settings): {BUS_LOCK_ONLY}")
+                )
+            ]
         );
         assert_eq!(
             hw.changes_since(&fixture("9950x3d")),
@@ -1369,11 +1577,15 @@ mod tests {
         assert_eq!(
             fixture("7950x3d-no-driver").remarks(),
             [
+                (false, SCX_KERNEL_MISSING.to_string()),
                 (false, "split_lock_mitigate: no effect on this machine: this processor reports no split-lock detection, so the kernel never slows a program down for it".to_string()),
                 (false, "x3d_mode: not applicable on this machine: kernel 6.12.10 is older than 6.13, which brought the driver amd_x3d_vcache; use kernel 6.13 or newer".to_string()),
             ]
         );
-        assert!(fixture("intel-hybrid").remarks().len() == 1);
+        // the hybrid machine lacks the X3D switch and, in its captured tree, sched_ext
+        let hybrid = fixture("intel-hybrid").remarks();
+        assert_eq!(hybrid.len(), 2, "{hybrid:?}");
+        assert_eq!(hybrid[0].1, SCX_KERNEL_MISSING);
     }
 
     #[test]
@@ -1405,5 +1617,199 @@ mod tests {
         // everything fits: nothing to say either
         used.remove(SPLIT_LOCK);
         assert!(fixture("9950x3d").notes(&used).is_empty());
+    }
+
+    fn scx_offer() -> ScxOffer {
+        let modes = |list: &[&str]| list.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        ScxOffer {
+            schedulers: vec![
+                "scx_bpfland".to_string(),
+                "scx_lavd".to_string(),
+                "scx_rusty".to_string(),
+            ],
+            modes: [
+                (
+                    "scx_bpfland",
+                    modes(&["auto", "gaming", "powersave", "lowlatency", "server"]),
+                ),
+                ("scx_lavd", modes(&["auto", "gaming"])),
+                ("scx_rusty", modes(&["auto"])),
+            ]
+            .into_iter()
+            .map(|(name, modes)| (name.to_string(), modes))
+            .collect(),
+            not_installed: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_scheduler_scx_loader_lists_but_cannot_find_is_not_offered() {
+        let kernel = tree(
+            "scx-missing-program",
+            &[("sys/kernel/sched_ext/state", "disabled\n")],
+        );
+        let offer = ScxOffer {
+            schedulers: vec!["scx_lavd".to_string()],
+            not_installed: vec!["scx_bpfland".to_string(), "scx_rusty".to_string()],
+            ..scx_offer()
+        };
+        let hw = detect_with(&Roots::under(kernel.path()), None, Some(offer));
+        let setting = &hw.settings[SCHED_EXT];
+        assert_eq!(setting.state, State::Applicable);
+        assert_eq!(
+            setting.values.as_deref(),
+            Some(&["scx_lavd".to_string()][..])
+        );
+        assert_eq!(
+            setting.not_installed.as_deref(),
+            Some(&["scx_bpfland".to_string(), "scx_rusty".to_string()][..])
+        );
+        let text = hw.describe();
+        assert!(text.contains("-> offers: scx_lavd\n"), "{text}");
+        assert!(
+            text.contains("-> not installed, not offered: scx_bpfland, scx_rusty"),
+            "{text}"
+        );
+        // the modes only of what is offered
+        assert!(!setting.modes.as_ref().unwrap().contains_key("scx_rusty"));
+
+        // check: the profile that names one that is not installed
+        let mut wanted = BTreeMap::new();
+        wanted.insert("scx_rusty".to_string(), vec!["game \"a\"".to_string()]);
+        assert_eq!(
+            hw.value_notes(SCHED_EXT, &wanted),
+            [
+                "note: scx_scheduler = \"scx_rusty\" (set by game \"a\") is not available here: \
+              scx_rusty is not installed where scx_loader looks for it"
+            ]
+        );
+        // forced, it is handed to scx_loader all the same: nothing to note
+        let mut forced = hw.clone();
+        forced.force(&["scx_scheduler".to_string()].into());
+        assert!(forced.value_notes(SCHED_EXT, &wanted).is_empty());
+        assert_eq!(forced.forced_settings(), [SCHED_EXT.to_string()].into());
+
+        // none of them installed: nothing to start
+        let none = ScxOffer {
+            schedulers: Vec::new(),
+            not_installed: vec!["scx_lavd".to_string()],
+            ..scx_offer()
+        };
+        let setting =
+            &detect_with(&Roots::under(kernel.path()), None, Some(none)).settings[SCHED_EXT];
+        assert_eq!(setting.state, State::NotApplicable);
+        assert_eq!(
+            setting.reason,
+            "none of the schedulers scx_loader knows is installed where it looks for them"
+        );
+        assert!(setting.hint.as_deref().unwrap().contains("schedsPackages"));
+    }
+
+    #[test]
+    fn the_sched_ext_scheduler_needs_the_kernel_and_scx_loader_and_offers_what_scx_loader_lists() {
+        let kernel = tree(
+            "scx-kernel",
+            &[("sys/kernel/sched_ext/state", "disabled\n")],
+        );
+        let bare = tree("scx-bare", &[]);
+        let scx = |dir: &TempDir, offer: Option<ScxOffer>| {
+            detect_with(&Roots::under(dir.path()), None, offer).settings[SCHED_EXT].clone()
+        };
+
+        let setting = scx(&kernel, Some(scx_offer()));
+        assert_eq!(setting.state, State::Applicable);
+        assert_eq!(setting.profile_key, "scx_scheduler");
+        assert_eq!(
+            setting.values.as_deref(),
+            Some(
+                &[
+                    "scx_bpfland".to_string(),
+                    "scx_lavd".to_string(),
+                    "scx_rusty".to_string()
+                ][..]
+            )
+        );
+        assert_eq!(
+            setting.modes.as_ref().unwrap()["scx_lavd"],
+            ["auto", "gaming"]
+        );
+        let json = serde_json::to_value(&setting).unwrap();
+        assert_eq!(json["modes"]["scx_rusty"], serde_json::json!(["auto"]));
+        assert_eq!(json["values"][1], "scx_lavd");
+
+        // no scx_loader on the bus
+        let setting = scx(&kernel, None);
+        assert_eq!(setting.state, State::NotApplicable);
+        assert!(setting.reason.contains("scx_loader"), "{}", setting.reason);
+        assert!(setting.hint.as_deref().unwrap().contains("scx_loader"));
+        assert_eq!(setting.values.as_deref(), Some(&[][..]));
+        // a kernel without sched_ext: scx_loader would have nothing to start a scheduler on
+        for offer in [Some(scx_offer()), None] {
+            let setting = scx(&bare, offer);
+            assert_eq!(setting.state, State::NotApplicable);
+            assert!(setting.reason.contains("sched_ext"), "{}", setting.reason);
+            assert!(setting.hint.as_deref().unwrap().contains("6.12"));
+        }
+        // the other settings are not touched by it
+        assert_eq!(detect(&Roots::under(kernel.path()), None).settings.len(), 4);
+
+        let text = detect_with(&Roots::under(kernel.path()), None, Some(scx_offer())).describe();
+        assert!(
+            text.contains("-> offers: scx_bpfland, scx_lavd, scx_rusty"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "-> modes with arguments of their own: scx_bpfland: gaming, powersave, \
+                 lowlatency, server; scx_lavd: gaming"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn check_notes_a_scheduler_scx_loader_does_not_list_and_a_mode_without_arguments() {
+        let kernel = tree("scx-notes", &[("sys/kernel/sched_ext/state", "disabled\n")]);
+        let hw = detect_with(&Roots::under(kernel.path()), None, Some(scx_offer()));
+        let who = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let mut wanted = BTreeMap::new();
+        wanted.insert("scx_lavd".to_string(), who(&["[default]"]));
+        wanted.insert("scx_cake".to_string(), who(&["game \"a\""]));
+        assert_eq!(
+            hw.value_notes(SCHED_EXT, &wanted),
+            ["note: scx_scheduler = \"scx_cake\" (set by game \"a\") is skipped on this machine, \
+              which offers only scx_bpfland, scx_lavd, scx_rusty: scx_loader is running; it \
+              starts the sched_ext scheduler a profile names"]
+        );
+
+        let mut modes = BTreeMap::new();
+        modes.insert(
+            ("scx_lavd".to_string(), "gaming".to_string()),
+            who(&["[default]"]),
+        );
+        modes.insert(
+            ("scx_rusty".to_string(), "gaming".to_string()),
+            who(&["game \"b\""]),
+        );
+        modes.insert(
+            ("scx_rusty".to_string(), "auto".to_string()),
+            who(&["game \"c\""]),
+        );
+        // a scheduler that is not offered has its note above
+        modes.insert(
+            ("scx_cake".to_string(), "server".to_string()),
+            who(&["game \"a\""]),
+        );
+        assert_eq!(
+            hw.mode_notes(&modes),
+            ["note: scx_mode = \"gaming\" with scx_scheduler = \"scx_rusty\" (set by game \"b\") \
+              is set, but scx_loader has no arguments of its own for that mode: scx_rusty runs \
+              with its own defaults, as in auto"]
+        );
+        // where the setting is not there, `notes` says so; nothing about modes
+        let bare = tree("scx-notes-bare", &[]);
+        assert!(detect(&Roots::under(bare.path()), None)
+            .mode_notes(&modes)
+            .is_empty());
     }
 }

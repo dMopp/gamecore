@@ -1,0 +1,3 @@
+NAME=NixOS
+ID=nixos
+PRETTY_NAME="NixOS 26.05"

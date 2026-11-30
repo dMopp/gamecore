@@ -7,15 +7,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
-use crate::config::{is_appid, Config, Entry, EntryError, GameProfile, ProfileSet, VERSION};
-use crate::daemon::{Daemon, Event, GameModeStatus};
+use crate::config::{self, is_appid, Config, Entry, EntryError, GameProfile, ProfileSet, VERSION};
+use crate::daemon::{Daemon, Event, GameModeStatus, Waiting};
 use crate::hardware::Hardware;
 use crate::knobs::{self, Knob};
 use crate::profile::{self, Layer, Origin, Profile, RegexProfile, Source, Target, Why};
 use crate::scanner::{self, Proc};
 use crate::socket::{ErrorKind, Peer, RpcError, Server};
 use crate::store::Store;
-use crate::{log, user};
+use crate::{free, log, user};
 
 /// Version of the protocol, as `hello` reports it.
 pub const PROTOCOL: u32 = 2;
@@ -166,12 +166,22 @@ fn settings_json(layer: &Layer, object: &mut Map<String, Value>) {
     if let Some(profile) = layer.power_profile {
         object.insert("power_profile".to_string(), json!(profile));
     }
+    if let Some(scheduler) = &layer.scx_scheduler {
+        object.insert("scx_scheduler".to_string(), json!(scheduler));
+    }
+    if let Some(mode) = layer.scx_mode {
+        object.insert("scx_mode".to_string(), json!(mode));
+    }
     if let Some(start) = &layer.start {
         object.insert("start".to_string(), json!(start));
     }
     if let Some(stop) = &layer.stop {
         object.insert("stop".to_string(), json!(stop));
     }
+    // outside the declarative file a choice among its values (`config::unchosen`)
+    object.extend(free::by_kind(&layer.free, |value| {
+        json!(value.as_deref().unwrap_or(free::KEEP))
+    }));
 }
 
 fn general_json(layer: &Layer, source: Source, shadowed: bool) -> Value {
@@ -299,13 +309,44 @@ fn state_entry_json(config: &Config, reference: &Reference) -> Value {
 }
 
 fn profile_json(profile: &Profile) -> Value {
-    json!({
+    let mut value = json!({
         "x3d_mode": profile.x3d_mode,
         "disable_split_lock": profile.disable_split_lock,
         "power_profile": profile.power_profile,
+        "scx_scheduler": profile.scx_scheduler,
+        "scx_mode": profile.scx_mode,
         "start": profile.start,
         "stop": profile.stop,
-    })
+    });
+    if let Some(object) = value.as_object_mut() {
+        object.extend(free::by_kind(&profile.free, |value| json!(value)));
+    }
+    value
+}
+
+/// Per free setting of the declarative file: its kind, the values a profile of the second
+/// layer may choose besides "keep", what GameCore says about it, and the configuration's own
+/// description.
+fn free_json(config: &Config) -> Value {
+    config
+        .declared
+        .free_choices()
+        .into_iter()
+        .map(|(name, values)| {
+            let explained = free::explain(&name);
+            let kind = free::Kind::of(&name).map_or("", free::Kind::table);
+            let entry = json!({
+                "kind": kind,
+                "values": values,
+                "about": explained.about,
+                "sources": explained.sources,
+                "docs": explained.docs,
+                "description": config.descriptions.get(&name),
+            });
+            (name, entry)
+        })
+        .collect::<Map<String, Value>>()
+        .into()
 }
 
 /// The answer of `profiles.effective`.
@@ -330,7 +371,15 @@ fn effective_json(profile: &Profile, why: &Why, recognised: bool, running: bool)
 /// The value of every setting, None where the machine lacks it (`knobs::read_all`).
 type Values = Vec<(String, Option<String>)>;
 /// Per setting what GameCore wrote, what it will restore, and a wanted value it passed over.
-type Held = BTreeMap<String, (Option<String>, Option<String>, Option<knobs::Skipped>)>;
+type Held = BTreeMap<
+    String,
+    (
+        Option<String>,
+        Option<String>,
+        Option<knobs::Skipped>,
+        Vec<Waiting>,
+    ),
+>;
 
 /// What the methods work on: the daemon, its files and the machine as it sees it.
 pub struct Context<'a> {
@@ -471,6 +520,10 @@ impl Service {
         for (name, value) in self.current.iter().flat_map(|(_, values)| values) {
             status.settings.entry(name.clone()).or_default().current = value.clone();
         }
+        // free settings come and go with the configuration; each is one small file to read
+        for (name, value) in cx.daemon.read_free() {
+            status.settings.entry(name).or_default().current = value;
+        }
         let mut value = crate::status_value(&status, cx.hardware);
         if value.get("forced").is_none() {
             value["forced"] = json!([]);
@@ -523,6 +576,7 @@ impl Service {
             "profiles": profiles,
             "regex_order": regex_order(config),
             "templates": templates_json(),
+            "free": free_json(config),
         })
     }
 
@@ -988,6 +1042,16 @@ impl Service {
         let replaces = replaces.as_ref().map(Reference::from_json).transpose()?;
 
         let config = cx.daemon.config();
+        // free settings: a choice among what the declarative file offers, nothing else
+        let choices = config.declared.free_choices();
+        let layer = match &entry {
+            Entry::General(layer) => layer,
+            Entry::Regex(rule) => &rule.layer,
+            Entry::Game(_, game) => &game.layer,
+        };
+        if let Some(why) = config::unchosen(layer, &choices).into_iter().next() {
+            return error(ErrorKind::InvalidProfile, why);
+        }
         let mut state = config.state.clone();
         let (reference, created) = put(&mut state, entry, replaces.as_ref())?;
         let overrides = reference.is_in(&config.declared);
@@ -1160,6 +1224,9 @@ impl Service {
         let document = crate::config::Document::parse(&text)
             .map_err(|reason| RpcError::new(ErrorKind::InvalidProfile, reason))?;
         let imported = document.profiles;
+        imported
+            .only_choices(&cx.daemon.config().declared.free_choices())
+            .map_err(|reason| RpcError::new(ErrorKind::InvalidProfile, reason))?;
 
         let before = &cx.daemon.config().state;
         let (mut added, mut replaced) = (Vec::new(), Vec::new());
@@ -1245,6 +1312,7 @@ impl Service {
                     setting.set.clone(),
                     setting.restore.clone(),
                     setting.skipped.clone(),
+                    setting.waiting.clone(),
                 );
                 (name.clone(), held)
             })
@@ -1252,10 +1320,13 @@ impl Service {
         if let Some(before) = &self.settings {
             for (name, held) in &now {
                 if before.get(name) != Some(held) {
-                    let (set, restore, skipped) = held;
+                    let (set, restore, skipped, waiting) = held;
                     let mut data = json!({"name": name, "set": set, "restore": restore});
                     if let Some(skipped) = skipped {
                         data["skipped"] = json!(skipped);
+                    }
+                    if !waiting.is_empty() {
+                        data["waiting"] = json!(waiting);
                     }
                     server.publish("setting_changed", data);
                 }
@@ -1328,6 +1399,7 @@ mod tests {
             fs::create_dir_all(&sys).unwrap();
             fs::write(sys.join("x3d"), "frequency\n").unwrap();
             fs::write(sys.join("power"), "balanced").unwrap();
+            fs::write(sys.join("sched"), "none").unwrap();
             let config = dir.path().join("config.toml");
             fs::write(&config, declared).unwrap();
             let mut store = Store::new(Some(config.to_str().unwrap().to_string()), dir.path());
@@ -1342,11 +1414,26 @@ mod tests {
                 vec![
                     (knobs::X3D_MODE.to_string(), Box::new(file)),
                     (knobs::POWER_PROFILE.to_string(), Box::new(power)),
+                    (
+                        knobs::SCHED_EXT.to_string(),
+                        Box::new(FileKnob::file(sys.join("sched"))),
+                    ),
                 ]
             };
+            // free settings below `free/`, never this machine's
+            let free = dir.path().join("free");
+            fs::create_dir_all(free.join("sys/kernel/mm/transparent_hugepage")).unwrap();
+            fs::create_dir_all(free.join("proc/sys/vm")).unwrap();
+            let thp = free.join("sys/kernel/mm/transparent_hugepage/enabled");
+            fs::write(thp, "always [madvise] never\n").unwrap();
+            fs::write(free.join("proc/sys/vm/compaction_proactiveness"), "20\n").unwrap();
+            let tuner = Tuner::new(knob(), None, false).with_free_knobs(Box::new(move |name| {
+                let knob = crate::free::knob_under(name, &Roots::under(&free))?;
+                Some(Box::new(knob) as Box<dyn Knob>)
+            }));
             let mut daemon = Daemon::new(
                 store.load().unwrap(),
-                Tuner::new(knob(), None, false),
+                tuner,
                 dir.path().join("proc"),
                 None,
                 false,
@@ -1640,7 +1727,7 @@ mod tests {
         f.ok(&admin, "profiles.set", json!({ "profile": launchers }));
         // nor with the right pattern under another target, or without ignore
         let steam = json!({"kind": "regex", "name": "wine-steam",
-                           "pattern": "^[a-z]:\\\\.*\\\\steamapps\\\\common\\\\", "priority": 100,
+                           "pattern": "^[a-z]:\\\\(.*\\\\)?steamapps\\\\common\\\\", "priority": 100,
                            "ignore": true});
         f.ok(&admin, "profiles.set", json!({ "profile": steam }));
         let list = f.ok(&admin, "profiles.list", json!({}));
@@ -1720,6 +1807,116 @@ mod tests {
         let again = f.ok(&admin, "profiles.set", json!({ "profile": mine }));
         assert_eq!(again["created"], false);
         assert_eq!(again["profile"], list["profiles"][5]);
+    }
+
+    #[test]
+    fn the_sched_ext_scheduler_and_its_mode_go_through_the_interface() {
+        let mut f = Fixture::new(DECLARED);
+        let admin = f.admin.clone();
+        let list = f.ok(&admin, "profiles.list", json!({}));
+        assert_eq!(list["builtin"]["scx_scheduler"], "keep");
+        assert_eq!(list["builtin"]["scx_mode"], "auto");
+        // a profile that does not set them does not list them
+        assert_eq!(list["profiles"][0].get("scx_scheduler"), None);
+
+        let own = json!({"kind": "game", "key": "a.exe"});
+        for (scheduler, mode) in [("scx_lavd", "gaming"), ("none", "auto"), ("keep", "server")] {
+            let profile = json!({"kind": "game", "key": "a.exe", "scx_scheduler": scheduler, "scx_mode": mode});
+            let set = f.ok(&admin, "profiles.set", json!({ "profile": profile }));
+            assert_eq!(set["profile"]["scx_scheduler"], scheduler);
+            assert_eq!(set["profile"]["scx_mode"], mode);
+            let effective = f.ok(&admin, "profiles.effective", json!({"key": "a.exe"}));
+            assert_eq!(effective["profile"]["scx_scheduler"], scheduler);
+            assert_eq!(effective["profile"]["scx_mode"], mode);
+            assert_eq!(effective["why"]["fields"]["scx_scheduler"], own);
+            assert_eq!(effective["why"]["fields"]["scx_mode"], own);
+        }
+        assert!(
+            f.file().contains("scx_scheduler = \"keep\""),
+            "{}",
+            f.file()
+        );
+        assert!(f.file().contains("scx_mode = \"server\""), "{}", f.file());
+
+        let revision = f.ok(&admin, "hello", json!({}))["revision"].clone();
+        for profile in [
+            json!({"kind": "game", "key": "c.exe", "scx_scheduler": "scx lavd"}),
+            json!({"kind": "game", "key": "c.exe", "scx_scheduler": ""}),
+            json!({"kind": "game", "key": "c.exe", "scx_scheduler": 1}),
+            json!({"kind": "game", "key": "c.exe", "scx_mode": "turbo"}),
+            json!({"kind": "general", "scx_mode": "Gaming"}),
+        ] {
+            for method in ["profiles.check", "profiles.set"] {
+                let error = f
+                    .call(&admin, method, json!({ "profile": profile }))
+                    .expect_err(method);
+                assert_eq!(error.kind, ErrorKind::InvalidProfile, "{profile}");
+            }
+        }
+        assert_eq!(f.ok(&admin, "hello", json!({}))["revision"], revision);
+    }
+
+    #[test]
+    fn a_waiting_sched_ext_wish_is_in_the_status_and_told_to_subscribers() {
+        use std::io::{BufRead, BufReader, Write};
+        let config = "min_uid = 0\ngrace = 0\n[default]\nx3d_mode = \"keep\"\npower_profile = \"keep\"\n\
+                      [games.\"first.exe\"]\nscx_scheduler = \"scx_lavd\"\n\
+                      [games.\"second.exe\"]\nscx_scheduler = \"scx_bpfland\"\nscx_mode = \"gaming\"\n";
+        let mut f = Fixture::new(config);
+        let user = f.user.clone();
+        let path = f.dir.path().join("gamecore.sock");
+        let mut server = Server::bind(&path).unwrap();
+        let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(30)))
+            .unwrap();
+        client
+            .write_all(b"{\"id\":1,\"method\":\"subscribe\"}\n")
+            .unwrap();
+        let mut nobody = |_: &Peer, _: &str, _: Map<String, Value>| Ok(Value::Null);
+        for _ in 0..5 {
+            server.serve(Duration::from_millis(5), &mut nobody);
+        }
+        let settings_told = |client: &std::os::unix::net::UnixStream| -> Vec<Value> {
+            let mut found = Vec::new();
+            let mut reader = BufReader::new(client);
+            let mut line = String::new();
+            while matches!(reader.read_line(&mut line), Ok(count) if count > 0) {
+                let message: Value = serde_json::from_str(&line).unwrap();
+                line.clear();
+                let params = &message["params"];
+                if message["method"] == "event" && params["event"] == "setting_changed" {
+                    found.push(params["data"].clone());
+                }
+            }
+            found
+        };
+        f.daemon.tick(Instant::now());
+        f.service.after_scan(&mut f.daemon, &mut server);
+
+        f.game(10, &[r"C:\first.exe"]);
+        f.daemon.tick(Instant::now());
+        f.service.after_scan(&mut f.daemon, &mut server);
+        assert_eq!(
+            settings_told(&client),
+            [json!({"name": "sched_ext", "set": "scx_lavd/auto", "restore": "none"})]
+        );
+        // only the waiting wish is new: that alone is worth an event
+        f.game(11, &[r"C:\second.exe"]);
+        f.daemon.tick(Instant::now());
+        f.service.after_scan(&mut f.daemon, &mut server);
+        let waiting =
+            json!([{"key": "second.exe", "name": "second.exe", "value": "scx_bpfland/gaming"}]);
+        assert_eq!(
+            settings_told(&client),
+            [
+                json!({"name": "sched_ext", "set": "scx_lavd/auto", "restore": "none", "waiting": waiting})
+            ]
+        );
+        let status = f.ok(&user, "status", json!({}));
+        assert_eq!(status["settings"]["sched_ext"]["waiting"], waiting);
+        assert_eq!(status["settings"]["sched_ext"]["current"], "scx_lavd/auto");
+        assert_eq!(status["settings"]["x3d_mode"].get("waiting"), None);
     }
 
     #[test]
@@ -2586,6 +2783,200 @@ mod tests {
         assert_eq!(evil["total"], 1);
     }
 
+    const FREE: &str = r#"
+        grace = 0
+        min_uid = 0
+        [default.sysctl]
+        "vm.compaction_proactiveness" = 0
+        [games."Wow.exe"]
+        name = "World of Warcraft"
+        [games."Wow.exe".sysfs]
+        "/sys/kernel/mm/transparent_hugepage/enabled" = "always"
+    "#;
+    const THP: &str = "/sys/kernel/mm/transparent_hugepage/enabled";
+
+    #[test]
+    fn free_settings_are_shown_with_their_choices_and_what_they_are_for() {
+        let declared = format!(
+            "{FREE}\n[descriptions]\n\"vm.compaction_proactiveness\" = \"Off while playing\"\n\
+             [games.\"other.exe\".sysctl]\n\"vm.compaction_proactiveness\" = 10"
+        );
+        let mut f = Fixture::new(&declared);
+        let user = f.user.clone();
+        let list = f.ok(&user, "profiles.list", json!({}));
+        let profiles = list["profiles"].as_array().unwrap();
+        assert_eq!(
+            profiles[0]["sysctl"],
+            json!({"vm.compaction_proactiveness": "0"})
+        );
+        let wow = profiles.iter().find(|p| p["key"] == "wow.exe").unwrap();
+        assert_eq!(wow["sysfs"], json!({THP: "always"}));
+        assert!(profiles[0].get("sysfs").is_none());
+        let compaction = &list["free"]["vm.compaction_proactiveness"];
+        assert_eq!(compaction["kind"], "sysctl");
+        assert_eq!(compaction["values"], json!(["0", "10"]));
+        assert_eq!(compaction["description"], "Off while playing");
+        assert!(compaction["about"]
+            .as_str()
+            .unwrap()
+            .starts_with("How eagerly"));
+        assert_eq!(
+            compaction["docs"],
+            "https://docs.kernel.org/admin-guide/sysctl/vm.html#compaction-proactiveness"
+        );
+        let thp = &list["free"][THP];
+        assert_eq!(
+            (
+                &thp["kind"],
+                &thp["values"],
+                &thp["docs"],
+                &thp["description"]
+            ),
+            (
+                &json!("sysfs"),
+                &json!(["always"]),
+                &Value::Null,
+                &Value::Null
+            )
+        );
+        assert_eq!(
+            thp["sources"][0]["url"],
+            "https://docs.kernel.org/admin-guide/mm/transhuge.html#global-thp-controls"
+        );
+    }
+
+    #[test]
+    fn through_the_socket_a_free_setting_is_a_choice_among_the_declared_values() {
+        let mut f = Fixture::new(FREE);
+        let admin = f.admin.clone();
+        let refused = |f: &mut Fixture, method: &str, params: Value, wanted: &str| {
+            let error = f.call(&admin, method, params.clone()).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidProfile, "{method} {params}");
+            assert!(error.message.contains(wanted), "{}", error.message);
+            assert!(
+                error.message.contains(config::CHOICES_ONLY),
+                "{}",
+                error.message
+            );
+        };
+        // a setting the declarative file does not name: never, not even "keep"
+        for profile in [
+            json!({"kind": "game", "key": "wow.exe", "sysctl": {"vm.swappiness": "10"}}),
+            json!({"kind": "game", "key": "wow.exe", "sysctl": {"vm.swappiness": "keep"}}),
+            json!({"kind": "general", "sysfs": {"/sys/kernel/mm/ksm/run": "1"}}),
+        ] {
+            for method in ["profiles.set", "profiles.check"] {
+                refused(
+                    &mut f,
+                    method,
+                    json!({"profile": profile}),
+                    "does not name this setting",
+                );
+            }
+        }
+        // a value it does not give that setting
+        for profile in [
+            json!({"kind": "game", "key": "wow.exe", "sysfs": {THP: "never"}}),
+            json!({"kind": "regex", "name": "w", "pattern": "x", "sysctl": {"vm.compaction_proactiveness": "5"}}),
+        ] {
+            for method in ["profiles.set", "profiles.check"] {
+                refused(&mut f, method, json!({"profile": profile}), "offers");
+            }
+        }
+        for text in [
+            "[games.1.sysctl]\n\"vm.swappiness\" = 1",
+            "[default]\nsysfs = { \"/sys/kernel/mm/transparent_hugepage/enabled\" = \"never\" }",
+        ] {
+            for params in [
+                json!({"text": text}),
+                json!({"text": text, "dry_run": true}),
+                json!({"text": text, "mode": "replace"}),
+            ] {
+                refused(&mut f, "profiles.import", params, "");
+            }
+        }
+        assert_eq!(f.file(), "", "nothing was saved");
+
+        // a declared value, "keep" and leaving it out are fine, and they are saved
+        f.ok(
+            &admin,
+            "profiles.set",
+            json!({"profile": {"kind": "game", "key": "wow.exe", "name": "WoW",
+                               "sysfs": {THP: "keep"}, "sysctl": {"vm.compaction_proactiveness": "0"}}}),
+        );
+        f.ok(
+            &admin,
+            "profiles.import",
+            json!({"text": "[games.\"new.exe\".sysfs]\n\"/sys/kernel/mm/transparent_hugepage/enabled\" = \"always\""}),
+        );
+        let file = f.file();
+        assert!(file.contains("vm.compaction_proactiveness"), "{file}");
+        assert!(
+            file.contains(r#""/sys/kernel/mm/transparent_hugepage/enabled" = "keep""#),
+            "{file}"
+        );
+        let wow = f.ok(&admin, "profiles.effective", json!({"key": "wow.exe"}));
+        // the override replaces the declarative entry as a whole: "keep" stands, not "always"
+        assert!(wow["profile"].get("sysfs").is_none(), "{wow}");
+        assert_eq!(
+            wow["profile"]["sysctl"],
+            json!({"vm.compaction_proactiveness": "0"})
+        );
+        let new = f.ok(&admin, "profiles.effective", json!({"key": "new.exe"}));
+        assert_eq!(new["profile"]["sysfs"], json!({THP: "always"}));
+        // and an export carries them to a daemon whose declarative file offers the same
+        let export = f.ok(&admin, "profiles.export", json!({}));
+        let text = export["text"].as_str().unwrap();
+        assert!(text.contains("sysfs"), "{text}");
+        let mut other = Fixture::new(FREE);
+        other.ok(
+            &admin,
+            "profiles.import",
+            json!({"text": text, "mode": "replace"}),
+        );
+        assert_eq!(
+            other.daemon.config().state.games,
+            f.daemon.config().state.games
+        );
+        // ... and not to one that does not
+        let mut bare = Fixture::new("min_uid = 0");
+        let error = bare
+            .call(&admin, "profiles.import", json!({"text": text}))
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidProfile);
+    }
+
+    #[test]
+    fn the_status_shows_free_settings_with_their_current_value() {
+        let mut f = Fixture::new(FREE);
+        let user = f.user.clone();
+        f.daemon.tick(Instant::now());
+        let status = f.ok(&user, "status", json!({}));
+        assert_eq!(status["settings"][THP]["current"], "madvise");
+        assert_eq!(
+            status["settings"]["vm.compaction_proactiveness"]["current"],
+            "20"
+        );
+        assert_eq!(status["settings"][THP]["support"], Value::Null);
+
+        f.game(800, &[r"C:\Wow.exe"]);
+        f.daemon.tick(Instant::now());
+        f.service.current = None;
+        let status = f.ok(&user, "status", json!({}));
+        let thp = &status["settings"][THP];
+        assert_eq!(
+            (&thp["current"], &thp["set"], &thp["restore"]),
+            (&json!("always"), &json!("always"), &json!("madvise"))
+        );
+        assert!(
+            status["games"][0]["profile"]
+                .as_str()
+                .unwrap()
+                .contains("vm.compaction_proactiveness=0"),
+            "{status}"
+        );
+    }
+
     #[test]
     fn the_effective_profile_is_answered_for_keys_and_command_lines() {
         let mut f = Fixture::new(DECLARED);
@@ -2602,7 +2993,7 @@ mod tests {
         );
         assert_eq!(
             factorio["profile"],
-            json!({"x3d_mode": "frequency", "disable_split_lock": false, "power_profile": "keep", "start": "", "stop": ""})
+            json!({"x3d_mode": "frequency", "disable_split_lock": false, "power_profile": "keep", "scx_scheduler": "keep", "scx_mode": "auto", "start": "", "stop": ""})
         );
         assert_eq!(factorio["describe"], "x3d_mode=frequency");
         // a program nothing knows: what it would get

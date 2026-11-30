@@ -5,16 +5,16 @@
 # describe for projects whose dependencies are not packaged ("Using vendor tarballs"):
 # Source1 is made with
 #   cargo vendor --locked --versioned-dirs --sync ui/Cargo.toml vendor
-#   tar -cJf gamecore-0.1.0-alpha.1-vendor.tar.xz vendor
+#   tar -cJf gamecore-0.1.0-alpha.2-vendor.tar.xz vendor
 # so the build needs no network (mock, COPR). packaging/ci/build-rpm.sh does both steps.
 
 %bcond check 1
 
-# 0.1.0-alpha.1 upstream; the tilde makes it sort before 0.1.0
-%global upstream_version 0.1.0-alpha.1
+# 0.1.0-alpha.2 upstream; the tilde makes it sort before 0.1.0
+%global upstream_version 0.1.0-alpha.2
 
 Name:           gamecore
-Version:        0.1.0~alpha.1
+Version:        0.1.0~alpha.2
 Release:        1%{?dist}
 Summary:        Per-game system tuning: AMD X3D cache mode, split-lock mitigation, power profile
 
@@ -136,5 +136,8 @@ popd
 
 
 %changelog
+* Mon Nov 30 2026 Daniel Quolke <5166587+dMopp@users.noreply.github.com> - 0.1.0~alpha.2-1
+- Second pre-release: free settings, sched_ext through scx_loader, optimisation advice
+
 * Sun Nov 29 2026 Daniel Quolke <5166587+dMopp@users.noreply.github.com> - 0.1.0~alpha.1-1
 - First public pre-release
