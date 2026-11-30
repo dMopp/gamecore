@@ -30,7 +30,7 @@ for package in gamecore gamecore-ui; do
 done
 mkdir /tmp/debs/files
 dpkg-deb --fsys-tarfile /tmp/debs/gamecore_*.deb | tar -x -C /tmp/debs/files ./usr/share/doc/gamecore
-verify_docs /tmp/debs/files/usr/share/doc/gamecore
+verify_docs /tmp/debs/files/usr/share/doc/gamecore changelog.gz
 rm -rf /tmp/debs
 echo "== dependencies"
 dpkg-query -W -f='${Package} ${Version}\n  Depends: ${Depends}\n  Recommends: ${Recommends}\n' gamecore gamecore-ui
