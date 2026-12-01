@@ -565,6 +565,15 @@ impl Service {
             "hardware" => {
                 params.done()?;
                 cx.hardware.free = cx.daemon.free_unavailable();
+                // whether ananicy-cpp runs now, and which game profiles its rules name, for the
+                // profiles of now
+                let ananicy = crate::ananicy::find(
+                    std::path::Path::new("/proc"),
+                    std::path::Path::new("/etc"),
+                );
+                let keys: Vec<String> = cx.daemon.config().games.keys().cloned().collect();
+                cx.hardware.ananicy = ananicy.as_ref().map(crate::hardware::AnanicyInfo::of);
+                cx.hardware.ananicy_games(ananicy.as_ref(), &keys);
                 Ok(serde_json::to_value(fresh(cx.scx, cx.hardware)).unwrap_or_default())
             }
             "profiles.list" => {
@@ -578,6 +587,11 @@ impl Service {
             "profiles.export" => self.export(cx, params),
             "profiles.import" => self.import(cx, peer, params),
             "processes.list" => self.processes(cx, peer, params),
+            "games.seen" => {
+                params.done()?;
+                Ok(self.seen(cx))
+            }
+            "games.forget" => self.forget(cx, peer, params),
             "regex.test" => self.regex_test(cx, peer, params),
             #[cfg(feature = "measure")]
             "overrides.set" => self.override_set(cx, peer, params),
@@ -793,6 +807,98 @@ impl Service {
             .cloned()
             .collect();
         (visible, read.elapsed().as_millis())
+    }
+
+    /// `games.seen`: the games seen starting, newest first, and whether a game profile is in
+    /// effect for each.
+    fn seen(&self, cx: &Context) -> Value {
+        let config = cx.daemon.config();
+        let mut users: BTreeMap<u32, String> = BTreeMap::new();
+        let games: Vec<Value> = cx
+            .daemon
+            .seen()
+            .iter()
+            .map(|game| {
+                let user = users
+                    .entry(game.uid)
+                    .or_insert_with(|| {
+                        user::lookup(game.uid)
+                            .map_or_else(|| format!("uid {}", game.uid), |user| user.name)
+                    })
+                    .clone();
+                json!({
+                    "key": game.key,
+                    "kind": game.kind,
+                    "name": game.name,
+                    "by": game.by,
+                    "regex": game.regex,
+                    "first_seen": game.first_seen,
+                    "last_seen": game.last_seen,
+                    "starts": game.starts,
+                    "uid": game.uid,
+                    "user": user,
+                    "has_profile": config.games.contains_key(&game.key),
+                    "running": cx.daemon.active(&game.key).is_some(),
+                })
+            })
+            .collect();
+        json!({"limit": crate::seen::LIMIT, "games": games})
+    }
+
+    /// `games.forget`: drop games from the list of games seen starting.
+    fn forget(
+        &mut self,
+        cx: &mut Context,
+        peer: &Peer,
+        mut params: Params,
+    ) -> Result<Value, RpcError> {
+        let keys = params.take("keys");
+        params.done()?;
+        if !self.may_write(cx, peer) {
+            let group = &cx.daemon.config().write_group;
+            return error(
+                ErrorKind::PermissionDenied,
+                format!("only root and members of the group {group} may forget games"),
+            );
+        }
+        let keys: Vec<String> = match keys {
+            Some(Value::Array(keys)) if !keys.is_empty() && keys.len() <= crate::seen::LIMIT => {
+                let strings: Option<Vec<String>> = keys
+                    .into_iter()
+                    .map(|key| match key {
+                        Value::String(key) if !key.is_empty() => Some(key.to_lowercase()),
+                        _ => None,
+                    })
+                    .collect();
+                match strings {
+                    Some(strings) => strings,
+                    None => {
+                        return error(
+                            ErrorKind::InvalidParams,
+                            "'keys' must hold game keys, each a non-empty string",
+                        )
+                    }
+                }
+            }
+            Some(Value::Array(keys)) if !keys.is_empty() => {
+                return error(
+                    ErrorKind::InvalidParams,
+                    format!("'keys' may hold at most {} keys", crate::seen::LIMIT),
+                )
+            }
+            None => return error(ErrorKind::InvalidParams, "'keys' is missing"),
+            Some(_) => {
+                return error(
+                    ErrorKind::InvalidParams,
+                    "'keys' must be a non-empty list of game keys",
+                )
+            }
+        };
+        let forgotten = cx.daemon.forget_seen(&keys);
+        if !forgotten.is_empty() {
+            log::info(format!("games seen forgotten: {}", forgotten.join(", ")));
+        }
+        Ok(json!({"forgotten": forgotten}))
     }
 
     fn processes(
@@ -1841,9 +1947,14 @@ mod tests {
                 "profiles.list",
                 "profiles.export",
                 "processes.list",
+                "games.seen",
             ] {
                 f.ok(peer, method, json!({}));
             }
+            assert_eq!(
+                f.fails(peer, "games.forget", json!({"keys": ["wow.exe"]})),
+                ErrorKind::PermissionDenied
+            );
             f.ok(peer, "profiles.check", profile.clone());
             f.ok(peer, "regex.test", json!({"pattern": "a"}));
             f.ok(peer, "profiles.effective", json!({"key": "wow.exe"}));
@@ -3060,6 +3171,111 @@ mod tests {
     }
 
     #[test]
+    fn the_games_seen_starting_are_listed_and_can_be_forgotten() {
+        let mut f = Fixture::new(DECLARED);
+        let (admin, user) = (f.admin.clone(), f.owner.clone());
+        assert_eq!(f.ok(&user, "games.seen", json!({}))["games"], json!([]));
+        // a game with a profile, one only a regex profile names, and one that is ignored
+        f.game(10, &[r"C:\Games\Wow.exe", "-launcherlogin"]);
+        f.game(14, &[r"C:\Other\Hots.exe"]);
+        f.game(12, &[r"C:\Battle.net\Agent.exe"]);
+        f.game(
+            11,
+            &[
+                "reaper",
+                "SteamLaunch",
+                "AppId=427520",
+                "--",
+                "/games/factorio",
+            ],
+        );
+        // and the install scripts of a Steam game
+        f.game(
+            15,
+            &["reaper", "SteamLaunch", "AppId=9", "Install=1", "--", "x"],
+        );
+        f.daemon.tick(Instant::now());
+        let seen = f.ok(&user, "games.seen", json!({}));
+        assert_eq!(seen["limit"], 500);
+        let games = seen["games"].as_array().unwrap();
+        let keys: BTreeMap<&str, &Value> = games
+            .iter()
+            .map(|game| (game["key"].as_str().unwrap(), game))
+            .collect();
+        assert_eq!(
+            keys.keys().copied().collect::<Vec<_>>(),
+            ["427520", "hots.exe", "wow.exe"]
+        );
+        let wow = keys["wow.exe"];
+        assert_eq!(
+            (
+                &wow["kind"],
+                &wow["by"],
+                &wow["regex"],
+                &wow["has_profile"],
+                &wow["running"]
+            ),
+            (
+                &json!("program"),
+                &json!("profile"),
+                &json!("wine"),
+                &json!(true),
+                &json!(true)
+            )
+        );
+        assert_eq!((&wow["starts"], &wow["uid"]), (&json!(1), &json!(user.uid)));
+        assert_eq!(wow["first_seen"], wow["last_seen"]);
+        let hots = keys["hots.exe"];
+        assert_eq!(
+            (
+                &hots["by"],
+                &hots["regex"],
+                &hots["has_profile"],
+                &hots["name"]
+            ),
+            (
+                &json!("regex"),
+                &json!("wine"),
+                &json!(false),
+                &json!("hots.exe")
+            )
+        );
+        let factorio = keys["427520"];
+        assert_eq!(
+            (&factorio["kind"], &factorio["by"], &factorio["name"]),
+            (&json!("steam"), &json!("steam"), &json!("Factorio"))
+        );
+        // forgetting takes the privilege, and a request that makes sense
+        for bad in [
+            json!({}),
+            json!({"keys": []}),
+            json!({"keys": "wow.exe"}),
+            json!({"keys": [1]}),
+            json!({"keys": [""]}),
+            json!({"keys": ["a"], "x": 1}),
+        ] {
+            assert_eq!(
+                f.fails(&admin, "games.forget", bad),
+                ErrorKind::InvalidParams
+            );
+        }
+        let forgotten = f.ok(
+            &admin,
+            "games.forget",
+            json!({"keys": ["Hots.exe", "nothing"]}),
+        );
+        assert_eq!(forgotten, json!({"forgotten": ["hots.exe"]}));
+        let keys: Vec<Value> = f.ok(&user, "games.seen", json!({}))["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|game| game["key"].clone())
+            .collect();
+        assert_eq!(keys.len(), 2);
+        assert!(!keys.contains(&json!("hots.exe")));
+    }
+
+    #[test]
     fn processes_are_listed_with_the_profile_that_decides() {
         let mut f = Fixture::new(DECLARED);
         // `user` here is the owner of the processes, see `Fixture::owner`
@@ -3907,7 +4123,7 @@ mod tests {
 
     #[test]
     fn no_request_makes_the_daemon_panic_or_leaves_a_file_it_cannot_read() {
-        const METHODS: [&str; 15] = [
+        const METHODS: [&str; 17] = [
             "hello",
             "status",
             "hardware",
@@ -3922,6 +4138,8 @@ mod tests {
             "regex.test",
             "overrides.set",
             "overrides.clear",
+            "games.seen",
+            "games.forget",
             "nothing",
         ];
         let mut f = Fixture::new(DECLARED);
@@ -3930,7 +4148,8 @@ mod tests {
         f.daemon.tick(Instant::now());
         let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
         let (mut accepted, mut refused) = (0, 0);
-        for round in 0..4000 {
+        // as many rounds per method as before games.seen and games.forget joined the list
+        for round in 0..4600 {
             let method = dice.pick(&METHODS);
             let mut params = Map::new();
             for _ in 0..dice.roll(4) {
@@ -3940,6 +4159,7 @@ mod tests {
                     "regex.test" => dice.pick(&["pattern", "target", "limit"]),
                     "profiles.effective" => dice.pick(&["key", "pid", "argv"]),
                     "overrides.set" | "overrides.clear" => dice.pick(&["game", "settings", "ttl"]),
+                    "games.forget" => dice.pick(&["keys", "x"]),
                     _ => dice.pick(&["source", "profiles", "limit", "games_only", "x"]),
                 };
                 params.insert(key.to_string(), dice.value(3));

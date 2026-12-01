@@ -182,7 +182,45 @@ impl Ui {
             Some(running) => running.group.clone(),
             None => self.measure_group(page),
         };
-        let mut groups = self.mangohud_groups(&page.mangohud);
+        // the figures first, as on the other pages
+        let figures = adw::PreferencesGroup::new();
+        let installed = &page.mangohud.installed;
+        figures.add(&super::stat_tiles(&[
+            (
+                "MangoHud".to_string(),
+                installed
+                    .pill
+                    .as_ref()
+                    .map(|pill| pill.text.clone())
+                    .unwrap_or_else(|| installed.value.clone()),
+                "Logs the frame times".to_string(),
+            ),
+            (
+                "Game".to_string(),
+                match page.games.as_slice() {
+                    [] => "None running".to_string(),
+                    [(_, name)] => name.clone(),
+                    games => format!("{} running", games.len()),
+                },
+                "The one that is measured".to_string(),
+            ),
+            (
+                "Measuring".to_string(),
+                if page.blocked.is_some() {
+                    "Not now".to_string()
+                } else {
+                    "Ready".to_string()
+                },
+                page.blocked.clone().unwrap_or_default(),
+            ),
+            (
+                "Results".to_string(),
+                page.results.len().to_string(),
+                "Kept for you".to_string(),
+            ),
+        ]));
+        let mut groups = vec![figures];
+        groups.extend(self.mangohud_groups(&page.mangohud));
         groups.push(measure);
         groups.push(self.results_group(page, editing));
         groups

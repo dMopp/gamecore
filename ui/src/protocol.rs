@@ -699,6 +699,42 @@ impl ProfileList {
     }
 }
 
+/// `games.seen`: a game GameCore recognised once by a real start.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct SeenGame {
+    pub key: String,
+    /// "steam" (the key is an AppId) or "program".
+    pub kind: String,
+    /// Always a text: the profile's name, Steam's title, "Steam app <AppId>", or the key.
+    pub name: String,
+    /// What made it a game: "steam", "profile" (a game profile), "regex" (then `regex` names
+    /// the regex profile that won).
+    pub by: String,
+    pub regex: Option<String>,
+    /// Unix time of the first and the last start it was recognised by.
+    pub first_seen: u64,
+    pub last_seen: u64,
+    /// How often it was started.
+    pub starts: u64,
+    /// Who started it last, as processes.list names users.
+    pub user: String,
+    /// A game profile applies to its key now.
+    pub has_profile: bool,
+    /// It runs right now.
+    pub running: bool,
+}
+
+/// The answer to `games.seen`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct SeenList {
+    /// The most games the daemon keeps.
+    pub limit: u64,
+    /// The last seen first.
+    pub games: Vec<SeenGame>,
+}
+
 /// `profiles.effective`: what a game gets after merging.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]

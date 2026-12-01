@@ -28,6 +28,10 @@ RuntimeDirectory=gamecore
 RuntimeDirectoryPreserve=yes
 # /var/lib/gamecore: the profiles made in the UI, written by the daemon
 StateDirectory=gamecore
+# After every end of the daemon, a failed one included: put back what it left changed - the
+# units it paused above all - should it have died without doing so (a crash, a kill, a start
+# that fails, systemd's start limit). After a clean stop there is nothing left to do.
+ExecStopPost=/usr/local/bin/gamecore restore-leftovers
 ExecStopPost=/bin/rm -f %t/gamecore/status.json %t/gamecore/gamecore.sock
 
 # Least privilege: root, with three capabilities left

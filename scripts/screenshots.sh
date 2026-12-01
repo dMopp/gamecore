@@ -12,13 +12,38 @@
 #
 #   scripts/screenshots.sh [OUTPUT_DIR]        (default: docs/images)
 #
+# The window gets a home of its own in the sandbox: it reads no theme, no Steam pictures and
+# no settings of the user who runs the script, and writes nothing into that user's home.
+# GAMECORE_SHOT_WIDTH and GAMECORE_SHOT_HEIGHT set the size of the screen (default 1600x1000).
+#
+# The pictures in docs/window.md come from runs at 1920x1080 (GAMECORE_SHOT_WIDTH=1920
+# GAMECORE_SHOT_HEIGHT=1080): one with GAMECORE_SHOT_GAME=1 GAMECORE_SHOT_HARDWARE=628 for
+# profiles and hardware, one with
+# GAMECORE_SHOT_MOCK for editor, assistant and detected, and the overview from a run with
+# GAMECORE_SHOT_MOCK, GAMECORE_SHOT_CONFIG=scripts/screenshots/overview.toml,
+# GAMECORE_SHOT_STATUS=scripts/screenshots/overview.json and GAMECORE_SHOT_OVERVIEW=770; then
+# `oxipng -o 4 --strip safe`.
+#
+# GAMECORE_SHOT_CONFIG=FILE puts another configuration than config.example.toml in place, and
+# GAMECORE_SHOT_STATUS=FILE has the stand-in report that status (GAMECORE_MOCK_STATUS) instead
+# of a game of its own; scripts/screenshots/overview.toml and overview.json make the overview
+# in docs/images/overview.png.
+#
+# GAMECORE_SHOT_MOCK=PATH takes the window's stand-in daemon (ui/examples/mock-daemon.rs, built
+# with `cargo build --example mock-daemon` in ui/) instead of a dry run: it shows Factorio of the
+# example configuration as running and three games seen once, and the script adds pictures of
+# the profile editor, of the assistant for a new game profile and of the detected games. The
+# stand-in asks `gamecore` (GAMECORE) for the status and the hardware, which here is the daemon
+# in a dry run beside it; the real daemon is out of reach in the sandbox, so nothing of the
+# machine's own games or profiles shows.
+#
 # GAMECORE and GAMECORE_UI name the programs (default: gamecore and gamecore-ui from PATH).
-# Needs bwrap, sway, grim and gdbus, and the directories /etc/gamecore, /var/lib/gamecore and
+# Needs bwrap, sway, grim, gdbus and dbus-daemon, and the directories /etc/gamecore, /var/lib/gamecore and
 # /run/gamecore to exist (they do where GameCore is installed). With Nix:
 #
 #   GAMECORE=$(nix build .#gamecore --no-link --print-out-paths)/bin/gamecore \
 #   GAMECORE_UI=$(nix build .#gamecore-ui --no-link --print-out-paths)/bin/gamecore-ui \
-#   nix shell nixpkgs#bubblewrap nixpkgs#sway nixpkgs#grim -c scripts/screenshots.sh
+#   nix shell nixpkgs#bubblewrap nixpkgs#sway nixpkgs#grim nixpkgs#dbus -c scripts/screenshots.sh
 set -euo pipefail
 
 bus_name=io.github.dmopp.GameCore
@@ -38,26 +63,19 @@ if [ "${1:-}" != --inside ]; then
             exit 1
         }
     done
-    # The program is single-instance: a window that is open on the desktop would take over the
-    # start, and nothing would appear in the headless compositor.
-    if gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
-        --method org.freedesktop.DBus.NameHasOwner "$bus_name" | grep -q true; then
-        echo "a GameCore window is open; close it first" >&2
-        exit 1
-    fi
-
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
-    mkdir -p "$work/etc" "$work/state" "$work/run"
+    mkdir -p "$work/etc" "$work/state" "$work/run" "$work/home"
     mkdir -m 700 "$work/xdg"
-    cp "$repository/config.example.toml" "$work/etc/config.toml"
+    cp "${GAMECORE_SHOT_CONFIG:-$repository/config.example.toml}" "$work/etc/config.toml"
+    [ -z "${GAMECORE_SHOT_STATUS:-}" ] || cp "$GAMECORE_SHOT_STATUS" "$work/status.json"
 
     bwrap --dev-bind / / \
         --bind "$work/etc" /etc/gamecore \
         --bind "$work/state" /var/lib/gamecore \
         --bind "$work/run" /run/gamecore \
         --unshare-pid --proc /proc --die-with-parent \
-        -- "$0" --inside "$out" "$daemon" "$ui" "$work"
+        -- "$0" --inside "$out" "$daemon" "$ui" "$work" "${GAMECORE_SHOT_MOCK:-}"
     exit
 fi
 
@@ -66,6 +84,7 @@ out=$2
 daemon=$3
 ui=$4
 work=$5
+mock=${6:-}
 
 wait_for() { # wait_for SOCKET LOG
     for _ in $(seq 100); do
@@ -80,6 +99,18 @@ STATE_DIRECTORY=/var/lib/gamecore RUNTIME_DIRECTORY=/run/gamecore \
     "$daemon" run --dry-run --config /etc/gamecore/config.toml --socket "$socket" \
     >"$work/daemon.log" 2>&1 &
 wait_for "$socket" "$work/daemon.log"
+window_socket=$socket
+if [ -n "$mock" ]; then
+    window_socket=/run/gamecore/mock.sock
+    if [ -f "$work/status.json" ]; then
+        export GAMECORE_MOCK_STATUS=$work/status.json
+    else
+        export GAMECORE_MOCK_GAME='427520=Factorio'
+    fi
+    PATH=$(dirname "$daemon"):$PATH GAMECORE_MOCK_SEEN=1 \
+        "$mock" "$window_socket" /etc/gamecore/config.toml >"$work/mock.log" 2>&1 &
+    wait_for "$window_socket" "$work/mock.log"
+fi
 
 # GAMECORE_SHOT_GAME=1 adds what Wine makes of a Windows game: a process named after its .exe,
 # for which the example configuration has a game profile. (bash, because it does not mind what
@@ -91,17 +122,24 @@ if [ -n "${GAMECORE_SHOT_GAME:-}" ]; then
     sleep 5 # longer than poll_interval: the daemon has seen it
 fi
 
-# A runtime directory of its own, so that the headless compositor is not mistaken for the
-# desktop's. The session bus stays the real one: the window asks it for light or dark, and the
-# pages are switched over it.
-: "${DBUS_SESSION_BUS_ADDRESS:=unix:path=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus}"
-export DBUS_SESSION_BUS_ADDRESS
+# A runtime directory and a session bus of their own, so that the headless compositor is not
+# mistaken for the desktop's and a GameCore window open on the desktop (the program runs once
+# per session bus) does not take over the start. The pages are switched over this bus; it ends
+# with the sandbox.
 export XDG_RUNTIME_DIR=$work/xdg
+DBUS_SESSION_BUS_ADDRESS=$(dbus-daemon --session --fork --nopidfile --print-address=1)
+export DBUS_SESSION_BUS_ADDRESS
 unset WAYLAND_DISPLAY DISPLAY SWAYSOCK
+# a home of its own: no theme, pictures or settings of the user, nothing written there
+export HOME=$work/home
+export XDG_CONFIG_HOME=$HOME/.config XDG_CACHE_HOME=$HOME/.cache \
+    XDG_DATA_HOME=$HOME/.local/share XDG_STATE_HOME=$HOME/.local/state
+width=${GAMECORE_SHOT_WIDTH:-1600}
+height=${GAMECORE_SHOT_HEIGHT:-1000}
 
 cat >"$work/sway.conf" <<CONFIG
 xwayland disable
-output HEADLESS-1 mode 1000x1400
+output HEADLESS-1 mode ${width}x${height}
 default_border none
 CONFIG
 WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
@@ -109,19 +147,29 @@ WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
 wait_for "$XDG_RUNTIME_DIR/wayland-1" "$work/sway.log"
 export WAYLAND_DISPLAY=wayland-1
 
-"$ui" >"$work/ui.log" 2>&1 &
+"$ui" --socket "$window_socket" >"$work/ui.log" 2>&1 &
 sleep 4 # the first answers of the daemon are in
 
-# page NAME HEIGHT: switch to the page and keep the upper HEIGHT pixels of the picture
-page() {
+# act ACTION [PARAMETER]: what a click does, through the window's actions
+act() {
+    local parameter="[]"
+    [ $# -lt 2 ] || parameter="[<'$2'>]"
     gdbus call --session --dest "$bus_name" \
         --object-path /io/github/dmopp/GameCore/window/1 \
-        --method org.gtk.Actions.Activate page "[<'$1'>]" "{}" >/dev/null
+        --method org.gtk.Actions.Activate "$1" "$parameter" "{}" >/dev/null
     sleep 1.5
-    grim -g "0,0 1000x$2" "$out/$1.png"
+}
+# shot NAME HEIGHT: keep the upper HEIGHT pixels of the screen
+shot() {
+    grim -g "0,0 ${width}x$2" "$out/$1.png"
     echo "$out/$1.png"
 }
-page overview "${GAMECORE_SHOT_OVERVIEW:-480}"
-page profiles "${GAMECORE_SHOT_PROFILES:-1400}"
-page hardware "${GAMECORE_SHOT_HARDWARE:-1010}"
+act page overview && shot overview "${GAMECORE_SHOT_OVERVIEW:-$height}"
+act page profiles && shot profiles "${GAMECORE_SHOT_PROFILES:-$height}"
+act page hardware && shot hardware "${GAMECORE_SHOT_HARDWARE:-$height}"
+if [ -n "$mock" ]; then
+    act page profiles && act profiles-view list && shot detected "$height"
+    act profiles-view cards && act edit 'game:wow.exe#priorities' && shot editor "$height"
+    act add-game '1942280=Brotato' && act editor-next && shot assistant "$height"
+fi
 # leaving ends the sandbox, and with it the daemon, the compositor and the window

@@ -28,7 +28,7 @@ On NixOS the module writes the file, and `nixos-rebuild` checks it and reloads t
 ```nix
 # flake.nix
 inputs.gamecore = {
-  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.1.0-beta.3.tar.gz";
+  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.1.0.tar.gz";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 
@@ -73,7 +73,7 @@ packages:
 
 ```nix
 # flake.nix: without inputs.nixpkgs.follows
-inputs.gamecore.url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.1.0-beta.3.tar.gz";
+inputs.gamecore.url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.1.0.tar.gz";
 
 # configuration, next to the settings above
 services.gamecore = {
@@ -102,10 +102,10 @@ ones download it. On another architecture than x86_64-linux the packages are bui
 The packages are files attached to the [release](https://github.com/dMopp/gamecore/releases);
 `SHA256SUMS` there lists their checksums. They were built and installed in containers of each
 family ([`packaging/`](../packaging/README.md) says how, and what that does not show); see
-[Status](../README.md#status-beta) for what has run on a real machine.
+[Status](../README.md#status) for what has run on a real machine.
 
 What applies once a package is installed and the service runs, with nothing else done: every
-game Steam starts counts and gets the general profile, and so does every Windows program that
+game Steam starts counts and gets the general profile (`[default]`), and so does every Windows program that
 Wine or Proton runs outside Steam, apart from known launchers and the programs Wine runs
 itself. For that the installed `/etc/gamecore/config.toml` has the
 [Wine template](games.md#wine-and-proton-games-outside-steam) active; the rest of the file is the
@@ -116,7 +116,7 @@ example with every setting commented out.
 Two packages: `gamecore` (daemon and command line) and `gamecore-ui` (the window).
 
 ```bash
-sudo pacman -U https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore-0.1.0beta.3-1-x86_64.pkg.tar.zst https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore-ui-0.1.0beta.3-1-x86_64.pkg.tar.zst
+sudo pacman -U https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore-0.1.0-1-x86_64.pkg.tar.zst https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore-ui-0.1.0-1-x86_64.pkg.tar.zst
 sudo systemctl enable --now gamecore
 gamecore-ui                       # or "GameCore" in the application menu
 ```
@@ -145,7 +145,7 @@ sudo rm -r /var/lib/gamecore      # the profiles made in the window, if there ar
 Two packages: `gamecore` (daemon and command line) and `gamecore-ui` (the window).
 
 ```bash
-sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore-0.1.0.beta.3-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore-ui-0.1.0.beta.3-1.fc45.x86_64.rpm
+sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore-0.1.0-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore-ui-0.1.0-1.fc45.x86_64.rpm
 sudo systemctl enable --now gamecore
 gamecore-ui                       # or "GameCore" in the application menu
 ```
@@ -167,9 +167,9 @@ sudo rm -r /var/lib/gamecore      # the profiles made in the window, if there ar
 after a reboot:
 
 ```bash
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore-0.1.0.beta.3-1.fc45.x86_64.rpm
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore-ui-0.1.0.beta.3-1.fc45.x86_64.rpm
-rpm-ostree install "$PWD"/gamecore-0.1.0.beta.3-1.fc45.x86_64.rpm "$PWD"/gamecore-ui-0.1.0.beta.3-1.fc45.x86_64.rpm
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore-0.1.0-1.fc45.x86_64.rpm
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore-ui-0.1.0-1.fc45.x86_64.rpm
+rpm-ostree install "$PWD"/gamecore-0.1.0-1.fc45.x86_64.rpm "$PWD"/gamecore-ui-0.1.0-1.fc45.x86_64.rpm
 systemctl reboot
 sudo systemctl enable --now gamecore
 ```
@@ -185,9 +185,9 @@ Two packages: `gamecore` (daemon and command line) and `gamecore-ui` (the window
 Debian 13 or Ubuntu 24.04 or newer; Debian 12 has no libadwaita the window can use.
 
 ```bash
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore_0.1.0.beta.3-1_amd64.deb
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore-ui_0.1.0.beta.3-1_amd64.deb
-sudo apt install ./gamecore_0.1.0.beta.3-1_amd64.deb ./gamecore-ui_0.1.0.beta.3-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore_0.1.0-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore-ui_0.1.0-1_amd64.deb
+sudo apt install ./gamecore_0.1.0-1_amd64.deb ./gamecore-ui_0.1.0-1_amd64.deb
 systemctl status gamecore         # the package enables and starts the service
 gamecore-ui                       # or "GameCore" in the application menu
 ```
@@ -219,9 +219,12 @@ the same as the NixOS module – a test compares the two – so everything in
 - `busctl` (for the power profile) and `systemd-run` (for start/stop commands), both part of
   systemd, in the unit's `PATH`. The default `PATH` of a system unit has them.
 - `RuntimeDirectory=gamecore` with `RuntimeDirectoryPreserve=yes`, so that a game is taken over
-  when the service is stopped and started later, and `ExecStopPost=rm -f` for
-  `status.json` and `gamecore.sock` in it, so that a daemon that was killed leaves neither a
-  status behind that `gamecore status` would still show nor a socket nobody answers on.
+  when the service is stopped and started later, and two `ExecStopPost=` lines: `gamecore
+  restore-leftovers`, which puts back what a daemon that died had changed (paused units above
+  all, see [Quiet while playing](quiet.md#what-guarantees-the-units-run-again)), and
+  `rm -f` for `status.json` and `gamecore.sock` in it, so that a daemon that was killed leaves
+  neither a status behind that `gamecore status` would still show nor a socket nobody answers
+  on.
 - `StateDirectory=gamecore`: `/var/lib/gamecore`, where the daemon keeps the profiles made in
   the UI.
 - A group `wheel` for those who may change profiles through the socket besides root. Where

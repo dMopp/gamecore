@@ -118,21 +118,35 @@ fn layer() -> impl Strategy<Value = Layer> {
                 start,
                 stop,
                 free,
-            )| Layer {
-                x3d_mode,
-                disable_split_lock,
-                power_profile,
-                scx_scheduler,
-                scx_mode,
-                inhibit_idle,
-                nice,
-                cpu_weight,
-                io_priority,
-                // only a game's own profile may set it; the unit tests cover it
-                pin_cores: None,
-                start,
-                stop,
-                free,
+            )| {
+                // a table that names a scheduler does not set what the scheduler decides
+                // itself (`Layer::sched_conflict`); from another table it may come
+                let named = matches!(scx_scheduler, Some(ScxScheduler::Named(_)));
+                let (x3d_mode, nice, cpu_weight, free) = if named {
+                    let free = free
+                        .into_iter()
+                        .filter(|(name, value)| value.is_none() || !crate::schedlock::free(name))
+                        .collect();
+                    (None, None, None, free)
+                } else {
+                    (x3d_mode, nice, cpu_weight, free)
+                };
+                Layer {
+                    x3d_mode,
+                    disable_split_lock,
+                    power_profile,
+                    scx_scheduler,
+                    scx_mode,
+                    inhibit_idle,
+                    nice,
+                    cpu_weight,
+                    io_priority,
+                    // only a game's own profile may set it; the unit tests cover it
+                    pin_cores: None,
+                    start,
+                    stop,
+                    free,
+                }
             },
         )
 }

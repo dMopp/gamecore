@@ -91,6 +91,46 @@ def main_pid() -> str:
     return machine.succeed(f"systemctl show -p MainPID --value {SERVICE}").strip()
 
 
+def show(prop: str) -> str:
+    return machine.succeed(f"systemctl show -p {prop} --value {SERVICE}").strip()
+
+
+def leftovers() -> bool:
+    return machine.execute("test -e /run/gamecore/restore.json")[0] == 0
+
+
+DECLARED = ""  # the declarative file, read once the machine is up
+
+
+def break_config() -> None:
+    """A configuration the daemon cannot load, as after a botched update."""
+    machine.succeed(f"rm {CONFIG} && echo 'this is = = not toml' > {CONFIG}")
+
+
+def mend_config() -> None:
+    machine.succeed(f"rm {CONFIG} && cat > {CONFIG} <<'TOML'\n{DECLARED}\nTOML")
+
+
+def limit_starts() -> None:
+    """systemd's start limit, reached after three starts: with RestartSec=2 the default (five
+    within ten seconds) is never reached by a daemon that fails at once, it would go on
+    starting it every two seconds."""
+    machine.succeed(
+        "mkdir -p /run/systemd/system/gamecore.service.d && printf '[Unit]\\nStartLimitIntervalSec=120\\n"
+        "StartLimitBurst=3\\n' > /run/systemd/system/gamecore.service.d/limit.conf"
+        f" && systemctl daemon-reload && systemctl reset-failed {SERVICE}"
+    )
+
+
+def start_again() -> None:
+    """Back to the daemon of the test: the file it was given, no limit, started."""
+    mend_config()
+    machine.succeed(
+        "rm -rf /run/systemd/system/gamecore.service.d && systemctl daemon-reload"
+        f" && systemctl reset-failed {SERVICE} && systemctl start {SERVICE}"
+    )
+
+
 def inhibitors() -> list[str]:
     """The idle inhibitors GameCore holds, as logind lists them."""
     listed = machine.succeed("systemd-inhibit --list --no-legend --no-pager")
@@ -103,6 +143,7 @@ def held() -> bool:
 
 machine.wait_for_unit("multi-user.target")
 wait_for("daemon ready", lambda: len(lines(r"^settings now: ")) == 1, 60)
+DECLARED = machine.succeed(f"cat {CONFIG}")
 machine.succeed(f"systemctl start {SCRUB} {BUILD}")
 IDLE = ("running", "running", "stopped")
 assert units() == IDLE, units()
@@ -173,10 +214,11 @@ with subtest("restart and kill -9 while a game runs: continued, then paused agai
     assert lines(r"^taking over from the previous run, no start command: quiet\.exe")
     old = main_pid()
     machine.succeed(f"kill -9 {old}")
-    # nothing put the units back: the dead daemon left them frozen and stopped
+    # the dead daemon put nothing back; ExecStopPost (gamecore restore-leftovers) did, before
+    # systemd started the next one
     wait_for("systemd started a new daemon", lambda: main_pid() not in ("0", old), 20)
     wait_for(
-        "the new daemon continued the leftovers",
+        "the leftovers were continued, once",
         lambda: len(lines(rf"^restoring {re.escape(SCRUB)} to 'running' \(left over from a previous run\)$")) == 1
         and len(lines(rf"^restoring {re.escape(BUILD)} to 'running' \(left over from a previous run\)$")) == 1,
     )
@@ -184,6 +226,55 @@ with subtest("restart and kill -9 while a game runs: continued, then paused agai
     end_game("quiet")
     wait_for("continued", lambda: units() == IDLE, 10)
     assert machine.execute("test -e /run/gamecore/restore.json")[0] != 0, "restore.json left behind"
+
+with subtest("killed and left stopped: the units run again without a daemon"):
+    start_game("quiet")
+    wait_for("paused", lambda: units() == ("frozen", "stopped", "stopped"), 5)
+    machine.succeed(f"systemctl kill -s KILL {SERVICE} && systemctl stop {SERVICE}")
+    wait_for("the service is down", lambda: show("ActiveState") in ("inactive", "failed"), 10)
+    wait_for("continued without a daemon", lambda: units() == IDLE, 10)
+    assert not leftovers(), "restore.json left behind"
+    time.sleep(3)
+    assert show("ActiveState") in ("inactive", "failed") and units() == IDLE
+    # started again, the daemon takes the game over and pauses the units again
+    machine.succeed(f"systemctl start {SERVICE}")
+    wait_for("paused again", lambda: units() == ("frozen", "stopped", "stopped"), 10)
+    end_game("quiet")
+    wait_for("continued", lambda: units() == IDLE, 10)
+
+with subtest("crash loop up to the start limit: the units run again"):
+    start_game("quiet")
+    wait_for("paused", lambda: units() == ("frozen", "stopped", "stopped"), 5)
+    limit_starts()
+    # killed, and every new daemon fails at once: a configuration it cannot load
+    break_config()
+    restored = len(lines(rf"^restoring {re.escape(SCRUB)} to 'running'"))
+    machine.succeed(f"kill -9 {main_pid()}")
+    wait_for("systemd gave up", lambda: show("Result") == "start-limit-hit", 60)
+    assert show("ActiveState") == "failed"
+    assert units() == IDLE, units()
+    assert not leftovers(), "restore.json left behind"
+    assert len(lines(rf"^restoring {re.escape(SCRUB)} to 'running'")) == restored + 1
+    assert lines(r"/etc/gamecore/config\.toml"), journal()[-2000:]
+    start_again()
+    wait_for("the game taken over and paused again", lambda: units() == ("frozen", "stopped", "stopped"), 10)
+    end_game("quiet")
+    wait_for("continued", lambda: units() == IDLE, 10)
+
+with subtest("a configuration that no longer loads, then a restart: the units run again"):
+    start_game("quiet")
+    wait_for("paused", lambda: units() == ("frozen", "stopped", "stopped"), 5)
+    limit_starts()
+    break_config()
+    status, output = machine.execute(f"systemctl restart {SERVICE}")
+    machine.log(f"restart with a broken configuration: {status} {output}")
+    wait_for("continued", lambda: units() == IDLE, 10)
+    wait_for("systemd gave up", lambda: show("Result") == "start-limit-hit", 60)
+    assert units() == IDLE and not leftovers()
+    start_again()
+    wait_for("paused again", lambda: units() == ("frozen", "stopped", "stopped"), 10)
+    end_game("quiet")
+    wait_for("continued", lambda: units() == IDLE, 10)
 
 with subtest("oneshot: a running oneshot service cannot be frozen; said why, not touched"):
     machine.succeed(f"systemctl start --no-block {ONESHOT}")

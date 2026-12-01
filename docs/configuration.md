@@ -31,6 +31,12 @@ power_profile = "balanced"
 
 ## Three kinds of profile, one rule
 
+The window calls them *General profile*, *Regex profiles* and *Game profiles*; in this file
+they are `[default]`, `[[regex]]` tables and `[games."KEY"]` tables, on NixOS
+`services.gamecore.settings.default`, `.regex` and `.games` ([One profile, three
+names](settings.md#one-profile-three-names); which setting can be set where:
+[Where each setting is set](settings.md)).
+
 A game profile beats a regex profile, and a regex profile beats the general profile:
 **game > regex > general**. The profiles are laid over each other field by field in that
 order, and a profile only overrides the settings it sets itself. Whatever no profile sets keeps
@@ -127,7 +133,8 @@ An unknown key or value is an error (`gamecore check FILE`), not silently ignore
 
 `version` names the format of the file. A file written for a newer GameCore than the one
 reading it is refused with a message that says so; a file in an older format is migrated in
-memory when it is loaded. Version 1 is the only format so far.
+memory when it is loaded. Version 1 is the only format so far. Within 0.1.x the format stays
+compatible: a file that works with 0.1.0 works with every later 0.1 release.
 
 ## Profiles made while the daemon runs
 

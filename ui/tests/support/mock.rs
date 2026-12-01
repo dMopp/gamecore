@@ -51,6 +51,9 @@ pub struct State {
     /// Knows the priorities and cores of a game's threads (`nice`, `io_priority`,
     /// `pin_cores`); false as the daemons before that, which refuse the keys.
     pub threads: bool,
+    /// The games GameCore recognised once by a real start (`games.seen`); None: a daemon
+    /// from before that, which does not know the method.
+    pub seen: Option<Vec<Value>>,
     /// Every request that came in: method and params.
     pub calls: Vec<(String, Value)>,
     subscribers: Vec<UnixStream>,
@@ -426,6 +429,8 @@ impl State {
                 || (matches!(key, "scx_scheduler" | "scx_mode") && self.scx)
                 || (matches!(key, "nice" | "cpu_weight" | "io_priority" | "pin_cores")
                     && self.threads)
+                // the free settings and the screen blanking, as today's daemon knows them
+                || (matches!(key, "sysfs" | "sysctl" | "units" | "inhibit_idle") && self.threads)
         };
         if let Some(unknown) = object.keys().find(|key| !known(key)) {
             return refuse(2, "invalid_profile", format!("unknown key '{unknown}'"));
@@ -908,7 +913,7 @@ impl State {
                     PowerForm::Switch => 1,
                     PowerForm::Named => 2,
                 },
-                "version": "0.1.0-beta.3", "pid": std::process::id(), "started": 1764412800u64,
+                "version": "0.1.0", "pid": std::process::id(), "started": 1764412800u64,
                 "dry_run": false, "write": self.write, "write_group": "wheel", "revision": self.revision,
             })),
             "status" => Ok(self.status.clone()),
@@ -954,6 +959,43 @@ impl State {
                 )
             }
             "regex.test" => self.regex_test(params),
+            "games.seen" => match &self.seen {
+                Some(games) => Ok(json!({ "limit": 500, "games": games })),
+                None => refuse(-32601, "method_not_found", "no method games.seen"),
+            },
+            "games.forget" => {
+                let keys: Vec<String> = params
+                    .get("keys")
+                    .and_then(Value::as_array)
+                    .map(|keys| {
+                        keys.iter()
+                            .filter_map(|key| key.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if self.seen.is_none() {
+                    return refuse(-32601, "method_not_found", "no method games.forget");
+                }
+                if keys.is_empty() {
+                    return refuse(-32602, "invalid_params", "'keys' is missing or empty");
+                }
+                if !self.write {
+                    return refuse(
+                        3,
+                        "permission_denied",
+                        "forgetting needs the right to profiles",
+                    );
+                }
+                // an unknown key is simply not among the forgotten
+                let games = self.seen.as_mut().expect("checked above");
+                let forgotten: Vec<String> = keys
+                    .into_iter()
+                    .filter(|key| games.iter().any(|game| game["key"] == key.as_str()))
+                    .collect();
+                games.retain(|game| !forgotten.iter().any(|key| game["key"] == key.as_str()));
+                self.emit("profiles_changed", json!({}));
+                Ok(json!({ "forgotten": forgotten }))
+            }
             "subscribe" => {
                 if let Ok(stream) = stream.try_clone() {
                     self.subscribers.push(stream);
@@ -1054,6 +1096,7 @@ impl Mock {
             templates: true,
             scx: false,
             threads: false,
+            seen: None,
             calls: Vec::new(),
             subscribers: Vec::new(),
             connections: Vec::new(),

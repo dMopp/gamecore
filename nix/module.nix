@@ -163,9 +163,16 @@ in
         # /var/lib/gamecore, for profiles.toml: the profiles made in the UI, which the daemon
         # writes itself. It is the one place outside /run the service may write to.
         StateDirectory = "gamecore";
-        # The daemon removes its status and its socket when it exits. Should it die without
-        # doing so, neither must stay behind and stand for a daemon that is not running.
-        ExecStopPost = "${pkgs.coreutils}/bin/rm -f %t/gamecore/status.json %t/gamecore/gamecore.sock";
+        # After every end of the daemon, a failed one included: what it left changed is put
+        # back - the units it paused above all - should it have died without doing so (a
+        # crash, a kill, a start that fails, systemd's start limit); after a clean stop there
+        # is nothing left to do. Then: the daemon removes its status and its socket when it
+        # exits; should it die without doing so, neither must stay behind and stand for a
+        # daemon that is not running.
+        ExecStopPost = [
+          "${lib.getExe cfg.package} restore-leftovers"
+          "${pkgs.coreutils}/bin/rm -f %t/gamecore/status.json %t/gamecore/gamecore.sock"
+        ];
 
         # --- Least privilege -------------------------------------------------------------
         # The daemon stays root: it reads /proc/<pid>/environ of the players' processes and

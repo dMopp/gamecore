@@ -563,6 +563,52 @@ def steam_install_scripts(s: Scenario) -> None:
     end_game(witness)
     wait_restored()
 
+@scenario("c5", "Games seen starting: a real start is noted and kept across a restart; ignored programs and install scripts are not", "docs/protocol.md: games.seen")
+def games_seen(s: Scenario) -> None:
+    # a list of its own: what earlier scenarios started is not part of this one
+    machine.succeed(f"systemctl stop {SERVICE}; rm -f /var/lib/gamecore/seen.json; systemctl start {SERVICE}")
+    wait_for("service ready: 'gamecore status' without games", lambda: games() == {})
+
+    def seen() -> dict[str, dict[str, Any]]:
+        answer = json.loads(machine.succeed("gamecore seen --json"))
+        return {game["key"]: game for game in answer["games"]}
+
+    scripts, _ = start_game("steam-install", "778")
+    ignored, _ = start_game("steam", "4343")
+    game, _ = start_game("steam", "779")
+    wait_for("game '779' is listed in 'gamecore status'", lambda: "779" in (games() or {}))
+    end_game(game)
+    wait_restored()
+    found = seen()
+    s.check("779" in found, f"the game that started is not among the games seen: {found}")
+    if "779" in found:
+        entry = found["779"]
+        s.check(
+            (entry["kind"], entry["by"], entry["starts"], entry["user"], entry["has_profile"])
+            == ("steam", "steam", 1, "alice", False),
+            f"the entry of 779 says something else: {entry}",
+        )
+    s.check("778" not in found, f"the install scripts are among the games seen: {found}")
+    s.check("4343" not in found, f"the ignored program is among the games seen: {found}")
+    mode = machine.succeed("stat -c %a /var/lib/gamecore/seen.json").strip()
+    s.check(mode == "600", f"seen.json has the mode {mode}, not 600")
+
+    # a restart of the service keeps the list
+    machine.succeed(f"systemctl restart {SERVICE}")
+    wait_for("service ready after the restart", lambda: games() == {})
+    s.check("779" in seen(), f"after a restart the game is gone from the list: {seen()}")
+
+    # forgetting takes it off; 'gamecore seen' says so
+    out = machine.succeed("gamecore seen forget 779")
+    s.check("forgotten: 779" in out, f"'gamecore seen forget 779' says: {out!r}")
+    s.check("779" not in seen(), f"the game is still on the list after forgetting it: {seen()}")
+    # a user without profile rights may read the list, not change it
+    machine.succeed("su alice -c 'gamecore seen'")
+    refused = machine.execute("su bob -c 'gamecore seen forget 4343'")
+    s.check(refused[0] != 0, f"bob, who may not change profiles, could forget games: {refused}")
+    end_game(scripts)
+    end_game(ignored)
+
 # --- Restart of the service while a game is running ---------------------------------------------
 
 
@@ -649,7 +695,7 @@ def crash_commands(s: Scenario) -> None:
     s.check(counted["e_stops_before_end"] == 0, f"stop command ran {counted['e_stops_before_end']} time(s) although the game was still running")
     s.check(counted["e_stops_after_end"] == 1, f"after the game ended there are {counted['e_stops_after_end']} stop traces instead of one")
 
-@scenario("e3", "kill -9, the game ends before systemd restarts: the new daemon puts everything back")
+@scenario("e3", "kill -9, the game ends before systemd restarts: everything is put back, by ExecStopPost before the new daemon", "docs/service.md: Restarting or stopping the service while a game runs")
 def crash_game_ends(s: Scenario) -> None:
     unit, pid = start_game("exe", EXE)
     wait_applied("game.exe")
@@ -658,11 +704,9 @@ def crash_game_ends(s: Scenario) -> None:
 
     # In one go, so that the game is certainly gone before the new daemon (RestartSec=2) polls
     machine.succeed(f"kill -9 {old}; systemctl stop {unit}")
-    s.require(
-        knobs() == APPLIED,
-        f"precondition not met: right after kill -9 the knobs are at {knobs()}, "
-        f"expected were the game values left behind {APPLIED}",
-    )
+    # the dead daemon put nothing back; `gamecore restore-leftovers` (ExecStopPost=) does,
+    # before systemd starts the next one
+    wait_for("put back without a daemon", lambda: knobs() != APPLIED, 5)
     wait_for(
         "systemd has restarted the daemon",
         lambda: machine.execute(f"systemctl is-active {SERVICE}")[1].strip() == "active"
@@ -1260,7 +1304,8 @@ def advice(s: Scenario) -> None:
     tips = {tip["id"]: tip for tip in found["tips"]}
     machine.log(f"q: outcomes in the VM: { {id: tip['outcome'] for id, tip in tips.items()} }")
     expected = ["ntsync", "fd-limit", "max-map-count", "cpufreq-driver", "nvidia-modeset",
-                "resizable-bar", "competitors", "background-load", "battery", "measuring", "measured"]
+                "resizable-bar", "competitors", "ananicy", "background-load", "battery", "measuring",
+                "measured"]
     s.require(list(tips) == expected, f"tips {list(tips)} instead of {expected}")
     # the VM has no MangoHud, and alice has measured nothing
     s.check(tips["measuring"]["outcome"] == "hint", f"measuring: {tips['measuring']}")
@@ -1279,6 +1324,8 @@ def advice(s: Scenario) -> None:
     s.check(tips["max-map-count"]["outcome"] == "fine", f"max-map-count: {tips['max-map-count']}")
     # the VM has no battery
     s.check(tips["battery"]["outcome"] == "not-applicable", f"battery: {tips['battery']}")
+    # nor ananicy-cpp
+    s.check(tips["ananicy"]["outcome"] == "not-applicable", f"ananicy: {tips['ananicy']}")
 
     # hiding is the user's own: a file in their home, nothing anywhere else
     machine.succeed("su alice -c 'gamecore advice hide max-map-count'")

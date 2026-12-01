@@ -1230,7 +1230,11 @@ impl Tuner {
                 "restoring {name} to '{}' (left over from a previous run)",
                 entry.saved
             ));
-            self.write(index, &entry.saved, None);
+            // what cannot be put back now stays remembered: the next try is made by whoever
+            // looks after the settings next (`gamecore restore-leftovers`, the next daemon)
+            if !self.write(index, &entry.saved, None) {
+                self.changed.insert(name, entry);
+            }
         }
         self.persist();
         self.prune();
@@ -1311,19 +1315,22 @@ impl Tuner {
             let fits = self.knobs[index].1.fits(&current, &want);
             match entry {
                 None => {
-                    if !fits
-                        && !self.write(index, &want, Some(format!("{name}: {current} -> {want}")))
-                    {
-                        continue;
-                    }
+                    // Remembered before it is written: a daemon killed between the two must
+                    // leave the value to return to behind (`restore.json`), not a changed
+                    // setting nobody knows of. Taken back when the write fails.
+                    let message = format!("{name}: {current} -> {want}");
                     self.changed.insert(
-                        name,
+                        name.clone(),
                         Changed {
                             saved: current,
-                            set: want,
+                            set: want.clone(),
                         },
                     );
                     self.persist();
+                    if !fits && !self.write(index, &want, Some(message)) {
+                        self.changed.remove(&name);
+                        self.persist();
+                    }
                 }
                 Some(entry) => {
                     // a dry run wrote nothing: the value it "set" last is where it goes on from
@@ -1353,24 +1360,29 @@ impl Tuner {
                         self.persist();
                         continue;
                     }
-                    if (entry.set != want || drifted)
-                        && (fits
-                            || self.write(
+                    if entry.set != want || drifted {
+                        // remembered before it is written, as above; the entry from before
+                        // comes back when the write fails
+                        let follows = self.knobs[index].1.follows_drift();
+                        let mut next = entry.clone();
+                        // a unit that came to run while it was to be quiet: that is what
+                        // it goes back to
+                        if follows && !fits && current != entry.set {
+                            next.saved = current.clone();
+                        }
+                        next.set = want.clone();
+                        self.changed.insert(name.clone(), next);
+                        self.persist();
+                        if !fits
+                            && !self.write(
                                 index,
                                 &want,
                                 Some(format!("{name}: {current} -> {want}")),
-                            ))
-                    {
-                        let follows = self.knobs[index].1.follows_drift();
-                        if let Some(entry) = self.changed.get_mut(&name) {
-                            // a unit that came to run while it was to be quiet: that is
-                            // what it goes back to
-                            if follows && !fits && current != entry.set {
-                                entry.saved = current;
-                            }
-                            entry.set = want;
+                            )
+                        {
+                            self.changed.insert(name.clone(), entry);
+                            self.persist();
                         }
-                        self.persist();
                     }
                 }
             }
@@ -2064,6 +2076,56 @@ mod tests {
             fs::read_to_string(dir.path().join("mode")).unwrap(),
             "frequency"
         );
+        assert!(!dir.path().join("restore.json").exists());
+    }
+
+    /// A setting that looks into the state file whenever it is written, and remembers what it
+    /// found there: what a daemon killed in the middle of the write would leave behind.
+    struct Witness {
+        file: FileKnob,
+        state: PathBuf,
+        seen: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    }
+    impl Knob for Witness {
+        fn read(&mut self) -> Option<String> {
+            self.file.read()
+        }
+        fn write(&mut self, value: &str) -> io::Result<()> {
+            let state = fs::read_to_string(&self.state).unwrap_or_default();
+            self.seen.borrow_mut().push(state);
+            self.file.write(value)
+        }
+    }
+
+    #[test]
+    fn a_value_is_remembered_before_it_is_written() {
+        let dir = TempDir::new("write-ahead");
+        fs::write(dir.path().join("mode"), "frequency").unwrap();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let state = dir.path().join("restore.json");
+        let knob = Witness {
+            file: FileKnob::file(dir.path().join("mode")),
+            state: state.clone(),
+            seen: seen.clone(),
+        };
+        let mut tuner = Tuner::new(
+            vec![("mode".to_string(), Box::new(knob))],
+            Some(state),
+            false,
+        );
+        tuner.apply(&wanted(&[("mode", "cache")]));
+        // drift while the game runs: written again, with the entry already in place
+        fs::write(dir.path().join("mode"), "frequency").unwrap();
+        tuner.apply(&wanted(&[("mode", "cache")]));
+        let seen = seen.borrow().clone();
+        assert_eq!(seen.len(), 2);
+        for state in &seen {
+            assert!(
+                state.contains(r#""mode":{"saved":"frequency","set":"cache"}"#),
+                "{state}"
+            );
+        }
+        tuner.restore_all();
         assert!(!dir.path().join("restore.json").exists());
     }
 

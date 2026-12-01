@@ -1,0 +1,182 @@
+{
+  "games": [
+    {
+      "key": "1942280",
+      "name": "Brotato (Steam 1942280)",
+      "pids": [
+        4242
+      ],
+      "since": -2820,
+      "profile": "x3d_mode=cache, performance profile, no screen blanking, nice -5",
+      "why": {
+        "layers": [
+          {
+            "kind": "general"
+          },
+          {
+            "kind": "game",
+            "key": "1942280"
+          }
+        ],
+        "fields": {
+          "x3d_mode": {
+            "kind": "general"
+          },
+          "disable_split_lock": {
+            "kind": "builtin"
+          },
+          "power_profile": {
+            "kind": "general"
+          },
+          "scx_scheduler": {
+            "kind": "builtin"
+          },
+          "scx_mode": {
+            "kind": "builtin"
+          },
+          "inhibit_idle": {
+            "kind": "game",
+            "key": "1942280"
+          },
+          "nice": {
+            "kind": "game",
+            "key": "1942280"
+          },
+          "io_priority": {
+            "kind": "builtin"
+          },
+          "cpu_weight": {
+            "kind": "builtin"
+          },
+          "pin_cores": {
+            "kind": "builtin"
+          },
+          "start": {
+            "kind": "builtin"
+          },
+          "stop": {
+            "kind": "builtin"
+          },
+          "free": {
+            "btrfs-scrub@-.service": {
+              "kind": "general"
+            },
+            "nix-gc.service": {
+              "kind": "general"
+            }
+          }
+        }
+      },
+      "settings": {
+        "nice": {
+          "set": "-5",
+          "restore": [
+            "0"
+          ],
+          "threads": 41
+        }
+      }
+    }
+  ],
+  "settings": {
+    "x3d_mode": {
+      "current": "cache",
+      "set": "cache",
+      "restore": "frequency",
+      "support": {
+        "state": "applicable",
+        "reason": "the kernel driver amd_x3d_vcache offers the switch between cache and frequency mode",
+        "hint": null,
+        "profile_key": "x3d_mode",
+        "forced": false
+      }
+    },
+    "split_lock_mitigate": {
+      "current": "1",
+      "set": null,
+      "restore": null,
+      "support": {
+        "state": "no_effect",
+        "reason": "this processor reports bus-lock detection only, for which the kernel warns but never slows a program down",
+        "hint": null,
+        "profile_key": "disable_split_lock",
+        "forced": false
+      }
+    },
+    "power_profile": {
+      "current": "performance",
+      "set": "performance",
+      "restore": "balanced",
+      "support": {
+        "state": "applicable",
+        "reason": "power-profiles-daemon is running; its profile is switched",
+        "hint": null,
+        "profile_key": "power_profile",
+        "forced": false,
+        "values": [
+          "performance",
+          "balanced",
+          "power-saver"
+        ]
+      }
+    },
+    "sched_ext": {
+      "current": "none",
+      "set": null,
+      "restore": null,
+      "support": {
+        "state": "applicable",
+        "reason": "scx_loader is running; it starts the sched_ext scheduler a profile names",
+        "hint": null,
+        "profile_key": "scx_scheduler",
+        "forced": false,
+        "values": [
+          "scx_bpfland",
+          "scx_lavd"
+        ],
+        "modes": {
+          "scx_bpfland": [
+            "auto",
+            "gaming",
+            "powersave",
+            "lowlatency",
+            "server"
+          ],
+          "scx_lavd": [
+            "auto",
+            "gaming",
+            "powersave",
+            "lowlatency",
+            "server"
+          ]
+        }
+      }
+    },
+    "idle_inhibitor": {
+      "current": "on",
+      "set": "on",
+      "restore": "off",
+      "support": {
+        "state": "applicable",
+        "reason": "KDE Plasma honours logind's idle inhibitor",
+        "hint": null,
+        "profile_key": "inhibit_idle",
+        "forced": false
+      }
+    },
+    "btrfs-scrub@-.service": {
+      "current": "frozen",
+      "set": "frozen",
+      "restore": "running",
+      "support": null
+    },
+    "nix-gc.service": {
+      "current": "stopped",
+      "set": "stopped",
+      "restore": "running",
+      "support": null
+    }
+  },
+  "forced": [],
+  "gamemode": null
+}

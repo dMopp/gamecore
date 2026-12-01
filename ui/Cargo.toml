@@ -1,6 +1,6 @@
 [package]
 name = "gamecore-ui"
-version = "0.1.0-beta.3"
+version = "0.1.0"
 edition = "2021"
 description = "GTK4/libadwaita interface for the GameCore daemon"
 license = "MIT"
@@ -12,6 +12,9 @@ readme = "../README.md"
 # name). On by default; `--no-default-features` leaves them out.
 default = ["measure"]
 measure = []
+# A preview of the next design: an application id and a title of its own, so that it runs
+# beside the installed window (`nix run .#gamecore-ui-preview`).
+preview = []
 
 [dependencies]
 adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
@@ -20,12 +23,18 @@ async-channel = "2"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "1"
+# the window only reads TOML; writing it (`display`) is for the stand-in daemon of the tests
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 [dev-dependencies]
 # the stand-in daemon of the tests matches patterns the way the daemon does
 regex = "1"
+toml = "1"
 
 [profile.release]
 lto = true
 strip = true
+# The window's own code mostly hands work to GTK: optimised for size it is a quarter smaller
+# (3.9 -> 2.9 MB) and builds faster, while the pages take as long to build as before
+# (100 game profiles: 18-20 ms either way).
+opt-level = "s"

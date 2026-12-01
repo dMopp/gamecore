@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{is_appid, Config, Profile, X3dMode};
 use crate::knobs::{self, Tuner};
 use crate::profile::{Layer, PowerProfile, Resolved, Why};
+use crate::seen::{self, Seen, SeenGame};
 use crate::steamapps::SteamApps;
 #[cfg(feature = "measure")]
 use crate::tasks;
@@ -130,6 +131,10 @@ pub const GAMEMODE_ADVICE: [&str; 8] = [
 /// puts its values back through helper programs when its last game leaves; a game that ended
 /// without unregistering is noticed by a thread of its own, so "no game" can be reported a
 /// moment before the values are written.
+/// How often ananicy-cpp is looked for, and its rules read, while a game asks for a setting
+/// it may set as well.
+const ANANICY_LOOK: Duration = Duration::from_secs(60);
+
 const GAMEMODE_SETTLES: Duration = Duration::from_secs(10);
 
 /// GameMode came into use or went out of use with a scan.
@@ -381,11 +386,21 @@ pub struct Daemon {
     steam_ids: BTreeSet<String>,
     /// What Steam calls the apps it starts, from the players' app info caches.
     steam_apps: SteamApps,
+    /// The games seen starting (`seen.json`).
+    seen: Seen,
     tuner: Tuner,
     /// The settings of the games' own threads.
     tasks: Tasks,
     /// The CPU weight of the games' systemd units.
     weights: Weights,
+    /// A running ananicy-cpp, as last looked for, and when that was; `/etc` for its rules.
+    ananicy: Option<crate::ananicy::Ananicy>,
+    ananicy_looked: Option<Instant>,
+    etc: PathBuf,
+    /// Where `/sys` is (tests: a tree of their own), for the sched_ext scheduler that runs.
+    sys: PathBuf,
+    /// The sched_ext scheduler the kernel runs, as found at the start of the scan.
+    scx_now: Option<String>,
     proc_root: PathBuf,
     status_file: Option<PathBuf>,
     dry_run: bool,
@@ -411,6 +426,8 @@ pub struct Daemon {
     next_seq: u64,
     /// The waiting wishes already said in the log, as (game, value).
     waiting_said: BTreeSet<(String, String)>,
+    /// What was said of each game's settings held back (`held_back`), so that it is said once.
+    held_said: BTreeMap<String, BTreeMap<String, knobs::Skipped>>,
     /// Temporary overrides through the socket, by game key.
     overrides: BTreeMap<String, Override>,
 }
@@ -453,10 +470,19 @@ impl Daemon {
             steam_apps: SteamApps::new(),
             #[cfg(test)]
             steam_apps: SteamApps::none(),
+            seen: Seen::in_memory(),
             config,
             tuner,
             tasks,
             weights,
+            ananicy: None,
+            ananicy_looked: None,
+            etc: PathBuf::from("/etc"),
+            // beside /proc: /sys, and in a test the tree of its own
+            sys: proc_root
+                .parent()
+                .map_or_else(|| PathBuf::from("/sys"), |root| root.join("sys")),
+            scx_now: None,
             proc_root,
             status_file,
             dry_run,
@@ -477,6 +503,7 @@ impl Daemon {
             events: None,
             next_seq: 0,
             waiting_said: BTreeSet::new(),
+            held_said: BTreeMap::new(),
             overrides: BTreeMap::new(),
         }
     }
@@ -539,9 +566,17 @@ impl Daemon {
                 changed.then(|| Affected {
                     key: key.clone(),
                     name: game.label.clone(),
-                    before: describe(&game.profile, &self.tuner, &self.tasks, &self.weights),
-                    after: after
-                        .map(|profile| describe(&profile, &self.tuner, &self.tasks, &self.weights)),
+                    before: describe(
+                        &game.profile,
+                        &self.tuner,
+                        &self.tasks,
+                        &self.weights,
+                        &self.held(&game.profile),
+                    ),
+                    after: after.map(|profile| {
+                        let held = self.held(&profile);
+                        describe(&profile, &self.tuner, &self.tasks, &self.weights, &held)
+                    }),
                 })
             })
             .collect()
@@ -559,6 +594,21 @@ impl Daemon {
     /// What Steam calls the apps it starts.
     pub fn steam_apps(&self) -> &SteamApps {
         &self.steam_apps
+    }
+
+    /// Keep the list of games seen starting in `path`, beginning with what it holds.
+    pub fn keep_seen(&mut self, path: PathBuf) {
+        self.seen = Seen::load(path);
+    }
+
+    /// The games seen starting, newest first.
+    pub fn seen(&self) -> &[SeenGame] {
+        self.seen.games()
+    }
+
+    /// Forget these games seen starting; returns the keys that were there.
+    pub fn forget_seen(&mut self, keys: &[String]) -> Vec<String> {
+        self.seen.forget(keys)
     }
 
     /// For tests: the Steam directories of the players under `homes`.
@@ -585,6 +635,46 @@ impl Daemon {
     /// recovered before the first scan.
     pub fn set_weights(&mut self, weights: Weights) {
         self.weights = weights;
+    }
+
+    /// Where `/etc` is, for the rules of ananicy-cpp (tests).
+    #[cfg(test)]
+    pub fn set_etc(&mut self, etc: PathBuf) {
+        self.etc = etc;
+    }
+
+    /// Look for ananicy-cpp and read its rules again, once a minute while a game asks for a
+    /// setting it may set as well; it reads them only when it starts, and so does this.
+    fn look_for_ananicy(&mut self, now: Instant) {
+        let due = self
+            .ananicy_looked
+            .is_none_or(|last| now.saturating_duration_since(last) >= ANANICY_LOOK);
+        if !due {
+            return;
+        }
+        self.ananicy_looked = Some(now);
+        let found = crate::ananicy::find(&self.proc_root, &self.etc);
+        let before = self.ananicy.as_ref().map(|a| (a.pid, a.rules.len()));
+        let after = found.as_ref().map(|a| (a.pid, a.rules.len()));
+        if before != after {
+            match &found {
+                Some(ananicy) => log::info(format!(
+                    "{} is running (pid {}, {} in {}): what its rules set for a process of a \
+                     game - nice, io_priority, cpu_weight, pin_cores - GameCore leaves to it",
+                    ananicy.program,
+                    ananicy.pid,
+                    crate::ananicy::rules_text(ananicy.rules.len()),
+                    ananicy.dir.display()
+                )),
+                None if before.is_some() => log::info(
+                    "ananicy-cpp is not running any more: GameCore sets priorities and cores alone",
+                ),
+                None => {}
+            }
+        }
+        self.tasks.set_ananicy(found.clone());
+        self.weights.set_ananicy(found.clone());
+        self.ananicy = found;
     }
 
     /// The CPU sets of this machine for `pin_cores` (`Hardware::core_sets`), as found at start
@@ -639,6 +729,12 @@ impl Daemon {
         // the settings of the game's threads and of its unit: what the daemon will give them,
         // so that whoever waits for the switch can compare (pin_cores as CPUs)
         let mut refused = BTreeMap::new();
+        // what a scheduler decides itself, a scheduler ananicy-cpp would get in the way of
+        for (name, skip) in self.held(&profile) {
+            if touched.contains(&name) {
+                refused.insert(name, format!("not set here: {}", skip.reason));
+            }
+        }
         let mut own = profile.thread_wishes();
         own.extend(
             profile
@@ -785,6 +881,7 @@ impl Daemon {
                 &self.tasks,
                 &self.weights,
                 self.overrides.get(key),
+                &self.held(&game.profile),
             );
             self.note(|| Event::Changed(changed));
         }
@@ -794,6 +891,8 @@ impl Daemon {
     /// scan brings the settings to what the profiles ask for now, so only the difference is
     /// written. No start or stop command runs for that.
     pub fn set_config(&mut self, config: Config) {
+        // ananicy-cpp may have started or changed its rules since: look again at the next scan
+        self.ananicy_looked = None;
         self.names = config.process_names();
         self.steam_ids = config.steam_ids();
         self.tuner.set_free(config.free_names());
@@ -804,7 +903,19 @@ impl Daemon {
             .map(|(key, game)| self.config.resolve(key, self.regex_for(key, &game.pids)))
             .collect();
         let mut changed = Vec::new();
+        // the scheduler of the games as it was; the next scan brings it to the new profiles
+        let sched = Sched {
+            gamecore: self.scx_running(),
+            now: self.scx_now.clone(),
+            x3d: self
+                .tuner
+                .changed()
+                .get(knobs::X3D_MODE)
+                .map(|changed| changed.set.clone()),
+            ananicy: self.ananicy.as_ref(),
+        };
         for ((key, game), Resolved { profile, why }) in self.active.iter_mut().zip(resolved) {
+            let held = held_back(&profile, &sched);
             game.why = why;
             if profile != game.profile {
                 game.label = label(&profile, game.uid);
@@ -813,7 +924,7 @@ impl Daemon {
                     log::info(format!(
                         "new profile for running game {}: {}",
                         game.label,
-                        describe(&profile, &self.tuner, &self.tasks, &self.weights)
+                        describe(&profile, &self.tuner, &self.tasks, &self.weights, &held)
                     ));
                 }
                 game.profile = profile;
@@ -824,6 +935,7 @@ impl Daemon {
                         &self.tasks,
                         &self.weights,
                         self.overrides.get(key),
+                        &held,
                     ));
                 }
             }
@@ -961,8 +1073,31 @@ impl Daemon {
             if profile.ignore {
                 continue;
             }
+            let title = title(&profile, detected.uid);
+            let start = seen::Start {
+                key: key.clone(),
+                kind: if is_appid(key) {
+                    seen::Kind::Steam
+                } else {
+                    seen::Kind::Program
+                },
+                name: seen_name(&profile, title.as_deref()),
+                by: if is_appid(key) {
+                    seen::By::Steam
+                } else if self.config.games.contains_key(key) {
+                    seen::By::Profile
+                } else {
+                    seen::By::Regex
+                },
+                regex: detected
+                    .regex
+                    .and_then(|index| self.config.regex.get(index))
+                    .map(|rule| rule.name.clone()),
+                uid: detected.uid,
+                at: 0,
+            };
             let game = ActiveGame {
-                label: label(&profile, detected.uid),
+                label: label_with(&profile, title.as_deref()),
                 pids: detected.pids.clone(),
                 starts: detected
                     .pids
@@ -989,6 +1124,11 @@ impl Daemon {
                 continue;
             };
             remarks.extend(self.tuner.not_written(&game.profile.wishes()));
+            // set in the profile, not applied (`held_back`): said with the setting
+            let held = self.held(&game.profile);
+            for (name, skip) in &held {
+                remarks.insert(name.clone(), format!("not applied: {}", skip.reason));
+            }
             log::info(format!(
                 "game started: {} (pid {}): {}; profile: {}",
                 game.label,
@@ -997,9 +1137,15 @@ impl Daemon {
                 game.why.describe()
             ));
             self.run_script("start", &game);
-            let started = game_status(&game, &self.tuner, &self.tasks, &self.weights, None);
+            self.seen.started(seen::Start {
+                at: game.since,
+                ..start
+            });
+            let started = game_status(&game, &self.tuner, &self.tasks, &self.weights, None, &held);
             self.note(|| Event::Started(started));
             self.active.insert(key.clone(), game);
+            // a new game: whether ananicy-cpp runs now is asked at once, not within the minute
+            self.ananicy_looked = None;
         }
 
         let grace = self.config.grace;
@@ -1053,6 +1199,20 @@ impl Daemon {
         // So GameCore remembers what it had changed (`Tuner::step_aside`), and once GameMode
         // is out of use it takes a value GameMode wrote back for what it is (`Tuner::reclaim`).
         // GameMode may write a moment after it reports no game, hence the settling time.
+        // the scheduler that runs now, whoever started it: what it decides itself is not
+        // written, and the X3D mode is not switched under it
+        self.scx_now = scx_in_kernel(&self.sys);
+        // ananicy-cpp first: what it sets is left to it, and a scheduler it would get in the
+        // way of is not started
+        let asks_ananicy = self.active.values().any(|game| {
+            !game.profile.ignore
+                && (game.profile.scx_named().is_some()
+                    || !game.profile.thread_wishes().is_empty()
+                    || game.profile.cpu_weight.wish().is_some())
+        });
+        if asks_ananicy {
+            self.look_for_ananicy(now);
+        }
         let wanted = self.wanted();
         let threads = self.thread_wishes();
         let weights = self.game_weights();
@@ -1078,6 +1238,7 @@ impl Daemon {
             self.tasks.apply(&threads);
             self.weights.apply(&weights);
             self.say_waiting();
+            self.say_held();
         }
         self.collect_commands();
         self.save_games();
@@ -1306,10 +1467,66 @@ impl Daemon {
         let mut wishes: Vec<(&ActiveGame, String)> = self
             .active
             .values()
+            .filter(|game| scx_blocked(&game.profile, self.ananicy.as_ref()).is_none())
             .filter_map(|game| Some((game, game.profile.scx_wish()?)))
             .collect();
         wishes.sort_by_key(|(game, _)| game.seq);
         wishes
+    }
+
+    /// The sched_ext scheduler GameCore runs for the games: that of the wish that has its way.
+    fn scx_running(&self) -> Option<String> {
+        let wishes = self.scx_wishes();
+        let (game, _) = wishes.first()?;
+        game.profile.scx_named().map(str::to_string)
+    }
+
+    /// What GameCore holds back of `profile` now (`held_back`).
+    fn held(&self, profile: &Profile) -> BTreeMap<String, knobs::Skipped> {
+        held_back(profile, &self.sched())
+    }
+
+    /// What is known of the sched_ext scheduler now (`Sched`).
+    fn sched(&self) -> Sched<'_> {
+        Sched {
+            gamecore: self.scx_running(),
+            now: self.scx_now.clone(),
+            x3d: self
+                .tuner
+                .changed()
+                .get(knobs::X3D_MODE)
+                .map(|changed| changed.set.clone()),
+            ananicy: self.ananicy.as_ref(),
+        }
+    }
+
+    /// `profile` as GameCore writes it now: without what it holds back.
+    fn applied(&self, profile: &Profile) -> Profile {
+        profile.without(self.held(profile).keys())
+    }
+
+    /// Say once in the log what is held back of a game's settings, and why.
+    fn say_held(&mut self) {
+        let now: BTreeMap<String, BTreeMap<String, knobs::Skipped>> = self
+            .active
+            .iter()
+            .filter(|(_, game)| !game.profile.ignore)
+            .map(|(key, game)| (key.clone(), self.held(&game.profile)))
+            .collect();
+        for (key, held) in &now {
+            let Some(game) = self.active.get(key) else {
+                continue;
+            };
+            for (name, skip) in held {
+                if self.held_said.get(key).and_then(|said| said.get(name)) != Some(skip) {
+                    log::info(format!(
+                        "{name}: '{}' for {} is not set: {}",
+                        skip.value, game.label, skip.reason
+                    ));
+                }
+            }
+        }
+        self.held_said = now;
     }
 
     /// The games whose sched_ext wish waits for the game that has its way.
@@ -1371,7 +1588,7 @@ impl Daemon {
                 label: game.label.clone(),
                 pids: game.pids.clone(),
                 // an override has the last word on what it names
-                wishes: self.with_override(key, game).thread_wishes(),
+                wishes: self.applied(&self.with_override(key, game)).thread_wishes(),
             })
             .collect()
     }
@@ -1391,7 +1608,10 @@ impl Daemon {
                 key: key.clone(),
                 label: game.label.clone(),
                 pids: game.pids.clone(),
-                wish: self.with_override(key, game).cpu_weight.wish(),
+                wish: self
+                    .applied(&self.with_override(key, game))
+                    .cpu_weight
+                    .wish(),
             })
             .collect()
     }
@@ -1411,7 +1631,13 @@ impl Daemon {
     /// oldest one does ([`Daemon::scx_wishes`]).
     fn wanted(&self) -> BTreeMap<String, String> {
         let mut wanted = BTreeMap::new();
-        let profiles = || self.active.values().map(|game| &game.profile);
+        // what a sched_ext scheduler decides itself is not written (`held_back`)
+        let applied: Vec<Profile> = self
+            .active
+            .values()
+            .map(|game| self.applied(&game.profile))
+            .collect();
+        let profiles = || applied.iter();
         let x3d = if profiles().any(|p| p.x3d_mode == X3dMode::Cache) {
             X3dMode::Cache
         } else if profiles().any(|p| p.x3d_mode == X3dMode::Frequency) {
@@ -1441,7 +1667,7 @@ impl Daemon {
         by_age.sort_by_key(|game| game.seq);
         for game in by_age.into_iter().filter(|game| !game.profile.ignore) {
             // names that lead to one file are one setting: the oldest game has its way
-            for (name, value) in &game.profile.free {
+            for (name, value) in &self.applied(&game.profile).free {
                 wanted
                     .entry(self.tuner.key(name).to_string())
                     .or_insert_with(|| value.clone());
@@ -1453,7 +1679,9 @@ impl Daemon {
             let Some(game) = self.active.get(key).filter(|game| !game.profile.ignore) else {
                 continue;
             };
-            let wishes = self.tuner.keyed(game.profile.with(&held.layer).wishes());
+            let wishes = self
+                .tuner
+                .keyed(self.applied(&game.profile.with(&held.layer)).wishes());
             for name in held.layer.settings() {
                 let name = self.tuner.key(&name).to_string();
                 match wishes.get(&name) {
@@ -1461,6 +1689,15 @@ impl Daemon {
                     None => wanted.remove(&name),
                 };
             }
+        }
+        // While a scheduler runs the X3D mode stays as it is: as GameCore set it before the
+        // scheduler started, or untouched. So at the end the scheduler goes back first, and the
+        // mode with the next scan.
+        if self.scx_now.is_some() {
+            match self.tuner.changed().get(knobs::X3D_MODE) {
+                Some(changed) => wanted.insert(knobs::X3D_MODE.to_string(), changed.set.clone()),
+                None => wanted.remove(knobs::X3D_MODE),
+            };
         }
         wanted
     }
@@ -1480,8 +1717,8 @@ impl Daemon {
             .map(|(_, game)| game)
             .collect();
         others.sort_by_key(|game| game.seq);
-        let wishes = |game: &ActiveGame| self.tuner.keyed(game.profile.wishes());
-        game.profile
+        let wishes = |game: &ActiveGame| self.tuner.keyed(self.applied(&game.profile).wishes());
+        self.applied(&game.profile)
             .wishes()
             .into_iter()
             .filter(|(name, _)| name != knobs::SCHED_EXT)
@@ -1589,6 +1826,7 @@ impl Daemon {
                     &self.tasks,
                     &self.weights,
                     self.overrides.get(key),
+                    &self.held(&game.profile),
                 )
             })
             .collect();
@@ -1640,7 +1878,100 @@ impl Daemon {
 }
 
 /// A profile in words, a setting that is not written on this machine marked with why.
-fn describe(profile: &Profile, tuner: &Tuner, tasks: &Tasks, weights: &Weights) -> String {
+/// Why a sched_ext scheduler the profile names is not started: ananicy-cpp runs, and its rules
+/// set what the scheduler reads (`schedlock::blocked_by`). None: nothing keeps it.
+fn scx_blocked(profile: &Profile, ananicy: Option<&crate::ananicy::Ananicy>) -> Option<String> {
+    let scheduler = profile.scx_named()?;
+    let ananicy = ananicy?;
+    crate::schedlock::blocked_by(scheduler, &ananicy.program, &ananicy.sets)
+}
+
+/// What GameCore knows of the sched_ext scheduler at a scan, for what it holds back.
+struct Sched<'a> {
+    /// The scheduler GameCore runs for the games: that of the wish that has its way.
+    gamecore: Option<String>,
+    /// The scheduler the kernel runs now (`/sys/kernel/sched_ext`), whoever started it.
+    now: Option<String>,
+    /// The X3D mode GameCore holds, where it changed it.
+    x3d: Option<String>,
+    ananicy: Option<&'a crate::ananicy::Ananicy>,
+}
+
+/// What GameCore holds back of a game's profile, by setting: the value the profile asks for,
+/// and why it is not written.
+///
+/// * What a sched_ext scheduler decides itself (`schedlock`): that of the scheduler the profile
+///   names, else that of the scheduler GameCore runs for another game - there is one for all -,
+///   else that of a scheduler that runs without GameCore.
+/// * Another X3D mode than the one GameCore holds, while a scheduler runs: the mode is set
+///   before a scheduler starts and kept while it runs.
+/// * The scheduler the profile names, while ananicy-cpp's rules set what it reads.
+fn held_back(profile: &Profile, sched: &Sched) -> BTreeMap<String, knobs::Skipped> {
+    let mut held = BTreeMap::new();
+    if profile.ignore {
+        return held;
+    }
+    let mut values = profile.wishes();
+    values.extend(profile.thread_wishes());
+    values.extend(
+        profile
+            .cpu_weight
+            .wish()
+            .map(|w| (CPU_WEIGHT.to_string(), w)),
+    );
+    let locks = match (
+        profile.scx_named().or(sched.gamecore.as_deref()),
+        &sched.now,
+    ) {
+        (Some(scheduler), _) => profile.locked_by(scheduler),
+        (None, Some(running)) => profile.locked_by_running(running),
+        (None, None) => BTreeMap::new(),
+    };
+    for (name, reason) in locks {
+        let value = values.get(&name).cloned().unwrap_or_default();
+        held.insert(name, knobs::Skipped { value, reason });
+    }
+    if let (Some(mode), Some(running)) = (profile.x3d_mode.sysfs(), &sched.now) {
+        if sched.x3d.as_deref() != Some(mode) {
+            let ours = sched.gamecore.as_deref() == Some(running.as_str());
+            held.insert(
+                knobs::X3D_MODE.to_string(),
+                knobs::Skipped {
+                    value: mode.to_string(),
+                    reason: crate::schedlock::x3d_reason(running, ours),
+                },
+            );
+        }
+    }
+    if let Some(reason) = scx_blocked(profile, sched.ananicy) {
+        let value = profile.scx_wish().unwrap_or_default();
+        held.insert(
+            knobs::SCHED_EXT.to_string(),
+            knobs::Skipped { value, reason },
+        );
+    }
+    held
+}
+
+/// The sched_ext scheduler the kernel runs now, below `sys` (`/sys`): None while none is
+/// loaded or the kernel has no sched_ext.
+fn scx_in_kernel(sys: &Path) -> Option<String> {
+    let dir = sys.join("kernel/sched_ext");
+    let state = fs::read_to_string(dir.join("state")).ok()?;
+    if state.trim() != "enabled" {
+        return None;
+    }
+    let ops = fs::read_to_string(dir.join("root/ops")).ok()?;
+    (!ops.trim().is_empty()).then(|| crate::schedlock::of_ops(&ops))
+}
+
+fn describe(
+    profile: &Profile,
+    tuner: &Tuner,
+    tasks: &Tasks,
+    weights: &Weights,
+    held: &BTreeMap<String, knobs::Skipped>,
+) -> String {
     let mut not_written = tuner.not_written(&profile.wishes());
     not_written.extend(tasks.not_written(&profile.thread_wishes()));
     let weight = profile
@@ -1648,6 +1979,25 @@ fn describe(profile: &Profile, tuner: &Tuner, tasks: &Tasks, weights: &Weights) 
         .wish()
         .map(|value| (CPU_WEIGHT.to_string(), value));
     not_written.extend(weights.not_written(&weight.into_iter().collect()));
+    // what this game's processes do not get here (ananicy-cpp has it, its cores are missing)
+    let mut own = tasks.status(&profile.key);
+    own.extend(
+        weights
+            .status(&profile.key)
+            .map(|weight| (CPU_WEIGHT.to_string(), weight)),
+    );
+    for (name, setting) in own {
+        if let Some(skipped) = setting.skipped {
+            not_written
+                .entry(name)
+                .or_insert(format!("not set here: {}", skipped.reason));
+        }
+    }
+    // set in the profile, not applied: what a scheduler decides itself, a scheduler that
+    // ananicy-cpp would get in the way of
+    for (name, skip) in held {
+        not_written.insert(name.clone(), format!("not applied: {}", skip.reason));
+    }
     profile.describe_here(&not_written)
 }
 
@@ -1658,17 +2008,28 @@ fn game_status(
     tasks: &Tasks,
     weights: &Weights,
     temporary: Option<&Override>,
+    held: &BTreeMap<String, knobs::Skipped>,
 ) -> GameStatus {
     let mut settings = tasks.status(&game.profile.key);
     if let Some(weight) = weights.status(&game.profile.key) {
         settings.insert(CPU_WEIGHT.to_string(), weight);
+    }
+    // a setting held back is in the status with why, also one that is no thread's or unit's
+    for (name, skip) in held {
+        settings.insert(
+            name.clone(),
+            GameSetting {
+                skipped: Some(skip.clone()),
+                ..GameSetting::default()
+            },
+        );
     }
     GameStatus {
         key: game.profile.key.clone(),
         name: game.label.clone(),
         pids: game.pids.clone(),
         since: game.since,
-        profile: describe(&game.profile, tuner, tasks, weights),
+        profile: describe(&game.profile, tuner, tasks, weights, held),
         why: game.why.clone(),
         settings,
         temporary: temporary.map(|held| held.status.clone()),
@@ -1729,22 +2090,40 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
 /// How a game is called in messages: its configured name, or for an unlisted Steam game the
 /// title from the app manifest, each followed by the key to put into the configuration.
 fn label(profile: &Profile, uid: u32) -> String {
+    label_with(profile, title(profile, uid).as_deref())
+}
+
+/// `label` with the title already looked up.
+fn label_with(profile: &Profile, title: Option<&str>) -> String {
+    let key = &profile.key;
+    match (is_appid(key), title) {
+        (false, None) => key.clone(),
+        (false, Some(title)) => format!("{title} ({key})"),
+        (true, Some(title)) => format!("{title} (Steam {key})"),
+        (true, None) => format!("Steam app {key}"),
+    }
+}
+
+/// A game's name beside its key: the configured name, for an unlisted Steam game the title from
+/// the app manifest. None: there is nothing but the key.
+fn title(profile: &Profile, uid: u32) -> Option<String> {
     let key = &profile.key;
     if !is_appid(key) {
-        return if profile.name.eq_ignore_ascii_case(key) {
-            key.clone()
-        } else {
-            format!("{} ({key})", profile.name)
-        };
+        return (!profile.name.eq_ignore_ascii_case(key)).then(|| profile.name.clone());
     }
-    let title = if profile.name != *key {
+    if profile.name != *key {
         Some(profile.name.clone())
     } else {
         user::lookup(uid).and_then(|user| scanner::steam_app_name(&user.home, key))
-    };
-    match title {
-        Some(title) => format!("{title} (Steam {key})"),
-        None => format!("Steam app {key}"),
+    }
+}
+
+/// The name the list of games seen keeps: the title, else the key (a Steam game "Steam app …").
+fn seen_name(profile: &Profile, title: Option<&str>) -> String {
+    match (title, is_appid(&profile.key)) {
+        (Some(title), _) => title.to_string(),
+        (None, true) => format!("Steam app {}", profile.key),
+        (None, false) => profile.key.clone(),
     }
 }
 
@@ -3641,6 +4020,74 @@ mod tests {
     }
 
     #[test]
+    fn every_real_start_is_noted_once_and_a_takeover_is_none() {
+        let mut f = Fixture::new(CONFIG);
+        let seen = f.dir.path().join("seen.json");
+        f.daemon.keep_seen(seen.clone());
+        // a Steam game, the install scripts of another and an ignored one (228980 has
+        // ignore = true in CONFIG)
+        fake_proc(
+            &f.proc(),
+            500,
+            &["/steam/reaper", "SteamLaunch", "AppId=1", "--", "game"],
+        );
+        fake_proc(
+            &f.proc(),
+            501,
+            &[
+                "/steam/reaper",
+                "SteamLaunch",
+                "AppId=2",
+                "Install=1",
+                "--",
+                "x",
+            ],
+        );
+        fake_proc(
+            &f.proc(),
+            502,
+            &["/steam/reaper", "SteamLaunch", "AppId=228980", "--", "x"],
+        );
+        f.tick_at(0);
+        let keys = |daemon: &Daemon| {
+            daemon
+                .seen()
+                .iter()
+                .map(|game| (game.key.clone(), game.starts))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&f.daemon), [("1".to_string(), 1)]);
+        assert_eq!(f.daemon.seen()[0].name, "Steam app 1");
+        assert_eq!(f.daemon.seen()[0].by, crate::seen::By::Steam);
+        // still running on the next look: no second start
+        f.tick_at(3);
+        assert_eq!(keys(&f.daemon), [("1".to_string(), 1)]);
+
+        // a restart takes the game over: that is no start
+        f.restart_at(5, CONFIG);
+        f.daemon.keep_seen(seen.clone());
+        f.tick_at(6);
+        assert_eq!(f.daemon.active_keys(), ["1"]);
+        assert_eq!(keys(&f.daemon), [("1".to_string(), 1)]);
+
+        // the game ends and starts again: two starts, the same entry
+        end_proc(&f.proc(), 500);
+        f.tick_at(20);
+        assert!(f.daemon.active_keys().is_empty());
+        fake_proc(
+            &f.proc(),
+            503,
+            &["/steam/reaper", "SteamLaunch", "AppId=1", "--", "game"],
+        );
+        f.tick_at(21);
+        assert_eq!(keys(&f.daemon), [("1".to_string(), 2)]);
+        let game = &f.daemon.seen()[0];
+        assert!(game.last_seen >= game.first_seen);
+        // and the file holds it for the next daemon
+        assert_eq!(Seen::load(seen).games(), f.daemon.seen());
+    }
+
+    #[test]
     fn a_restarted_daemon_takes_over_a_running_game_without_its_start_command() {
         let dir = TempDir::new("restart");
         let out = dir.path().join("out");
@@ -4997,5 +5444,223 @@ mod tests {
             "no write to a unit that is gone"
         );
         assert!(!f.dir.path().join("weights.json").exists());
+    }
+
+    /// A scheduler named in [default], a game that sets nice, the X3D mode and the I/O priority
+    /// itself, and one that keeps the scheduler and sets nice and the other X3D mode.
+    const SCX_GAMES: &str = "grace = 0\nmin_uid = 0\n[default]\nx3d_mode = \"keep\"\n\
+                             disable_split_lock = false\npower_profile = \"keep\"\n\
+                             scx_scheduler = \"scx_lavd\"\n\
+                             [games.\"a.exe\"]\nnice = -5\nx3d_mode = \"cache\"\n\
+                             io_priority = \"best-effort/0\"\n\
+                             [games.\"b.exe\"]\nscx_scheduler = \"keep\"\nnice = -3\n\
+                             x3d_mode = \"frequency\"\n";
+
+    /// The kernel runs `ops` as its sched_ext scheduler (`/sys/kernel/sched_ext`), or none.
+    fn kernel_runs(f: &Fixture, ops: Option<&str>) {
+        let dir = f.dir.path().join("sys/kernel/sched_ext");
+        fs::create_dir_all(dir.join("root")).unwrap();
+        fs::write(
+            dir.join("state"),
+            if ops.is_some() {
+                "enabled\n"
+            } else {
+                "disabled\n"
+            },
+        )
+        .unwrap();
+        fs::write(dir.join("root/ops"), ops.unwrap_or_default()).unwrap();
+    }
+
+    #[test]
+    fn what_a_sched_ext_scheduler_decides_itself_is_not_written_and_said() {
+        use crate::tasks::{Memory, IO_PRIORITY, NICE};
+        let mut f = Fixture::new(SCX_GAMES);
+        let memory = Memory::default();
+        f.daemon.set_tasks(Tasks::with_threads(
+            f.proc(),
+            Box::new(memory.clone()),
+            None,
+            false,
+        ));
+        let file = f.dir.path().join("sys/x3d");
+        let x3d = move || fs::read_to_string(&file).unwrap();
+        fake_proc(&f.proc(), 10, &["/games/a.exe"]);
+        f.tick_at(1);
+        // the scheduler is to run; nice is its business, the I/O priority is not, and the X3D
+        // mode is set with it - before it, as no scheduler runs yet
+        let wanted = f.daemon.wanted();
+        assert_eq!(
+            wanted.get(knobs::SCHED_EXT).map(String::as_str),
+            Some("scx_lavd/auto")
+        );
+        assert_eq!(x3d(), "cache");
+        assert_eq!(memory.get(NICE, 10), "0");
+        assert_eq!(memory.get(IO_PRIORITY, 10), "best-effort/0");
+        let status = f.daemon.status();
+        let game = &status.games[0];
+        let skipped = game.settings[NICE].skipped.as_ref().unwrap();
+        assert_eq!(skipped.value, "-5");
+        assert!(
+            skipped
+                .reason
+                .starts_with("not with scx_lavd: it decides this itself (it reads the nice"),
+            "{}",
+            skipped.reason
+        );
+        assert!(!game.settings.contains_key(knobs::X3D_MODE));
+        assert!(
+            game.profile
+                .contains("nice -5 (not applied: not with scx_lavd: it decides"),
+            "{}",
+            game.profile
+        );
+        // the scheduler runs now; a game that keeps the scheduler runs under the same one:
+        // its nice waits as well, and its X3D mode is not switched under the scheduler
+        kernel_runs(&f, Some("lavd"));
+        fake_proc(&f.proc(), 20, &["/games/b.exe"]);
+        f.tick_at(2);
+        assert_eq!(memory.get(NICE, 20), "0");
+        assert_eq!(x3d(), "cache");
+        let status = f.daemon.status();
+        let b = status
+            .games
+            .iter()
+            .find(|game| game.key == "b.exe")
+            .unwrap();
+        assert!(b.settings[NICE]
+            .skipped
+            .as_ref()
+            .unwrap()
+            .reason
+            .starts_with("not with scx_lavd"));
+        let mode = b.settings[knobs::X3D_MODE].skipped.as_ref().unwrap();
+        assert_eq!(mode.value, "frequency");
+        assert!(
+            mode.reason
+                .starts_with("not while scx_lavd runs: the X3D mode is set before"),
+            "{}",
+            mode.reason
+        );
+        // the game with the scheduler ends: the scheduler goes back first, the X3D mode stays
+        // while the kernel still runs it - and it runs on, not started by GameCore any more
+        fs::remove_dir_all(f.proc().join("10")).unwrap();
+        f.tick_at(3);
+        assert_eq!(f.daemon.wanted().get(knobs::SCHED_EXT), None);
+        assert_eq!(x3d(), "cache");
+        let status = f.daemon.status();
+        let reason = &status.games[0].settings[NICE]
+            .skipped
+            .as_ref()
+            .unwrap()
+            .reason;
+        assert!(
+            reason.starts_with("scx_lavd is running (not started by GameCore) and decides"),
+            "{reason}"
+        );
+        // once it is gone, the mode and nice follow
+        kernel_runs(&f, None);
+        f.tick_at(4);
+        assert_eq!(x3d(), "frequency");
+        assert_eq!(memory.get(NICE, 20), "-3");
+        assert!(f.daemon.status().games[0].settings[NICE].skipped.is_none());
+        // a scheduler started by someone else: the same, with who
+        kernel_runs(&f, Some("bpfland_1.0.9"));
+        f.tick_at(5);
+        assert_eq!(memory.get(NICE, 20), "0");
+        let reason = f.daemon.status().games[0].settings[NICE]
+            .skipped
+            .clone()
+            .unwrap()
+            .reason;
+        assert!(
+            reason.starts_with("scx_bpfland is running (not started by GameCore)"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_scheduler_ananicy_cpp_gets_in_the_way_of_is_not_started_and_said() {
+        let mut f = Fixture::new(SCX_GAMES);
+        let etc = f.dir.path().join("etc");
+        fs::create_dir_all(etc.join("ananicy.d")).unwrap();
+        // a rule for some other program: what it sets reaches the scheduler all the same
+        fs::write(
+            etc.join("ananicy.d/x.rules"),
+            "{\"name\": \"helper\", \"nice\": 10}\n",
+        )
+        .unwrap();
+        f.daemon.set_etc(etc);
+        fake_proc(&f.proc(), 9, &["/usr/bin/ananicy-cpp", "start"]);
+        fs::write(f.proc().join("9/comm"), "ananicy-cpp\n").unwrap();
+        fake_proc(&f.proc(), 10, &["/games/a.exe"]);
+        f.tick_at(1);
+        assert_eq!(f.daemon.wanted().get(knobs::SCHED_EXT), None);
+        let status = f.daemon.status();
+        let skipped = status.games[0].settings[knobs::SCHED_EXT]
+            .skipped
+            .clone()
+            .unwrap();
+        assert_eq!(skipped.value, "scx_lavd/auto");
+        assert!(
+            skipped.reason.starts_with(
+                "scx_lavd is not started while ananicy-cpp runs: ananicy-cpp sets nice for \
+                 helper (rule in "
+            ),
+            "{}",
+            skipped.reason
+        );
+        // ananicy-cpp stops: the scheduler starts with the next look
+        fs::remove_dir_all(f.proc().join("9")).unwrap();
+        f.daemon.set_config(Config::parse(SCX_GAMES).unwrap());
+        f.tick_at(2);
+        assert_eq!(
+            f.daemon.wanted().get(knobs::SCHED_EXT).map(String::as_str),
+            Some("scx_lavd/auto")
+        );
+    }
+
+    #[test]
+    fn what_ananicy_cpp_has_a_rule_for_is_said_with_the_game_and_left_to_it() {
+        use crate::tasks::{Memory, IO_PRIORITY, NICE};
+        let config = "grace = 0\nmin_uid = 0\n[default]\nx3d_mode = \"keep\"\n\
+                      disable_split_lock = false\npower_profile = \"keep\"\n\
+                      [games.\"a.exe\"]\nnice = -5\nio_priority = \"best-effort/0\"\n";
+        let mut f = Fixture::new(config);
+        let memory = Memory::default();
+        f.daemon.set_tasks(Tasks::with_threads(
+            f.proc(),
+            Box::new(memory.clone()),
+            None,
+            false,
+        ));
+        let etc = f.dir.path().join("etc");
+        fs::create_dir_all(etc.join("ananicy.d")).unwrap();
+        fs::write(
+            etc.join("ananicy.d/a.rules"),
+            "{\"name\": \"a.exe\", \"nice\": 3}\n",
+        )
+        .unwrap();
+        f.daemon.set_etc(etc);
+        fake_proc(&f.proc(), 9, &["/usr/bin/ananicy-cpp", "start"]);
+        fs::write(f.proc().join("9/comm"), "ananicy-cpp\n").unwrap();
+        fake_proc(&f.proc(), 10, &["/games/a.exe"]);
+        f.tick_at(1);
+        // nice is ananicy-cpp's, the I/O priority GameCore's
+        assert_eq!(memory.get(NICE, 10), "0");
+        assert_eq!(memory.get(IO_PRIORITY, 10), "best-effort/0");
+        let status = f.daemon.status();
+        let game = &status.games[0];
+        let reason = &game.settings[NICE].skipped.as_ref().unwrap().reason;
+        assert!(
+            reason.starts_with("ananicy-cpp sets this for a.exe (rule in "),
+            "{reason}"
+        );
+        assert!(
+            game.profile
+                .contains("nice -5 (not set here: ananicy-cpp sets this for a.exe"),
+            "{}",
+            game.profile
+        );
     }
 }

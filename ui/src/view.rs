@@ -157,6 +157,8 @@ pub struct Notice {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Overview {
     pub problem: Option<Problem>,
+    /// The last measurements, newest first, as (title, what came out): at most three.
+    pub measurements: Vec<(String, String)>,
     pub gamemode: Option<Notice>,
     pub games: Vec<Card>,
     pub settings: Vec<Row>,
@@ -169,6 +171,327 @@ pub struct Overview {
     /// How many hints the Advice page has; None while the advice could not be read. Only
     /// the number: the tips themselves are on their page.
     pub advice: Option<usize>,
+    /// The settings right now as the lines of a table: one line each, the rest in its details.
+    pub table: Vec<SettingLine>,
+}
+
+/// One setting as a line of the table "Settings right now".
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SettingLine {
+    /// The group it belongs to, for the tiles of the overview.
+    pub group: Option<Group>,
+    pub title: String,
+    /// What it is now.
+    pub now: String,
+    /// Its normal value: what it returns to once no game wants it, or what it is where no
+    /// game wants it.
+    pub normal: String,
+    /// Where the value it has comes from: the profile that set it (with the game, when more
+    /// than one runs), "Something else", or "System" for the system's own value.
+    pub by: String,
+    /// Set by a profile of a running game: the value is GameCore's.
+    pub by_gamecore: bool,
+    /// GameCore holds a value other than the normal one: it changed something.
+    pub changed: bool,
+    /// No game runs, and the general profile has a value for the next one.
+    pub upcoming: bool,
+    /// The setting does nothing here: its line is shown dimmed.
+    pub dimmed: bool,
+    /// How each running game came to its value, one line each:
+    /// "Oaken Tower → inherits from General profile: Cache".
+    pub chain: Vec<String>,
+    /// Only where it says something the columns do not: no effect, not available, changed.
+    pub pill: Option<Pill>,
+    /// Everything else about it, for the details beside the table.
+    pub details: Vec<String>,
+    pub help: Option<&'static str>,
+    pub link: Option<String>,
+}
+
+impl SettingLine {
+    /// `planned`: what the general profile gives every game for the setting, as people read
+    /// it; None where it sets nothing.
+    fn from_row(
+        name: &str,
+        setting: &SettingStatus,
+        row: &Row,
+        games: &[Game],
+        planned: Option<&str>,
+    ) -> SettingLine {
+        let unit = config::is_unit(name);
+        // a unit GameCore wants frozen that does not run has nothing to pause
+        let unit_rests = unit
+            && setting.current.as_deref() == Some("stopped")
+            && setting.set.as_deref() == Some("frozen");
+        let held = match (&setting.set, &setting.current) {
+            (Some(set), Some(current)) => holds(name, set, current),
+            _ => false,
+        };
+        // GameCore stopped it only if it ran before
+        let stopped_here = held && !unit_rests && setting.restore.as_deref() != Some("stopped");
+        // now is the state as it is; what the profiles will do is the note's
+        let now = match setting.current.as_deref() {
+            Some(state) if unit => match &setting.set {
+                Some(set) if held && !unit_rests && (stopped_here || set == "frozen") => {
+                    format!("{} by GameCore", unit_state_text(set, true))
+                }
+                _ => unit_untouched_text(state),
+            },
+            _ => row.value.clone(),
+        };
+        // a unit's pause set up for the next game, or one that had nothing to pause
+        let unit_note = if !unit {
+            None
+        } else if unit_rests {
+            pill("Nothing to pause", Tone::Neutral)
+        } else if games.is_empty() && setting.set.is_none() {
+            planned.and_then(|planned| pill(&format!("{planned} during games"), Tone::Neutral))
+        } else {
+            None
+        };
+        let normal = match (&setting.set, &setting.restore, &setting.current) {
+            // the state without GameCore, in the words now uses for it
+            (Some(_), Some(restore), _) if unit => unit_untouched_text(restore),
+            (Some(_), Some(restore), _) => state_text(name, restore),
+            (Some(_), None, _) => "?".to_string(),
+            // nothing done to it: normal is what it is now
+            (None, _, Some(current)) if unit => unit_untouched_text(current),
+            (None, _, _) => now.clone(),
+        };
+        // the profiles of the running games that ask for the setting
+        let wanted: Vec<(&Game, &Origin)> = games
+            .iter()
+            .filter_map(|game| {
+                field_origin(&game.why.fields, name)
+                    .filter(|origin| **origin != Origin::Builtin)
+                    .map(|origin| (game, origin))
+            })
+            .collect();
+        // what GameCore changed, by the states themselves: a text that says more about the
+        // same state ("Not running (nothing to pause)") is no change
+        let changed = held
+            && !unit_rests
+            && setting
+                .restore
+                .as_ref()
+                .is_some_and(|restore| Some(restore) != setting.current.as_ref());
+        let by = if setting.set.is_some() && !held {
+            "Something else".to_string()
+        } else if setting.set.is_some() {
+            match wanted.as_slice() {
+                // a daemon that does not say where a value comes from
+                [] => "GameCore".to_string(),
+                [(_, origin)] if games.len() == 1 => origin_name(origin, games),
+                several => several
+                    .iter()
+                    .map(|(game, origin)| {
+                        format!("{} ({})", origin_name(origin, games), game_name(game))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            }
+        } else if setting.current.is_none() {
+            "\u{2014}".to_string()
+        } else if games.is_empty() && planned.is_some() {
+            // nothing runs: the value is the system's, but the next game gets the profile's
+            "General profile (when a game runs)".to_string()
+        } else {
+            "System".to_string()
+        };
+        let wish = setting
+            .set
+            .as_deref()
+            .map(|value| {
+                if unit {
+                    unit_state_text(value, true)
+                } else {
+                    state_text(name, value)
+                }
+            })
+            .unwrap_or_else(|| now.clone());
+        let chain: Vec<String> = if games.is_empty() {
+            let mut chain = vec!["No game runs: this is the system's normal value".to_string()];
+            if let Some(planned) = planned {
+                chain.push(format!(
+                    "A game that starts gets {planned} from the general profile, unless a \
+                     profile of its own says otherwise"
+                ));
+            }
+            chain
+        } else {
+            games
+                .iter()
+                .map(|game| {
+                    let title = game_name(game);
+                    // set in a profile but not applied: the chain says so, and who decides
+                    if let Some(skipped) = game.settings.get(name).and_then(|s| s.skipped.as_ref())
+                    {
+                        let from = match field_origin(&game.why.fields, name) {
+                            Some(Origin::Game { key }) if *key == game.key => {
+                                "its own profile".to_string()
+                            }
+                            None | Some(Origin::Builtin) => "its profile".to_string(),
+                            Some(origin) => {
+                                format!("inherits from {}", origin_name(origin, games))
+                            }
+                        };
+                        let why = held_label(name, &skipped.reason).map_or(
+                            "not applied".to_string(),
+                            |label| {
+                                let mut label = label;
+                                label[..1].make_ascii_lowercase();
+                                format!("not applied ({label})")
+                            },
+                        );
+                        return format!(
+                            "{title} \u{2192} {from}: {} \u{2013} {why}",
+                            skipped.value
+                        );
+                    }
+                    match field_origin(&game.why.fields, name) {
+                        None | Some(Origin::Builtin) => {
+                            format!("{title} \u{2192} no profile sets it: left as it is")
+                        }
+                        Some(Origin::Game { key }) if *key == game.key => {
+                            format!("{title} \u{2192} its own profile: {wish}")
+                        }
+                        Some(origin) => format!(
+                            "{title} \u{2192} inherits from {}: {wish}",
+                            origin_name(origin, games)
+                        ),
+                    }
+                })
+                .collect()
+        };
+        // what the columns say already is no pill
+        let pill = unit_note.or_else(|| {
+            row.pill.clone().filter(|pill| {
+                !matches!(
+                    pill.text.as_str(),
+                    "Set by GameCore" | "Held by GameCore" | "sysfs" | "sysctl" | "units"
+                )
+            })
+        });
+        let dimmed = pill
+            .as_ref()
+            .is_some_and(|pill| matches!(pill.text.as_str(), "No effect here" | "Not available"));
+        let mut details: Vec<String> = row.subtitle.lines().map(str::to_string).collect();
+        details.extend(row.tooltip.clone());
+        // a profile asked for the value the setting had anyway
+        let idle = held && !changed && by != "GameCore";
+        // what the profile does only once a game runs
+        let upcoming = !held && by.ends_with("(when a game runs)");
+        let by = if idle {
+            format!("{by} (nothing to do)")
+        } else {
+            by
+        };
+        SettingLine {
+            group: Some(setting_group(name)),
+            title: row.title.clone(),
+            now,
+            normal,
+            by,
+            by_gamecore: held,
+            changed,
+            upcoming,
+            dimmed,
+            chain,
+            pill,
+            details,
+            help: row.help,
+            link: row.link.clone(),
+        }
+    }
+}
+
+/// One running game's own setting as a line of the table "Settings right now": what its
+/// threads or its unit got, or that its profile sets it but it is not applied, and why.
+fn game_line(game: &Game, name: &str, setting: &GameSetting) -> SettingLine {
+    let row = thread_row(name, setting);
+    let normal = if setting.restore.is_empty() {
+        "\u{2014}".to_string()
+    } else {
+        setting.restore.join(", ")
+    };
+    SettingLine {
+        group: Some(setting_group(name)),
+        title: setting_title(name),
+        now: row.value.clone(),
+        normal,
+        by: game.name.clone(),
+        by_gamecore: setting.set.is_some(),
+        changed: setting.set.is_some(),
+        upcoming: false,
+        dimmed: row.dimmed,
+        chain: Vec::new(),
+        pill: row.pill.clone(),
+        details: vec![tidy(&row.subtitle)],
+        help: row.help,
+        link: None,
+    }
+}
+
+/// Whether a setting has the value GameCore set. A unit to be frozen that does not run has
+/// nothing to pause, as the daemon sees it too: it holds.
+fn holds(name: &str, set: &str, current: &str) -> bool {
+    set == current || (config::is_unit(name) && set == "frozen" && current == "stopped")
+}
+
+/// The state of a unit GameCore watches and has not touched, as the user put it: active, and
+/// whether it runs. Now and normal say it in the same words, so that without a game they are
+/// the same.
+fn unit_untouched_text(state: &str) -> String {
+    match state {
+        "stopped" => "Active (not running)".to_string(),
+        "running" => "Active (running)".to_string(),
+        other => unit_state_text(other, false),
+    }
+}
+
+/// The state of a unit for people: one GameCore stopped is "Stopped", one that just does not
+/// run is "Not running".
+fn unit_state_text(state: &str, by_gamecore: bool) -> String {
+    match (state, by_gamecore) {
+        ("stopped", true) => "Stopped".to_string(),
+        ("stopped", false) => "Not running".to_string(),
+        (other, _) => capitalized(other),
+    }
+}
+
+/// The layer that decided a setting the daemon reports, for one game.
+fn field_origin<'a>(fields: &'a crate::model::FieldOrigins, name: &str) -> Option<&'a Origin> {
+    match name {
+        "x3d_mode" => Some(&fields.x3d_mode),
+        "split_lock_mitigate" => Some(&fields.disable_split_lock),
+        "power_profile" => Some(&fields.power_profile),
+        "sched_ext" => Some(&fields.scx_scheduler),
+        "nice" => Some(&fields.nice),
+        "io_priority" => Some(&fields.io_priority),
+        "cpu_weight" => Some(&fields.cpu_weight),
+        "pin_cores" => Some(&fields.pin_cores),
+        "idle_inhibitor" => Some(&fields.inhibit_idle),
+        other => fields.free.get(other),
+    }
+}
+
+/// A profile by the name people know it by; a game's own by the game's name.
+fn origin_name(origin: &Origin, games: &[Game]) -> String {
+    match origin {
+        Origin::Builtin => "Built-in default".to_string(),
+        Origin::General => "General profile".to_string(),
+        Origin::Regex { name } => format!("Regex \u{201c}{name}\u{201d}"),
+        Origin::Game { key } => games
+            .iter()
+            .find(|game| game.key == *key)
+            .map(game_name)
+            .unwrap_or_else(|| key.clone()),
+    }
+}
+
+/// A running game by the name people know it by.
+fn game_name(game: &Game) -> String {
+    game_title(game).unwrap_or_else(|| game.name.clone())
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -199,6 +522,179 @@ pub struct Profiles {
     /// Whether the wine template's list of non-games is in use. None: the profiles are read
     /// from the file, or the daemon has no such template.
     pub template: Option<TemplateNote>,
+    /// Every profile in effect as a line of a table: general first, the regex profiles in the
+    /// order they are tried, then the games.
+    pub table: Vec<ProfileLine>,
+    /// Games GameCore recognised once by a real start that have no profile of their own,
+    /// the last played first.
+    pub detected: Vec<DetectedLine>,
+}
+
+/// A game seen once that has no profile of its own yet.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DetectedLine {
+    pub key: String,
+    pub name: String,
+    /// How it was recognised: "By Steam", "By the regex profile “wine-games”".
+    pub how: String,
+    /// When it was played last: "2 h ago", "3 days ago".
+    pub last: String,
+    /// "14 starts".
+    pub starts: String,
+    /// When it was played last (Unix time), to sort by.
+    pub last_seen: u64,
+}
+
+/// How long ago, roughly, in a few words.
+pub fn ago_text(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    match (hours, hours / 24) {
+        (0, _) => "in the last hour".to_string(),
+        (hours, 0) => format!("{hours} h ago"),
+        (_, 1) => "yesterday".to_string(),
+        (_, days) => format!("{days} days ago"),
+    }
+}
+
+/// The games seen once that have no profile of their own, the last played first.
+fn detected(seen: &[protocol::SeenGame], list: &ProfileList, now: u64) -> Vec<DetectedLine> {
+    let mut games: Vec<&protocol::SeenGame> = seen
+        .iter()
+        .filter(|game| !game.has_profile)
+        .filter(|game| {
+            list.in_effect(&Origin::Game {
+                key: game.key.clone(),
+            })
+            .is_none()
+        })
+        .collect();
+    games.sort_by_key(|game| std::cmp::Reverse(game.last_seen));
+    games
+        .into_iter()
+        .map(|game| DetectedLine {
+            key: game.key.clone(),
+            name: if game.name.is_empty() {
+                game.key.clone()
+            } else {
+                game.name.clone()
+            },
+            how: match (game.by.as_str(), &game.regex) {
+                ("steam", _) => "By Steam".to_string(),
+                ("regex", Some(name)) => format!("By the regex profile \u{201c}{name}\u{201d}"),
+                ("regex", None) => "By a regex profile".to_string(),
+                ("profile", _) => "By a game profile, gone since".to_string(),
+                _ => "By its program".to_string(),
+            },
+            last: if game.running {
+                "Running now".to_string()
+            } else {
+                ago_text(now.saturating_sub(game.last_seen))
+            },
+            last_seen: game.last_seen,
+            starts: match game.starts {
+                1 => "1 start".to_string(),
+                starts => format!("{starts} starts"),
+            },
+        })
+        .collect()
+}
+
+/// One profile as a line of the table of profiles.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfileLine {
+    pub profile: ProfileRef,
+    pub name: String,
+    pub kind: String,
+    /// The key of a game, the pattern of a regex profile in one short line.
+    pub matches: String,
+    /// `matches` sums a long pattern up ("126 names, 13 patterns") instead of showing it.
+    pub summed_up: bool,
+    /// The key or the pattern as it is written, whole.
+    pub written: String,
+    pub source: String,
+    /// What it makes of the programs it matches: "Game", "Not a game", for the general
+    /// profile "Every game".
+    pub makes: String,
+    /// How many values the profile sets itself: "3", or "none" when it inherits everything.
+    pub own: String,
+    /// When its game was started last, as GameCore saw it (Unix time); 0: never seen.
+    pub last_played: u64,
+}
+
+fn profile_table(list: &ProfileList) -> Vec<ProfileLine> {
+    let line = |profile: &protocol::Profile| {
+        let reference = profile_ref(profile, list);
+        let pattern = profile.pattern.clone().unwrap_or_default();
+        let (name, kind, matches) = match profile.kind {
+            Kind::General => (
+                "General profile".to_string(),
+                "General",
+                "every game".to_string(),
+            ),
+            Kind::Regex => (
+                profile.name.clone().unwrap_or_default(),
+                "Regex",
+                pattern_preview(&profile.pattern.clone().unwrap_or_default(), PREVIEW_STYLE),
+            ),
+            Kind::Game => {
+                let key = profile.key.clone().unwrap_or_default();
+                (
+                    profile.name.clone().unwrap_or_else(|| key.clone()),
+                    "Game",
+                    key,
+                )
+            }
+        };
+        let summed_up = profile.kind == Kind::Regex
+            && !pattern.starts_with(matches.trim_end_matches('\u{2026}'));
+        let makes = match profile.kind {
+            Kind::General => "Every game",
+            _ if profile.ignored() => "Not a game",
+            _ => "Game",
+        };
+        // a profile that takes its programs out sets nothing that is used
+        let own = match set_here(&profile.layer()).len() {
+            _ if profile.ignored() => "\u{2014}".to_string(),
+            0 => "none".to_string(),
+            count => count.to_string(),
+        };
+        ProfileLine {
+            source: source_pill(reference.source, reference.overrides)
+                .map(|pill| pill.text)
+                .unwrap_or_default(),
+            profile: reference,
+            name,
+            kind: kind.to_string(),
+            written: match profile.kind {
+                Kind::Regex => pattern.clone(),
+                _ => matches.clone(),
+            },
+            matches,
+            summed_up,
+            makes: makes.to_string(),
+            own,
+            last_played: 0,
+        }
+    };
+    let mut lines: Vec<ProfileLine> = list
+        .in_effect(&Origin::General)
+        .map(line)
+        .into_iter()
+        .collect();
+    lines.extend(
+        list.regex_order
+            .iter()
+            .filter_map(|name| list.in_effect(&Origin::Regex { name: name.clone() }))
+            .map(line),
+    );
+    let mut games: Vec<&protocol::Profile> = list
+        .profiles
+        .iter()
+        .filter(|profile| profile.kind == Kind::Game && !profile.shadowed)
+        .collect();
+    games.sort_by_key(|profile| profile.key.clone());
+    lines.extend(games.into_iter().map(line));
+    lines
 }
 
 /// Everything the window shows.
@@ -378,9 +874,7 @@ impl Field {
                 "CPUWeight= of the unit the game runs in \u{2013} for a Steam game Steam\u{2019}s, \
                  with all its games"
             }
-            Field::PinCores => {
-                "Off unless set: only after a measurement showed a gain over the X3D cache mode"
-            }
+            Field::PinCores => PIN_NOTE,
             Field::InhibitIdle => {
                 "For games played with a gamepad: GameCore holds logind\u{2019}s idle inhibitor"
             }
@@ -495,7 +989,7 @@ fn power_text(profile: PowerProfile) -> String {
 pub fn scheduler_text(scheduler: &str) -> String {
     match scheduler {
         SCX_KEEP => "Leave alone".to_string(),
-        SCX_NONE => "None (kernel scheduler)".to_string(),
+        SCX_NONE => "Kernel scheduler".to_string(),
         name => name.to_string(),
     }
 }
@@ -520,8 +1014,8 @@ pub fn nice_text(nice: Nice) -> String {
     match nice {
         Nice::Keep => "Leave alone".to_string(),
         Nice::Value(0) => "0 (normal)".to_string(),
-        Nice::Value(value) if value < 0 => format!("{value} (higher priority)"),
-        Nice::Value(value) => format!("{value} (lower priority)"),
+        Nice::Value(value) if value < 0 => format!("{value} (higher)"),
+        Nice::Value(value) => format!("{value} (lower)"),
     }
 }
 
@@ -529,7 +1023,7 @@ pub fn nice_text(nice: Nice) -> String {
 pub fn weight_text(weight: CpuWeight) -> String {
     match weight {
         CpuWeight::Keep => "Leave alone".to_string(),
-        CpuWeight::Value(100) => "100 (systemd's default)".to_string(),
+        CpuWeight::Value(100) => "100 (default)".to_string(),
         CpuWeight::Value(value) => value.to_string(),
     }
 }
@@ -538,12 +1032,12 @@ pub fn weight_text(weight: CpuWeight) -> String {
 /// for people.
 pub fn io_text(value: &str) -> String {
     match value.split_once('/') {
-        Some(("best-effort", level)) => format!("Best effort, level {level}"),
-        Some(("realtime", level)) => format!("Realtime, level {level}"),
+        Some(("best-effort", level)) => format!("Best effort {level}"),
+        Some(("realtime", level)) => format!("Realtime {level}"),
         _ => match value {
             THREADS_KEEP => "Leave alone".to_string(),
             "idle" => "Idle".to_string(),
-            "none" => "None (from the CPU priority)".to_string(),
+            "none" => "From CPU priority".to_string(),
             other => other.to_string(),
         },
     }
@@ -553,7 +1047,7 @@ pub fn io_text(value: &str) -> String {
 pub fn cores_text(value: &str) -> String {
     match value {
         THREADS_KEEP => "Leave alone".to_string(),
-        "cache" => "Cores with the larger L3 cache".to_string(),
+        "cache" => "Cache cores".to_string(),
         "p-cores" => "P-cores".to_string(),
         list => format!("CPUs {list}"),
     }
@@ -603,7 +1097,13 @@ fn free_about(name: &str, support: &Machine) -> String {
         .free
         .get(name)
         .and_then(crate::free::FreeInfo::short)
-        .unwrap_or_else(|| "A free setting of the configuration file.".to_string())
+        .unwrap_or_else(|| {
+            if config::is_unit(name) {
+                "A systemd unit paused while a game runs".to_string()
+            } else {
+                "A free setting of the configuration file".to_string()
+            }
+        })
 }
 
 /// Why the service cannot use a free setting on this machine, as the daemon says it: a
@@ -618,12 +1118,18 @@ fn free_unavailable(name: &str, support: &Machine) -> Option<String> {
 /// A row for a free setting: `value` as a profile writes it, `subtitle` where it is from.
 /// One the service cannot use here says so before a game wants it.
 fn free_row(name: &str, value: &str, subtitle: &str, support: &Machine) -> Row {
+    let unit = config::is_unit(name);
     let mut row = Row::new(
         name,
-        free_text(value),
+        // a unit's state is a word ("Frozen"), the value of a sysfs file or sysctl is data
+        if unit {
+            capitalized(&free_text(value))
+        } else {
+            free_text(value)
+        },
         format!("{subtitle} \u{00b7} {}", free_about(name, support)),
     );
-    row.code = true;
+    row.code = !unit;
     row.pill = pill(config::free_kind(name), Tone::Neutral);
     row.link = free_link(name, support);
     if let Some(why) = free_unavailable(name, support) {
@@ -733,6 +1239,49 @@ pub mod help {
     ];
 }
 
+/// A page of the documentation of this program's version, at one of its sections.
+pub fn docs(page: &str, section: &str) -> String {
+    format!(
+        "https://github.com/dMopp/gamecore/blob/v{}/docs/{page}#{section}",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// Where the units to pause are named, as the window says it: a line for the row and the rest
+/// for its tooltip. The window speaks of the general profile; the file calls it [default].
+pub const UNITS_DOCS: (&str, &str) = ("quiet.md", "a-quieter-background");
+pub const FREE_DOCS: (&str, &str) = ("free-settings.md", "free-settings");
+
+/// Where something of the general profile is written in the configuration file: one short line
+/// in the window's words, and the details for the tooltip. `tables`: the tables of [default]
+/// that hold it ("units"), `config_path`: the file.
+pub fn named_in_general_profile(
+    what: &str,
+    tables: &[&str],
+    config_path: &str,
+) -> (String, String) {
+    let toml: Vec<String> = tables
+        .iter()
+        .map(|table| format!("[default.{table}]"))
+        .collect();
+    let nix: Vec<String> = tables
+        .iter()
+        .map(|table| format!("services.gamecore.settings.default.{table}"))
+        .collect();
+    (
+        format!(
+            "{what} are named in the configuration file, in the general profile ({})",
+            toml.join(", ")
+        ),
+        format!(
+            "In {config_path} under {}; on NixOS in {}. The window chooses among what is named \
+             there; it cannot add new ones",
+            toml.join(" or "),
+            nix.join(" or ")
+        ),
+    )
+}
+
 /// The troubleshooting page of this program's version, at one of its sections.
 pub fn troubleshooting(section: &str) -> String {
     format!(
@@ -760,6 +1309,35 @@ pub struct Machine {
     /// The free settings of the declarative file: what may be chosen for each and what it is
     /// for (`ProfileList::free`).
     pub free: BTreeMap<String, crate::free::FreeInfo>,
+    /// A running ananicy-cpp: per game profile its rules name, the settings it sets there,
+    /// each with why (`hardware.ananicy.games`), and the name of the program.
+    pub ananicy: BTreeMap<String, BTreeMap<String, String>>,
+    pub ananicy_program: Option<String>,
+    /// The schedulers a running ananicy-cpp keeps GameCore from starting, each with why
+    /// (`hardware.ananicy.schedulers`).
+    pub ananicy_schedulers: BTreeMap<String, String>,
+    /// A sched_ext scheduler that runs without GameCore having started it (the status's
+    /// `sched_ext`: a current value, none set by GameCore).
+    pub scx_running: Option<String>,
+}
+
+/// The command that turns ananicy-cpp off, as the window copies it.
+pub const ANANICY_OFF_COMMAND: &str = "sudo systemctl disable --now ananicy-cpp";
+
+/// How to turn ananicy-cpp off, as the window says it.
+pub const ANANICY_OFF: &str = "Turn ananicy-cpp off: sudo systemctl disable --now ananicy-cpp \
+     (on NixOS services.ananicy.enable = false;).";
+
+/// How to have GameCore set what ananicy-cpp sets for a game, as the window says it.
+pub const ANANICY_REMEDY: &str = "To have GameCore set it, remove or override ananicy-cpp's \
+     rule for the game, or switch ananicy-cpp off: sudo systemctl disable --now ananicy-cpp \
+     (on NixOS services.ananicy.enable = false;).";
+
+impl Machine {
+    /// Why ananicy-cpp has the setting `field` of game `key`, where it has.
+    pub fn ananicy_has(&self, key: &str, field: Field) -> Option<&String> {
+        self.ananicy.get(&key.to_lowercase())?.get(field.key())
+    }
 }
 
 impl Machine {
@@ -847,6 +1425,10 @@ pub fn machine(snapshot: &Snapshot) -> Machine {
         schedulers: None,
         scheduler_modes: BTreeMap::new(),
         cores: None,
+        ananicy: BTreeMap::new(),
+        ananicy_program: None,
+        ananicy_schedulers: BTreeMap::new(),
+        scx_running: None,
         free: snapshot
             .profiles
             .as_ref()
@@ -880,6 +1462,26 @@ pub fn machine(snapshot: &Snapshot) -> Machine {
     machine.cores = machine
         .support(Field::PinCores)
         .and_then(|support| support.sets.clone());
+    if let Some(ananicy) = snapshot
+        .hardware
+        .as_ref()
+        .ok()
+        .and_then(|hardware| hardware.ananicy.as_ref())
+    {
+        machine.ananicy.clone_from(&ananicy.games);
+        machine.ananicy_program = Some(ananicy.program.clone());
+        machine.ananicy_schedulers.clone_from(&ananicy.schedulers);
+    }
+    if let Daemon::Running(status) = &snapshot.daemon {
+        machine.scx_running = status
+            .settings
+            .get("sched_ext")
+            .filter(|setting| setting.set.is_none())
+            .and_then(|setting| setting.current.as_deref())
+            .and_then(|current| current.split('/').next())
+            .filter(|name| name.starts_with("scx_"))
+            .map(str::to_string);
+    }
     machine.power_profiles = machine
         .support(Field::PowerProfile)
         .and_then(|support| support.values.as_ref())
@@ -1071,6 +1673,14 @@ pub fn pages(snapshot: &Snapshot, now: u64) -> Pages {
     tidy_rows(&mut pages.profiles.options);
     tidy_rows(&mut pages.hardware.processor);
     tidy_rows(&mut pages.hardware.settings);
+    // the newest measurements are worth a glance on the overview too
+    pages.overview.measurements = pages
+        .bench
+        .results
+        .iter()
+        .take(3)
+        .map(|result| (result.title.clone(), result.summary.clone()))
+        .collect();
     pages
 }
 
@@ -1099,7 +1709,7 @@ fn untidy_pages(snapshot: &Snapshot, now: u64) -> Pages {
         },
         hardware: hardware_page(&snapshot.hardware),
         advice: advice_page(&snapshot.advice),
-        profiles: profiles(snapshot, &support),
+        profiles: profiles(snapshot, &support, now),
         bench: crate::bench::page(snapshot, &support),
     }
 }
@@ -1285,6 +1895,7 @@ fn overview(
     now: u64,
 ) -> Overview {
     Overview {
+        measurements: Vec::new(),
         problem: None,
         advice: None,
         template: list
@@ -1308,13 +1919,68 @@ fn overview(
                 .map(|(name, setting)| setting_row(name, setting, support))
                 .collect()
         },
+        table: {
+            // what every game gets from the general profile
+            let general = list
+                .and_then(|list| list.in_effect(&Origin::General))
+                .map(|profile| profile.layer());
+            let mut lines: Vec<(String, SettingLine)> = status
+                .settings
+                .iter()
+                .map(|(name, setting)| {
+                    let mut row = setting_row(name, setting, support);
+                    row.subtitle = tidy(&row.subtitle);
+                    let planned = general
+                        .as_ref()
+                        .and_then(|layer| planned_value(name, layer));
+                    let line = SettingLine::from_row(
+                        name,
+                        setting,
+                        &row,
+                        &status.games,
+                        planned.as_deref(),
+                    );
+                    (name.clone(), line)
+                })
+                .collect();
+            // what each running game's threads and unit got (nice, I/O priority, CPU weight,
+            // cores), and what its profile sets but is not applied, with why
+            for game in &status.games {
+                for (name, setting) in &game.settings {
+                    match lines.iter_mut().find(|(other, _)| other == name) {
+                        Some((_, line)) => {
+                            if let Some(skipped) = &setting.skipped {
+                                line.pill = pill("Not applied", Tone::Neutral);
+                                line.details.push(tidy(&format!(
+                                    "{}: set in its profile ({}), not applied: {}",
+                                    game.name, skipped.value, skipped.reason
+                                )));
+                            }
+                        }
+                        None => lines.push((name.clone(), game_line(game, name, setting))),
+                    }
+                }
+            }
+            lines.sort_by_key(|(name, _)| setting_order(name));
+            lines.into_iter().map(|(_, line)| line).collect()
+        },
     }
 }
 
-/// Where a setting the daemon reports stands among the others: in the order of the profiles'
-/// fields, the units with the quiet ones, the free settings last.
-fn setting_order(name: &str) -> (usize, String) {
-    let field = match name {
+/// The group a setting the daemon reports belongs to.
+pub fn setting_group(name: &str) -> Group {
+    if name == "units" || config::is_unit(name) {
+        return Group::Quiet;
+    }
+    match setting_order(name).0 {
+        place if place < FIELDS.len() => FIELDS[place].group(),
+        _ => Group::Free,
+    }
+}
+
+/// The field of the profiles a setting the daemon reports is set by.
+fn setting_field(name: &str) -> Option<Field> {
+    match name {
         "x3d_mode" => Some(Field::X3dMode),
         "split_lock_mitigate" => Some(Field::DisableSplitLock),
         "power_profile" => Some(Field::PowerProfile),
@@ -1325,7 +1991,27 @@ fn setting_order(name: &str) -> (usize, String) {
         "pin_cores" => Some(Field::PinCores),
         "idle_inhibitor" => Some(Field::InhibitIdle),
         _ => None,
-    };
+    }
+}
+
+/// What a profile's layer gives a game for a setting the daemon reports, as people read it.
+fn planned_value(name: &str, layer: &Layer) -> Option<String> {
+    match setting_field(name) {
+        Some(field) => field.written_in(layer),
+        None => layer.free.get(name).map(|value| {
+            if config::is_unit(name) {
+                capitalized(value)
+            } else {
+                value.clone()
+            }
+        }),
+    }
+}
+
+/// Where a setting the daemon reports stands among the others: in the order of the profiles'
+/// fields, the units with the quiet ones, the free settings last.
+fn setting_order(name: &str) -> (usize, String) {
+    let field = setting_field(name);
     let place = match field {
         Some(field) => FIELDS.iter().position(|other| *other == field).unwrap_or(0),
         None if name == "units" || config::is_unit(name) => {
@@ -1373,6 +2059,63 @@ fn layers_text(layers: &[Origin]) -> String {
         .map(Origin::to_string)
         .collect::<Vec<_>>()
         .join(" \u{2192} ")
+}
+
+/// Where a running game's settings come from, as the table "Settings right now" says it field
+/// by field: "7 settings from its own profile, 6 from the general profile". A daemon that does
+/// not say it field by field: the profiles that apply.
+fn origins_text(game: &Game) -> String {
+    let fields = &game.why.fields;
+    let origins = [
+        &fields.x3d_mode,
+        &fields.disable_split_lock,
+        &fields.power_profile,
+        &fields.scx_scheduler,
+        &fields.scx_mode,
+        &fields.inhibit_idle,
+        &fields.nice,
+        &fields.cpu_weight,
+        &fields.io_priority,
+        &fields.pin_cores,
+        &fields.start,
+        &fields.stop,
+    ]
+    .into_iter()
+    .chain(fields.free.values());
+    // the strongest layer first
+    let mut counts: Vec<(&Origin, usize)> = Vec::new();
+    for origin in origins.filter(|origin| **origin != Origin::Builtin) {
+        match counts.iter_mut().find(|(seen, _)| *seen == origin) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((origin, 1)),
+        }
+    }
+    let strength = |origin: &Origin| match origin {
+        Origin::Game { .. } => 0,
+        Origin::Regex { .. } => 1,
+        _ => 2,
+    };
+    counts.sort_by_key(|(origin, _)| strength(origin));
+    if counts.is_empty() {
+        return layers_text(&game.why.layers);
+    }
+    counts
+        .iter()
+        .enumerate()
+        .map(|(place, (origin, count))| {
+            let from = match origin {
+                Origin::Game { key } if *key == game.key => "its own profile".to_string(),
+                Origin::Regex { name } => format!("the regex profile \u{201c}{name}\u{201d}"),
+                other => format!("the {other}"),
+            };
+            match (place, count) {
+                (0, 1) => format!("1 setting from {from}"),
+                (0, n) => format!("{n} settings from {from}"),
+                (_, n) => format!("{n} from {from}"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// What the layer that decided a field says. The daemon names the layer; what it says is read
@@ -1531,7 +2274,7 @@ fn game_card(
         subtitle: format!(
             "{kind} \u{00b7} running for {} \u{00b7} {}",
             duration_text(now.saturating_sub(game.since)),
-            layers_text(&game.why.layers)
+            origins_text(game)
         ),
         pill: if measuring(game) {
             pill("Measuring", Tone::Warning)
@@ -1549,6 +2292,32 @@ fn game_card(
     }
 }
 
+/// Who has a setting a profile asks for but that is not applied, from the daemon's reason:
+/// "Decided by scx_lavd" (what a sched_ext scheduler decides itself, also one GameCore did
+/// not start), "Decided by ananicy-cpp" (a rule of it), "Blocked by ananicy-cpp" (a scheduler
+/// it would get in the way of). None: none of these, the machine lacks it.
+pub fn held_label(name: &str, reason: &str) -> Option<String> {
+    let scheduler = reason
+        .strip_prefix("not with ")
+        .or_else(|| reason.strip_prefix("not while "))
+        .and_then(|rest| rest.split([':', ' ']).next())
+        .or_else(|| {
+            reason
+                .split_once(" is running (not started by GameCore)")
+                .map(|(name, _)| name)
+        })
+        .filter(|name| name.starts_with("scx_"));
+    if let Some(scheduler) = scheduler {
+        return Some(format!("Decided by {scheduler}"));
+    }
+    if name == "sched_ext" && reason.contains("ananicy") {
+        return Some("Blocked by ananicy-cpp".to_string());
+    }
+    reason
+        .contains("ananicy")
+        .then(|| "Decided by ananicy-cpp".to_string())
+}
+
 /// What a running game's threads got for one setting (`nice`, `io_priority`, `pin_cores`).
 fn thread_row(name: &str, setting: &GameSetting) -> Row {
     let title = format!("{} now", setting_title(name));
@@ -1558,21 +2327,42 @@ fn thread_row(name: &str, setting: &GameSetting) -> Row {
         _ => value.to_string(),
     };
     if let Some(skipped) = &setting.skipped {
+        let wanted = match name {
+            "pin_cores" => cores_text(&skipped.value),
+            "io_priority" => io_text(&skipped.value),
+            _ => skipped.value.clone(),
+        };
         let mut row = Row::new(
             &title,
             "Not set",
             format!(
-                "The game wants {}, which is not set here: {}",
-                match name {
-                    "pin_cores" => cores_text(&skipped.value),
-                    "io_priority" => io_text(&skipped.value),
-                    _ => skipped.value.clone(),
-                },
+                "The game wants {wanted}, which is not set here: {}",
                 skipped.reason
             ),
         );
-        row.pill = pill("Not available here", Tone::Warning);
-        row.help = Some(help::SETTING);
+        // set in the profile, not applied: nothing is wrong, another one decides it
+        let held = |row: &mut Row, label: &str| {
+            row.value = "Not applied".to_string();
+            row.subtitle = format!(
+                "Set in this profile ({wanted}), not applied: {}",
+                skipped.reason.trim_end_matches('.')
+            );
+            row.pill = pill(label, Tone::Neutral);
+            row.dimmed = true;
+        };
+        if let Some(label) = held_label(name, &skipped.reason) {
+            held(&mut row, &label);
+            if label.starts_with("Blocked by") {
+                // a scheduler ananicy-cpp would get in the way of
+                append(&mut row.subtitle, ANANICY_OFF);
+            } else if label == "Decided by ananicy-cpp" {
+                // nothing is wrong: the other tool has it
+                append(&mut row.subtitle, ANANICY_REMEDY);
+            }
+        } else {
+            row.pill = pill("Not available here", Tone::Warning);
+            row.help = Some(help::SETTING);
+        }
         return row;
     }
     let Some(set) = &setting.set else {
@@ -1609,7 +2399,12 @@ fn thread_row(name: &str, setting: &GameSetting) -> Row {
             restore.join(" or ")
         )
     };
-    Row::new(&title, shown(set), subtitle)
+    let mut row = Row::new(&title, shown(set), subtitle);
+    if let Some(theirs) = &setting.ananicy {
+        append(&mut row.subtitle, &capitalized(theirs));
+        row.pill = pill("Partly ananicy-cpp", Tone::Neutral);
+    }
+    row
 }
 
 /// Is the game overridden for a measurement? Never without the build feature `measure`.
@@ -1631,7 +2426,7 @@ fn setting_row(name: &str, setting: &SettingStatus, support_of: &Machine) -> Row
     let support = setting.support.as_ref();
     let free = config::is_free(name);
     if free {
-        row.code = true;
+        row.code = !config::is_unit(name);
         row.pill = pill(config::free_kind(name), Tone::Neutral);
         row.link = free_link(name, support_of);
     }
@@ -1648,7 +2443,7 @@ fn setting_row(name: &str, setting: &SettingStatus, support_of: &Machine) -> Row
     };
     row.value = state_text(name, current);
     match (&setting.set, &setting.restore) {
-        (Some(set), _) if set != current => {
+        (Some(set), _) if !holds(name, set, current) => {
             row.pill = pill("Changed by something else", Tone::Warning);
             row.subtitle = format!(
                 "GameCore set {}; something else changed it since.",
@@ -1821,6 +2616,30 @@ fn hardware_page(hardware: &Result<Hardware, String>) -> HardwarePage {
         ));
     }
 
+    if let Some(ananicy) = &hardware.ananicy {
+        let mut games: Vec<String> = ananicy
+            .games
+            .iter()
+            .map(|(game, held)| {
+                let names: Vec<&str> = held.keys().map(String::as_str).collect();
+                format!("{game}: {}", names.join(", "))
+            })
+            .collect();
+        if games.is_empty() {
+            games.push("its rules name none of the game profiles".to_string());
+        }
+        processor.push(Row::new(
+            &ananicy.program,
+            format!("Running, {} rules", ananicy.rules),
+            format!(
+                "Rules in {}. What they set for a process of a game (nice, I/O priority, CPU \
+                 weight, cores) GameCore leaves to it. {}.",
+                ananicy.dir,
+                capitalized(&games.join("; "))
+            ),
+        ));
+    }
+
     // in the order of the profiles' fields, as everywhere
     let mut sorted: Vec<_> = hardware.settings.iter().collect();
     sorted.sort_by_key(|(name, _)| setting_order(name));
@@ -1909,6 +2728,34 @@ pub fn inherited_text(field: Field, inherited: &config::Effective) -> (String, O
     (value, origin.clone())
 }
 
+/// What a profile sets itself, group by group in the order of the fields: the group, the
+/// setting as the window names it, and its value in words. Units belong to the quiet group,
+/// the other free settings to their own.
+pub fn set_here(layer: &Layer) -> Vec<(Group, String, String)> {
+    FIELDS
+        .iter()
+        .filter_map(|field| {
+            field
+                .written_in(layer)
+                .map(|value| (field.group(), field.title().to_string(), value))
+        })
+        .chain(layer.free.iter().map(|(name, value)| {
+            let group = if config::is_unit(name) {
+                Group::Quiet
+            } else {
+                Group::Free
+            };
+            // a unit's state is a word, written as everywhere else: "Frozen", "Stopped"
+            let value = if config::is_unit(name) {
+                capitalized(value)
+            } else {
+                value.clone()
+            };
+            (group, name.clone(), value)
+        }))
+        .collect()
+}
+
 /// The rows of a profile of `kind`: a setting only a game profile can have is left out of the
 /// others.
 fn profile_rows(
@@ -1935,14 +2782,11 @@ fn layer_rows(layer: &Layer, below: &[(Origin, &Layer)], support: &Machine) -> V
         .iter()
         .map(|&field| {
             let mut row = match field.written_in(layer) {
-                Some(value) => Row::new(field.title(), value, "Set here"),
+                Some(value) => Row::new(field.title(), value, "Own setting"),
                 None => {
                     let (value, origin) = inherited_text(field, &inherited);
-                    let mut row = Row::new(
-                        field.title(),
-                        value,
-                        format!("Not set here \u{00b7} from the {origin}"),
-                    );
+                    let mut row =
+                        Row::new(field.title(), value, format!("Inherited from the {origin}"));
                     row.dimmed = true;
                     row
                 }
@@ -1961,7 +2805,7 @@ fn layer_rows(layer: &Layer, below: &[(Origin, &Layer)], support: &Machine) -> V
             layer
                 .free
                 .iter()
-                .map(|(name, value)| free_row(name, value, "Set here", support)),
+                .map(|(name, value)| free_row(name, value, "Own setting", support)),
         )
         .chain(
             inherited
@@ -1969,7 +2813,7 @@ fn layer_rows(layer: &Layer, below: &[(Origin, &Layer)], support: &Machine) -> V
                 .iter()
                 .filter(|(name, _)| !layer.free.contains_key(*name))
                 .map(|(name, decided)| {
-                    let from = format!("Not set here \u{00b7} from the {}", decided.origin);
+                    let from = format!("Inherited from the {}", decided.origin);
                     let mut row = free_row(name, &decided.value, &from, support);
                     row.dimmed = true;
                     row
@@ -2012,13 +2856,9 @@ fn effective_rows(effective: &Effective, own: &Origin, support: &Machine) -> Vec
             .written_in(&effective.profile)
             .unwrap_or_else(|| field.builtin());
         let mut row = if origin == own {
-            Row::new(field.title(), value, "Set here")
+            Row::new(field.title(), value, "Own setting")
         } else {
-            let mut row = Row::new(
-                field.title(),
-                value,
-                format!("Not set here \u{00b7} from the {origin}"),
-            );
+            let mut row = Row::new(field.title(), value, format!("Inherited from the {origin}"));
             row.dimmed = true;
             row
         };
@@ -2030,9 +2870,9 @@ fn effective_rows(effective: &Effective, own: &Origin, support: &Machine) -> Vec
     for (name, origin) in &effective.why.fields.free {
         let value = effective.profile.free.get(name).map_or("?", String::as_str);
         let mut row = if origin == own {
-            free_row(name, value, "Set here", support)
+            free_row(name, value, "Own setting", support)
         } else {
-            let from = format!("Not set here \u{00b7} from the {origin}");
+            let from = format!("Inherited from the {origin}");
             free_row(name, value, &from, support)
         };
         row.dimmed = origin != own;
@@ -2100,7 +2940,7 @@ fn editing_note(snapshot: &Snapshot, editing: &Editing) -> Option<Note> {
     })
 }
 
-fn profiles(snapshot: &Snapshot, support: &Machine) -> Profiles {
+fn profiles(snapshot: &Snapshot, support: &Machine, now: u64) -> Profiles {
     let list = match &snapshot.profiles {
         Ok(list) => list,
         Err(error) => {
@@ -2128,9 +2968,13 @@ fn profiles(snapshot: &Snapshot, support: &Machine) -> Profiles {
             "There is no {config_path}: without profiles of your own, every game Steam starts \
              gets GameCore's built-in values."
         ),
-        (true, false) => format!("From {config_path} (declarative, read-only)."),
+        (true, false) => format!(
+            "From {config_path} (declarative, read-only; on NixOS services.gamecore.settings). \
+             The general profile is [default] there."
+        ),
         (true, true) => format!(
-            "Declarative profiles come from {config_path} and are read-only; your own are kept \
+            "Declarative profiles come from {config_path} (on NixOS services.gamecore.settings) \
+             and are read-only here; the general profile is [default] there. Your own are kept \
              by GameCore in {} and replace a declarative one of the same name.",
             list.sources.state.path
         ),
@@ -2283,6 +3127,21 @@ fn profiles(snapshot: &Snapshot, support: &Machine) -> Profiles {
         games,
         options,
         template: template_note(list, None),
+        table: {
+            // when each game was played last, to sort by
+            let mut table = profile_table(list);
+            for line in &mut table {
+                if let Origin::Game { key } = &line.profile.reference {
+                    line.last_played = snapshot
+                        .seen
+                        .iter()
+                        .find(|game| game.key == *key)
+                        .map_or(0, |game| game.last_seen);
+                }
+            }
+            table
+        },
+        detected: detected(&snapshot.seen, list, now),
     }
 }
 
@@ -3020,7 +3879,8 @@ mod tests {
         assert_eq!(game.title, "Transport Fever 3 (Steam 3493540)");
         assert_eq!(
             game.subtitle,
-            "Steam AppId 3493540 \u{00b7} running for 3 min \u{00b7} general profile"
+            "Steam AppId 3493540 \u{00b7} running for 3 min \u{00b7} 2 settings from the general \
+             profile"
         );
         let x3d = row(&game.rows, "X3D mode");
         assert_eq!(
@@ -3039,6 +3899,166 @@ mod tests {
             ("None", "From the built-in default")
         );
         assert!(!start.code);
+    }
+
+    #[test]
+    fn without_a_game_now_and_normal_are_the_same_on_every_line() {
+        let mut status: serde_json::Value = serde_json::from_str(STATUS_IDLE).unwrap();
+        status["settings"]["fstrim.service"] = serde_json::json!({"current": "stopped"});
+        status["settings"]["nix-gc.service"] = serde_json::json!({"current": "running"});
+        let pages = pages(&snapshot(&status.to_string(), CONFIG), 0);
+        let table = &pages.overview.table;
+        assert!(table.len() > 2);
+        // in words and in state: nothing is changed while no game runs
+        for line in table {
+            assert_eq!(line.now, line.normal, "{}", line.title);
+            assert!(!line.changed, "{}", line.title);
+        }
+        let now = |title: &str| {
+            table
+                .iter()
+                .find(|line| line.title == title)
+                .map(|line| line.now.clone())
+                .unwrap()
+        };
+        assert_eq!(now("fstrim.service"), "Active (not running)");
+        assert_eq!(now("nix-gc.service"), "Active (running)");
+    }
+
+    #[test]
+    fn without_a_game_the_settings_say_what_the_general_profile_gives_the_next_one() {
+        let setting = |current: &str| SettingStatus {
+            current: Some(current.to_string()),
+            ..SettingStatus::default()
+        };
+        let row = |title: &str, value: &str| Row {
+            title: title.to_string(),
+            value: value.to_string(),
+            ..Row::default()
+        };
+        // a unit the general profile pauses: not running now, the pause set up
+        let unit = SettingLine::from_row(
+            "fstrim.service",
+            &setting("stopped"),
+            &row("fstrim.service", "Stopped"),
+            &[],
+            Some("Stopped"),
+        );
+        assert_eq!(unit.now, "Active (not running)");
+        assert_eq!(unit.pill.as_ref().unwrap().text, "Stopped during games");
+        assert_eq!(unit.normal, "Active (not running)");
+        assert_eq!(unit.by, "General profile (when a game runs)");
+        assert!(unit.upcoming && !unit.changed);
+        assert_eq!(
+            unit.chain[1],
+            "A game that starts gets Stopped from the general profile, unless a profile of its \
+             own says otherwise"
+        );
+        // one the profiles leave alone: the system's
+        let alone = SettingLine::from_row(
+            "nix-gc.service",
+            &setting("running"),
+            &row("nix-gc", "Running"),
+            &[],
+            None,
+        );
+        assert_eq!(
+            (alone.now.as_str(), alone.by.as_str()),
+            ("Active (running)", "System")
+        );
+        // while a game runs, GameCore's doing says so
+        let mut game = Game {
+            key: "3400960".to_string(),
+            ..Game::default()
+        };
+        game.why
+            .fields
+            .free
+            .insert("fstrim.service".to_string(), Origin::General);
+        let held = SettingLine::from_row(
+            "fstrim.service",
+            &SettingStatus {
+                current: Some("stopped".to_string()),
+                set: Some("stopped".to_string()),
+                restore: Some("running".to_string()),
+                ..SettingStatus::default()
+            },
+            &row("fstrim.service", "Stopped"),
+            &[game],
+            Some("Stopped"),
+        );
+        assert_eq!(
+            (held.now.as_str(), held.normal.as_str()),
+            ("Stopped by GameCore", "Active (running)")
+        );
+        assert_eq!(held.by, "General profile");
+    }
+
+    #[test]
+    fn games_seen_once_without_a_profile_of_their_own_are_offered_last_played_first() {
+        let mut snapshot = snapshot(STATUS_WITH_GAME, CONFIG);
+        let seen = |key: &str, name: &str, by: &str, last_seen: u64| protocol::SeenGame {
+            key: key.to_string(),
+            name: name.to_string(),
+            by: by.to_string(),
+            regex: (by == "regex").then(|| "wine-games".to_string()),
+            last_seen,
+            starts: 1,
+            ..protocol::SeenGame::default()
+        };
+        let now = 1_800_000_000;
+        snapshot.seen = vec![
+            seen(
+                "1366540",
+                "Dyson Sphere Program",
+                "steam",
+                now - 31 * 86_400,
+            ),
+            seen("hots.exe", "Heroes of the Storm", "regex", now - 2 * 3600),
+            // a game with a profile of its own is no longer offered
+            protocol::SeenGame {
+                has_profile: true,
+                ..seen("1942280", "Brotato", "steam", now)
+            },
+        ];
+        let detected = pages(&snapshot, now).profiles.detected;
+        assert_eq!(
+            detected
+                .iter()
+                .map(|line| (line.name.as_str(), line.how.as_str(), line.last.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "Heroes of the Storm",
+                    "By the regex profile \u{201c}wine-games\u{201d}",
+                    "2 h ago"
+                ),
+                ("Dyson Sphere Program", "By Steam", "31 days ago"),
+            ]
+        );
+        assert_eq!(detected[0].starts, "1 start");
+    }
+
+    #[test]
+    fn a_game_with_a_profile_of_its_own_says_so_above_the_table_as_the_table_does() {
+        let mut status: serde_json::Value = serde_json::from_str(STATUS_WITH_GAME).unwrap();
+        let own = serde_json::json!({"kind": "game", "key": "3493540"});
+        status["games"][0]["why"]["layers"] = serde_json::json!([{"kind": "general"}, own]);
+        status["games"][0]["why"]["fields"]["x3d_mode"] = own.clone();
+        status["games"][0]["why"]["fields"]["inhibit_idle"] = own;
+        let pages = pages(&snapshot(&status.to_string(), CONFIG), 1795951026 + 185);
+        assert_eq!(
+            pages.overview.games[0].subtitle,
+            "Steam AppId 3493540 \u{00b7} running for 3 min \u{00b7} 2 settings from its own \
+             profile, 1 from the general profile"
+        );
+        let x3d = pages
+            .overview
+            .table
+            .iter()
+            .find(|line| line.title == "X3D mode")
+            .unwrap();
+        assert_eq!(x3d.by, "Transport Fever 3");
     }
 
     #[cfg(feature = "measure")]
@@ -3197,7 +4217,7 @@ mod tests {
         let general = row(&pages.profiles.general, "vm.compaction_proactiveness");
         assert_eq!(general.value, "0");
         assert!(
-            general.subtitle.starts_with("Set here"),
+            general.subtitle.starts_with("Own setting"),
             "{}",
             general.subtitle
         );
@@ -3234,14 +4254,14 @@ mod tests {
         let general = row(&pages.profiles.general, "Power profile");
         assert_eq!(
             (general.value.as_str(), general.subtitle.as_str()),
-            ("Balanced", "Set here")
+            ("Balanced", "Own setting")
         );
         let of = |index: usize| row(&pages.profiles.games[index].rows, "Power profile").clone();
         assert_eq!(of(0).value, "Power saver");
         assert_eq!(of(1).value, "Leave alone");
         assert_eq!(
             (of(2).value.as_str(), of(2).subtitle.as_str()),
-            ("Balanced", "Not set here \u{00b7} from the general profile")
+            ("Balanced", "Inherited from the general profile")
         );
         assert!(pages.profiles.games[0]
             .subtitle
@@ -3266,7 +4286,7 @@ mod tests {
         );
         assert_eq!(
             power.subtitle,
-            "Set here\nSkipped on this machine: it does not offer the power profile \u{201c}Performance\u{201d}."
+            "Own setting\nSkipped on this machine: it does not offer the power profile \u{201c}Performance\u{201d}."
         );
         // also where the value is only inherited: it is what the game would get
         let inherited = layer_rows(&Layer::default(), &[(Origin::General, &general)], &machine);
@@ -3417,7 +4437,7 @@ mod tests {
     #[test]
     fn the_sched_ext_scheduler_is_shown_with_its_mode_and_a_wish_that_waits() {
         assert_eq!(setting_title("sched_ext"), "sched_ext scheduler");
-        assert_eq!(state_text("sched_ext", "none"), "None (kernel scheduler)");
+        assert_eq!(state_text("sched_ext", "none"), "Kernel scheduler");
         assert_eq!(
             state_text("sched_ext", "scx_lavd/gaming"),
             "scx_lavd (Gaming)"
@@ -3446,7 +4466,7 @@ mod tests {
         assert_eq!(sched.pill, pill("Set by GameCore", Tone::Active));
         assert_eq!(
             sched.subtitle,
-            "Returns to None (kernel scheduler) when the last game that wants it ends\n\
+            "Returns to Kernel scheduler when the last game that wants it ends\n\
              Waiting: Other game (bpf.exe) wants scx_bpfland (Auto), set once the game that \
              started first ends"
         );
@@ -3602,9 +4622,10 @@ mod tests {
         }
         let pages = pages(&snapshot, 0);
         let game = &pages.overview.games[0];
-        assert!(game
-            .subtitle
-            .ends_with("general profile \u{2192} game profile"));
+        assert!(game.subtitle.ends_with(
+            "1 setting from its own profile, 1 from the regex profile \u{201c}gone\u{201d}, \
+             1 from the general profile"
+        ));
         let x3d = row(&game.rows, "X3D mode");
         assert_eq!(
             (x3d.value.as_str(), x3d.subtitle.as_str()),
@@ -3756,17 +4777,18 @@ mod tests {
         let profiles = pages(&snapshot(STATUS_IDLE, CONFIG), 0).profiles;
         assert_eq!(
             profiles.source,
-            "From /etc/gamecore/config.toml (declarative, read-only)."
+            "From /etc/gamecore/config.toml (declarative, read-only; on NixOS \
+             services.gamecore.settings). The general profile is [default] there."
         );
         let x3d = row(&profiles.general, "X3D mode");
         assert_eq!(
             (x3d.value.as_str(), x3d.subtitle.as_str()),
-            ("Cache", "Set here")
+            ("Cache", "Own setting")
         );
         let split = row(&profiles.general, "Split-lock mitigation");
         assert!(split
             .subtitle
-            .starts_with("Not set here \u{00b7} from the built-in default\nNot written:"));
+            .starts_with("Inherited from the built-in default\nNot written:"));
         assert_eq!(split.pill.as_ref().unwrap().text, "No effect here");
 
         let brotato = &profiles.games[0];
@@ -3786,7 +4808,7 @@ mod tests {
         let inherited = row(&wow.rows, "X3D mode");
         assert_eq!(
             (inherited.value.as_str(), inherited.subtitle.as_str()),
-            ("Cache", "Not set here \u{00b7} from the general profile")
+            ("Cache", "Inherited from the general profile")
         );
     }
 
@@ -3890,20 +4912,17 @@ mod tests {
             (x3d.value.as_str(), x3d.subtitle.as_str()),
             (
                 "Frequency",
-                "Not set here \u{00b7} from the regex profile \u{201c}wine-games\u{201d}"
+                "Inherited from the regex profile \u{201c}wine-games\u{201d}"
             )
         );
         let start = row(&wow.rows, "Start command");
         assert_eq!(
             (start.value.as_str(), start.subtitle.as_str()),
-            ("notify-send hi", "Set here")
+            ("notify-send hi", "Own setting")
         );
         assert!(start.code);
         let power = row(&wow.rows, "Power profile");
-        assert_eq!(
-            power.subtitle,
-            "Not set here \u{00b7} from the general profile"
-        );
+        assert_eq!(power.subtitle, "Inherited from the general profile");
     }
 
     #[test]
@@ -4752,10 +5771,10 @@ mod tests {
 
     #[test]
     fn priorities_and_cores_are_shown_in_words_and_pinning_says_what_it_is() {
-        assert_eq!(nice_text(Nice::Value(-5)), "-5 (higher priority)");
-        assert_eq!(io_text("best-effort/0"), "Best effort, level 0");
-        assert_eq!(io_text("none"), "None (from the CPU priority)");
-        assert_eq!(cores_text("cache"), "Cores with the larger L3 cache");
+        assert_eq!(nice_text(Nice::Value(-5)), "-5 (higher)");
+        assert_eq!(io_text("best-effort/0"), "Best effort 0");
+        assert_eq!(io_text("none"), "From CPU priority");
+        assert_eq!(cores_text("cache"), "Cache cores");
         assert_eq!(cores_text("0-3"), "CPUs 0-3");
 
         let machine = Machine {
@@ -4769,7 +5788,7 @@ mod tests {
         };
         let rows = layer_rows(&game, &[], &machine);
         let pin = rows.iter().find(|row| row.title == "Pin to cores").unwrap();
-        assert_eq!(pin.value, "Cores with the larger L3 cache");
+        assert_eq!(pin.value, "Cache cores");
         assert!(
             pin.subtitle.contains("Here: CPUs 0-7,16-23"),
             "{}",
@@ -4826,9 +5845,7 @@ mod tests {
             },
         );
         assert_eq!(row.value, "Not set");
-        assert!(row
-            .subtitle
-            .contains("Cores with the larger L3 cache, which is not set here"));
+        assert!(row.subtitle.contains("Cache cores, which is not set here"));
         let row = thread_row(
             "cpu_weight",
             &GameSetting {
@@ -4844,10 +5861,7 @@ mod tests {
             row.subtitle,
             "Set on app-steam@1.scope (user 1000), which holds 57 processes; all of them share it; it goes back to [not set]"
         );
-        assert_eq!(
-            weight_text(CpuWeight::Value(100)),
-            "100 (systemd's default)"
-        );
+        assert_eq!(weight_text(CpuWeight::Value(100)), "100 (default)");
     }
 
     /// Every row subtitle of `pages`, with where it is.
@@ -4962,5 +5976,392 @@ mod tests {
             inherited_text(Field::PowerProfile, &inherited),
             ("Performance".to_string(), Origin::Builtin)
         );
+    }
+
+    #[test]
+    fn where_something_of_the_general_profile_is_named_is_said_in_the_windows_words() {
+        let (line, details) =
+            named_in_general_profile("Units", &["units"], "/etc/gamecore/config.toml");
+        assert_eq!(
+            line,
+            "Units are named in the configuration file, in the general profile ([default.units])"
+        );
+        assert!(details.contains("/etc/gamecore/config.toml under [default.units]"));
+        assert!(details.contains("services.gamecore.settings.default.units"));
+        let (line, _) = named_in_general_profile("Free settings", &["sysfs", "sysctl"], "/x.toml");
+        assert!(
+            line.ends_with("([default.sysfs], [default.sysctl])"),
+            "{line}"
+        );
+        // the pages the rows link to have the sections
+        for ((page, section), text) in [
+            (UNITS_DOCS, include_str!("../../docs/quiet.md")),
+            (FREE_DOCS, include_str!("../../docs/free-settings.md")),
+        ] {
+            assert!(
+                anchors(text).iter().any(|anchor| anchor == section),
+                "docs/{page} has no #{section}"
+            );
+        }
+        // the profiles page says once what [default] is called here
+        let pages = pages(&socket_snapshot(true), 0);
+        assert!(
+            pages
+                .profiles
+                .source
+                .contains("the general profile is [default] there"),
+            "{}",
+            pages.profiles.source
+        );
+    }
+
+    #[test]
+    fn what_a_profile_sets_itself_is_listed_group_by_group() {
+        let layer = Layer {
+            x3d_mode: Some(config::X3dMode::Frequency),
+            nice: Some(Nice::Value(-5)),
+            start: Some("notify-send hi".into()),
+            free: [("vm.compaction_proactiveness".to_string(), "0".to_string())].into(),
+            ..Layer::default()
+        };
+        let all = set_here(&layer);
+        let set: Vec<(Group, &str, &str)> = all
+            .iter()
+            .map(|(group, title, value)| (*group, title.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(
+            set,
+            [
+                (Group::Processor, "X3D mode", "Frequency"),
+                (Group::Priorities, "CPU priority (nice)", "-5 (higher)"),
+                (Group::Commands, "Start command", "notify-send hi"),
+                (Group::Free, "vm.compaction_proactiveness", "0"),
+            ]
+        );
+        assert!(set_here(&Layer::default()).is_empty());
+    }
+
+    #[test]
+    fn a_setting_right_now_belongs_to_the_group_of_its_field() {
+        assert_eq!(setting_group("x3d_mode"), Group::Processor);
+        assert_eq!(setting_group("split_lock_mitigate"), Group::Processor);
+        assert_eq!(setting_group("power_profile"), Group::Power);
+        assert_eq!(setting_group("sched_ext"), Group::Scheduler);
+        assert_eq!(setting_group("idle_inhibitor"), Group::Quiet);
+        assert_eq!(setting_group("nix-gc.service"), Group::Quiet);
+        assert_eq!(setting_group("vm.compaction_proactiveness"), Group::Free);
+    }
+
+    #[test]
+    fn a_setting_right_now_names_the_profile_its_value_comes_from() {
+        let setting = |current: &str, set: Option<&str>, restore: Option<&str>| SettingStatus {
+            current: Some(current.to_string()),
+            set: set.map(str::to_string),
+            restore: restore.map(str::to_string),
+            ..SettingStatus::default()
+        };
+        let row = |value: &str| Row {
+            title: "X3D mode".to_string(),
+            value: value.to_string(),
+            ..Row::default()
+        };
+        let mut game = Game {
+            key: "3400960".to_string(),
+            name: "Oaken Tower (Steam 3400960)".to_string(),
+            ..Game::default()
+        };
+        game.why.fields.x3d_mode = Origin::General;
+        game.why.fields.free.insert(
+            "fstrim.service".to_string(),
+            Origin::Game {
+                key: "3400960".to_string(),
+            },
+        );
+        let games = [game];
+
+        // a game runs and the general profile set the value
+        let line = SettingLine::from_row(
+            "x3d_mode",
+            &setting("cache", Some("cache"), Some("frequency")),
+            &row("Cache"),
+            &games,
+            None,
+        );
+        assert_eq!(line.by, "General profile");
+        assert!(line.by_gamecore);
+        assert_eq!(line.normal, "Frequency");
+        assert_eq!(
+            line.chain,
+            ["Oaken Tower \u{2192} inherits from General profile: Cache"]
+        );
+
+        // no game: the system's own value
+        let line = SettingLine::from_row(
+            "x3d_mode",
+            &setting("frequency", None, None),
+            &row("Frequency"),
+            &[],
+            None,
+        );
+        assert_eq!(line.by, "System");
+        assert!(!line.by_gamecore);
+        assert_eq!(line.normal, "Frequency");
+
+        // a unit to be frozen that does not run: held, nothing changed it
+        let line = SettingLine::from_row(
+            "btrfs-scrub@-.service",
+            &setting("stopped", Some("frozen"), Some("stopped")),
+            &setting_row(
+                "btrfs-scrub@-.service",
+                &setting("stopped", Some("frozen"), Some("stopped")),
+                &Machine::default(),
+            ),
+            &games,
+            None,
+        );
+        assert_eq!(line.now, "Active (not running)");
+        assert_eq!(line.pill.as_ref().unwrap().text, "Nothing to pause");
+        assert!(!line.changed, "nothing was paused, nothing changed");
+        assert!(line.by_gamecore);
+
+        // a unit that does not run is not running, unless GameCore stopped it
+        let unit = Row {
+            title: "fstrim.service".to_string(),
+            value: "Stopped".to_string(),
+            ..Row::default()
+        };
+        let line = SettingLine::from_row(
+            "fstrim.service",
+            &setting("stopped", None, None),
+            &unit,
+            &[],
+            None,
+        );
+        assert_eq!(line.now, "Active (not running)");
+        let line = SettingLine::from_row(
+            "fstrim.service",
+            &setting("stopped", Some("stopped"), Some("running")),
+            &unit,
+            &games,
+            None,
+        );
+        assert_eq!(line.now, "Stopped by GameCore");
+        assert_eq!(line.normal, "Active (running)");
+        assert_eq!(line.by, "Oaken Tower");
+        assert_eq!(
+            line.chain,
+            ["Oaken Tower \u{2192} its own profile: Stopped"]
+        );
+    }
+
+    #[test]
+    fn the_table_right_now_has_each_games_own_settings_and_what_is_not_applied() {
+        let status: Status = serde_json::from_value(serde_json::json!({
+            "games": [{
+                "key": "3400960", "name": "Oaken Tower (Steam 3400960)", "pids": [1], "since": 0,
+                "settings": {
+                    "nice": {"skipped": {"value": "-5", "reason":
+                        "not with scx_lavd: it decides this itself (it reads the nice value as \
+                         a task's weight)"}},
+                    "io_priority": {"set": "best-effort/0", "threads": 3, "restore": ["none"]},
+                    "sched_ext": {"skipped": {"value": "scx_lavd/auto", "reason":
+                        "scx_lavd is not started while ananicy-cpp runs: …"}}
+                }
+            }],
+            "settings": {"sched_ext": {"current": "none"}}
+        }))
+        .unwrap();
+        let table = overview(
+            &status,
+            None,
+            &Machine::default(),
+            &Editing::Allowed,
+            None,
+            0,
+        )
+        .table;
+        let line = |title: &str| table.iter().find(|line| line.title == title).unwrap();
+        // the game's own: a line each, in their group
+        let nice = line("CPU priority (nice)");
+        assert_eq!(nice.group, Some(Group::Priorities));
+        assert_eq!(nice.now, "Not applied");
+        assert_eq!(nice.by, "Oaken Tower (Steam 3400960)");
+        assert_eq!(nice.pill, pill("Decided by scx_lavd", Tone::Neutral));
+        assert!(nice.dimmed);
+        assert!(
+            nice.details[0].starts_with("Set in this profile (-5), not applied: not with scx_lavd")
+        );
+        assert_eq!(line("I/O priority").by, "Oaken Tower (Steam 3400960)");
+        // one of the machine: the line it has, with the game's word on it
+        let scheduler = line("sched_ext scheduler");
+        assert_eq!(scheduler.pill, pill("Not applied", Tone::Neutral));
+        assert!(scheduler
+            .details
+            .iter()
+            .any(|detail| detail.starts_with("Oaken Tower (Steam 3400960): set in its profile (scx_lavd/auto), not applied: scx_lavd is not started")));
+        // the chain says it too, with who decides - for each kind of reason
+        assert_eq!(
+            scheduler.chain,
+            [
+                "Oaken Tower \u{2192} its profile: scx_lavd/auto \u{2013} not applied \
+              (blocked by ananicy-cpp)"
+            ]
+        );
+        for (setting, reason, said) in [
+            (
+                "nice",
+                "not with scx_lavd: it decides this itself (…)",
+                "decided by scx_lavd",
+            ),
+            (
+                "nice",
+                "scx_bpfland is running (not started by GameCore) and decides this itself (…)",
+                "decided by scx_bpfland",
+            ),
+            (
+                "nice",
+                "ananicy-cpp sets this for Wow.exe (rule in x.rules); GameCore leaves it alone",
+                "decided by ananicy-cpp",
+            ),
+            (
+                "x3d_mode",
+                "not while scx_lavd runs: the X3D mode is set before a scheduler starts \
+              and kept while it runs (…)",
+                "decided by scx_lavd",
+            ),
+            (
+                "sched_ext",
+                "scx_lavd is not started while ananicy-cpp runs: …",
+                "blocked by ananicy-cpp",
+            ),
+        ] {
+            assert_eq!(
+                held_label(setting, reason)
+                    .map(|label| label.to_lowercase())
+                    .as_deref(),
+                Some(said),
+                "{reason}"
+            );
+        }
+        assert_eq!(held_label("x3d_mode", "the kernel lacks it"), None);
+        // in the order of the groups: the scheduler before the priorities
+        let at = |title: &str| table.iter().position(|line| line.title == title).unwrap();
+        assert!(at("sched_ext scheduler") < at("CPU priority (nice)"));
+    }
+
+    #[test]
+    fn what_a_sched_ext_scheduler_decides_itself_is_set_in_the_profile_not_applied() {
+        let skipped = |name: &str, value: &str, reason: &str| {
+            thread_row(
+                name,
+                &GameSetting {
+                    skipped: Some(crate::model::Skipped {
+                        value: value.to_string(),
+                        reason: reason.to_string(),
+                    }),
+                    ..GameSetting::default()
+                },
+            )
+        };
+        let nice = skipped(
+            "nice",
+            "-5",
+            "not with scx_lavd: it decides this itself (it reads the nice value as a task's weight)",
+        );
+        assert!(nice.dimmed);
+        assert_eq!(nice.value, "Not applied");
+        assert_eq!(nice.pill, pill("Decided by scx_lavd", Tone::Neutral));
+        assert_eq!(
+            nice.subtitle,
+            "Set in this profile (-5), not applied: not with scx_lavd: it decides this itself \
+             (it reads the nice value as a task's weight)"
+        );
+        let x3d = skipped(
+            "x3d_mode",
+            "cache",
+            "not with scx_lavd: it decides this itself",
+        );
+        assert_eq!(x3d.title, "X3D mode now");
+        // a scheduler ananicy-cpp would get in the way of: how to turn it off
+        let scheduler = skipped(
+            "sched_ext",
+            "scx_lavd/auto",
+            "scx_lavd is not started while ananicy-cpp runs: ananicy-cpp sets nice for Wow.exe \
+             (rule in g.rules), which it reads as a task's weight - turn ananicy-cpp off to use \
+             it (docs/ananicy.md)",
+        );
+        assert_eq!(
+            scheduler.pill,
+            pill("Blocked by ananicy-cpp", Tone::Neutral)
+        );
+        assert!(scheduler
+            .subtitle
+            .starts_with("Set in this profile (scx_lavd/auto), not applied"));
+        assert!(
+            scheduler.subtitle.ends_with(ANANICY_OFF),
+            "{}",
+            scheduler.subtitle
+        );
+    }
+
+    #[test]
+    fn what_ananicy_cpp_sets_is_said_and_greyed_with_what_to_do() {
+        let skipped = thread_row(
+            "nice",
+            &GameSetting {
+                skipped: Some(crate::model::Skipped {
+                    value: "-5".to_string(),
+                    reason: "ananicy-cpp sets this for Wow.exe (rule in /etc/ananicy.d/g.rules); \
+                             GameCore leaves it alone"
+                        .to_string(),
+                }),
+                ..GameSetting::default()
+            },
+        );
+        assert!(skipped.dimmed);
+        assert!(
+            skipped
+                .subtitle
+                .contains("services.ananicy.enable = false;"),
+            "{}",
+            skipped.subtitle
+        );
+        assert!(skipped
+            .subtitle
+            .contains("sudo systemctl disable --now ananicy-cpp"));
+        let partly = thread_row(
+            "io_priority",
+            &GameSetting {
+                set: Some("best-effort/0".to_string()),
+                threads: 3,
+                ananicy: Some(
+                    "ananicy-cpp sets this for wineserver (rule in x.rules); GameCore leaves \
+                     those processes alone"
+                        .to_string(),
+                ),
+                ..GameSetting::default()
+            },
+        );
+        assert!(
+            partly
+                .subtitle
+                .contains("Ananicy-cpp sets this for wineserver"),
+            "{}",
+            partly.subtitle
+        );
+        let machine = Machine {
+            ananicy: [(
+                "wow.exe".to_string(),
+                [(
+                    "nice".to_string(),
+                    "ananicy-cpp sets this for Wow.exe".to_string(),
+                )]
+                .into(),
+            )]
+            .into(),
+            ..Machine::default()
+        };
+        assert!(machine.ananicy_has("Wow.exe", Field::Nice).is_some());
+        assert!(machine.ananicy_has("wow.exe", Field::IoPriority).is_none());
     }
 }

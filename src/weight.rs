@@ -231,6 +231,8 @@ pub struct Weights {
     games: BTreeMap<String, Seen>,
     saved: String,
     said: BTreeSet<String>,
+    /// A running ananicy-cpp: a process it puts into a cgroup of its own keeps that.
+    ananicy: Option<crate::ananicy::Ananicy>,
 }
 
 impl Weights {
@@ -262,7 +264,14 @@ impl Weights {
             games: BTreeMap::new(),
             saved: String::new(),
             said: BTreeSet::new(),
+            ananicy: None,
         }
+    }
+
+    /// A running ananicy-cpp, or None: where one of its rules puts a game's process into a
+    /// cgroup (`cgroup`), the weight of the game's unit is left alone.
+    pub fn set_ananicy(&mut self, ananicy: Option<crate::ananicy::Ananicy>) {
+        self.ananicy = ananicy;
     }
 
     /// The settings that do nothing or are not there on this machine; `cpu_weight` among them
@@ -296,6 +305,7 @@ impl Weights {
             skipped: skipped.clone(),
             unit: unit.as_ref().map(Unit::to_string),
             processes: *processes,
+            ananicy: None,
         })
     }
 
@@ -335,8 +345,17 @@ impl Weights {
             };
             // the cgroup of the first of its processes that is still there
             let text = game.pids.iter().find_map(|pid| {
-                fs::read_to_string(self.proc_root.join(pid.to_string()).join("cgroup")).ok()
+                let text =
+                    fs::read_to_string(self.proc_root.join(pid.to_string()).join("cgroup")).ok()?;
+                Some((*pid, text))
             });
+            // ananicy-cpp puts that process into a cgroup of its own: the unit is not its
+            let theirs = text.as_ref().and_then(|(pid, _)| {
+                let ananicy = self.ananicy.as_ref()?;
+                let name = crate::ananicy::process_name(&self.proc_root, *pid)?;
+                ananicy.held(&name).remove(CPU_WEIGHT)
+            });
+            let text = text.map(|(_, text)| text);
             let Some(text) = text else {
                 // Its processes are gone: the game is ending (or restarting within the grace
                 // time). Nothing is new to say; the unit it had keeps the weight until the game
@@ -349,7 +368,11 @@ impl Weights {
                 }
                 continue;
             };
-            let (unit, skipped) = match unit_of(&text) {
+            let found = match theirs {
+                Some(reason) => Err(format!("{reason}; GameCore leaves it alone")),
+                None => unit_of(&text),
+            };
+            let (unit, skipped) = match found {
                 Err(reason) => (
                     None,
                     Some(Skipped {
@@ -743,6 +766,39 @@ mod tests {
         weights.restore_all();
         assert_eq!(memory.get(STEAM_UNIT), "200");
         assert_eq!(memory.get("gc-other.service"), "777");
+    }
+
+    #[test]
+    fn a_process_ananicy_cpp_puts_into_a_cgroup_keeps_it_and_its_unit_its_weight() {
+        let dir = TempDir::new("weight-ananicy");
+        place(&dir, 100, "/system.slice/gc-pin.service", 1);
+        fs::write(dir.path().join("proc/100/cmdline"), b"/games/hog\0").unwrap();
+        let etc = dir.path().join("etc/ananicy.d");
+        fs::create_dir_all(&etc).unwrap();
+        fs::write(
+            etc.join("x.rules"),
+            "{\"name\": \"hog\", \"cgroup\": \"cpu80\"}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("proc/9")).unwrap();
+        fs::write(dir.path().join("proc/9/comm"), "ananicy-cpp\n").unwrap();
+        let ananicy = crate::ananicy::find(&dir.path().join("proc"), &dir.path().join("etc"));
+        let memory = Memory::default();
+        let mut weights = weights(&dir, &memory);
+        weights.set_ananicy(ananicy);
+        weights.apply(&[game("hog", 100, Some("1000"))]);
+        assert_eq!(memory.get("gc-pin.service"), NOT_SET);
+        let skipped = weights.status("hog").unwrap().skipped.unwrap();
+        assert!(
+            skipped
+                .reason
+                .starts_with("ananicy-cpp sets this for hog (rule in "),
+            "{}",
+            skipped.reason
+        );
+        weights.set_ananicy(None);
+        weights.apply(&[game("hog", 100, Some("1000"))]);
+        assert_eq!(memory.get("gc-pin.service"), "1000");
     }
 
     #[test]

@@ -236,6 +236,73 @@ with subtest("Change: another mode for a running game is switched at once"):
     end_game("lavd")
     wait_for("back to none", lambda: running() == "none", 5)
 
+def game_pid(game: str) -> str:
+    return machine.succeed(f"systemctl show -p MainPID --value gc-{game}").strip()
+
+
+def nice_of(pid: str) -> str:
+    # field 19 of stat; the fields are counted after the program name in parentheses
+    stat = machine.succeed(f"cat /proc/{pid}/stat")
+    return stat[stat.rindex(")") + 2 :].split()[16]
+
+
+def game_status(key: str) -> dict[str, Any]:
+    games = [game for game in result("bob", "status")["games"] if game["key"] == key]
+    assert len(games) == 1, games
+    return games[0]
+
+
+with subtest("X3D: set before the scheduler starts, kept while it runs, back after it"):
+    # a stand-in for the driver's file: the VM's processor has no X3D cache
+    mode = "/sys/bus/platform/drivers/amd_x3d_vcache/AMDI0101:00/amd_x3d_mode"
+    machine.succeed(
+        "mount -t tmpfs x3d /sys/bus/platform/drivers && "
+        "mkdir -p /sys/bus/platform/drivers/amd_x3d_vcache/AMDI0101:00 && "
+        f"echo frequency > {mode}"
+    )
+    # a new mount namespace for the service: one that has the file (a reload would not see it)
+    machine.succeed(f"systemctl restart {SERVICE}")
+    machine.wait_for_unit(SERVICE)
+
+    def x3d_state() -> str:
+        status, output = call("bob", "hardware")
+        return json.loads(output)["settings"]["x3d_mode"]["state"] if status == 0 else ""
+
+    wait_for("the X3D mode can be set", lambda: x3d_state() == "applicable", 30)
+    seen = len(journal().splitlines())
+
+    def since(pattern: str) -> int:
+        """Where the first line after `seen` that matches is, among the lines after it."""
+        new = journal().splitlines()[seen:]
+        found = [index for index, line in enumerate(new) if re.search(pattern, line)]
+        assert found, f"no line {pattern!r}:\n" + "\n".join(new[-40:])
+        return found[0]
+
+    # at the start: the mode first, then the scheduler, in the same scan
+    start_game("x3d")
+    wait_for("scx_lavd for x3d.exe", lambda: running() == "scx_lavd/auto", 10)
+    assert machine.succeed(f"cat {mode}").strip() == "cache"
+    assert since(r"^x3d_mode: frequency -> cache$") < since(r"^sched_ext: none -> scx_lavd/auto$")
+    # while it runs another game's mode is held back, with why
+    start_game("freq")
+    time.sleep(2)
+    assert machine.succeed(f"cat {mode}").strip() == "cache"
+    held = game_status("freq.exe")["settings"]["x3d_mode"]["skipped"]
+    assert held["value"] == "frequency", held
+    assert held["reason"].startswith("not while scx_lavd runs: the X3D mode is set before"), held
+    end_game("freq")
+    # at the end: the scheduler first, the mode after it
+    end_game("x3d")
+    wait_for("back to none", lambda: running() == "none", 5)
+    wait_for("the mode back", lambda: machine.succeed(f"cat {mode}").strip() == "frequency", 10)
+    assert since(r"^sched_ext: scx_lavd/auto -> none \(restored\)$") < since(
+        r"^x3d_mode: cache -> frequency \(restored\)$"
+    )
+    machine.succeed("umount /sys/bus/platform/drivers")
+    machine.succeed(f"systemctl restart {SERVICE}")
+    machine.wait_for_unit(SERVICE)
+    wait_for("the X3D mode gone again", lambda: x3d_state() not in ("applicable", ""), 30)
+
 with subtest("Restart: a restart and a kill of the service with a game running"):
     switch("scx_bpfland", "server")
     start_game("lavd")
@@ -353,6 +420,82 @@ with subtest("Fresh: scx_loader restarted with another configuration, GameCore n
     result("alice", "profiles.set", {"profile": gaming})
     result("alice", "profiles.delete", {"profile": {"kind": "game", "key": "pan2.exe"}})
     assert main_pid() == pid, "GameCore was not restarted"
+
+with subtest("Locked: what the scheduler decides itself is not written; ananicy-cpp keeps one off"):
+    # a profile that names a scheduler and sets what it decides itself: refused, with the way out
+    machine.succeed(
+        "printf '[games.\"x.exe\"]\\nscx_scheduler = \"scx_lavd\"\\nnice = -5\\npin_cores = \"0-1\"\\n' "
+        "> /tmp/both.toml"
+    )
+    status, output = machine.execute("gamecore check /tmp/both.toml --no-hardware 2>&1")
+    assert status != 0, output
+    assert (
+        'scx_scheduler = "scx_lavd" and nice, pin_cores in one profile: scx_lavd decides these itself' in output
+    ), output
+    status, output = call(
+        "alice",
+        "profiles.set",
+        {"profile": {"kind": "game", "key": "x.exe", "scx_scheduler": "scx_lavd", "nice": -5}},
+    )
+    assert status == 1 and "(invalid_profile," in output, output
+    assert "scx_lavd decides it itself" in output, output
+    # inherited: noted by the check, not written while the scheduler runs; the I/O priority is
+    check = machine.succeed("gamecore check /etc/gamecore/config.toml --no-hardware")
+    assert (
+        "note: games.locked.exe: nice is not applied: not with "
+        "scx_lavd: it decides this itself" in check
+    ), check
+    # the I/O priority needs an I/O scheduler that honours it; the disk gets one
+    machine.succeed("echo bfq > /sys/block/vda/queue/scheduler")
+    machine.succeed(f"systemctl reload {SERVICE}")
+    wait_for(
+        "io_priority applicable",
+        lambda: len(lines(r"^io_priority: now applicable on this machine: the I/O scheduler bfq on ")) == 1,
+    )
+    start_game("locked")
+    wait_for("scx_lavd for locked.exe", lambda: running() == "scx_lavd/auto", 10)
+    pid = game_pid("locked")
+    wait_for("the I/O priority is set", lambda: machine.succeed(f"ionice -p {pid}").strip() == "best-effort: prio 0", 5)
+    time.sleep(2)
+    assert nice_of(pid) == "0", "nice is the scheduler's"
+    game = game_status("locked.exe")
+    skipped = game["settings"]["nice"]["skipped"]
+    assert skipped["value"] == "-5", skipped
+    assert skipped["reason"].startswith("not with scx_lavd: it decides this itself"), skipped
+    assert "nice -5 (not applied: not with scx_lavd" in game["profile"], game["profile"]
+    said = lines(r"^nice: '-5' for locked\.exe is not set: not with scx_lavd: it decides this itself")
+    assert len(said) == 1, said
+    end_game("locked")
+    wait_for("back to none", lambda: running() == "none", 5)
+
+    # ananicy-cpp runs, and a rule of it sets nice (for a program that is no game): every
+    # scheduler reads that as the weight, so none is started, and it is said why
+    machine.succeed("systemctl start ananicy-cpp")
+    hardware = json.loads(machine.succeed("gamecore hardware --json"))["ananicy"]
+    assert hardware["sets"]["nice"].startswith("for helper (rule in /etc/ananicy.d/10-tools/helper.rules"), hardware
+    assert set(hardware["schedulers"]) == INSTALLED, hardware["schedulers"]
+    tip = [t for t in json.loads(machine.succeed("gamecore advice --json"))["tips"] if t["id"] == "ananicy"][0]
+    assert tip["outcome"] == "hint" and "Turn it off" in tip["remedy"]["text"], tip
+    assert "note: games.lavd.exe: scx_lavd is not started while ananicy-cpp runs" in machine.succeed(
+        "gamecore check /etc/gamecore/config.toml"
+    )
+    start_game("lavd")
+    time.sleep(3)
+    assert running() == "none", running()
+    assert setting()["set"] is None, setting()
+    skipped = game_status("lavd.exe")["settings"]["sched_ext"]["skipped"]
+    assert skipped["value"] == "scx_lavd/gaming", skipped
+    assert skipped["reason"].startswith(
+        "scx_lavd is not started while ananicy-cpp runs: ananicy-cpp sets nice for helper (rule in "
+    ), skipped
+    said = lines(r"^sched_ext: 'scx_lavd/gaming' for lavd\.exe is not set: scx_lavd is not started while ananicy-cpp")
+    assert len(said) == 1, said
+    # ananicy-cpp stops: with the next look the scheduler starts, without a restart of GameCore
+    machine.succeed("systemctl stop ananicy-cpp")
+    machine.succeed(f"systemctl reload {SERVICE}")
+    wait_for("scx_lavd once ananicy-cpp is gone", lambda: running() == "scx_lavd/gaming", 15)
+    end_game("lavd")
+    wait_for("back to none", lambda: running() == "none", 5)
 
 with subtest("Missing: a scheduler scx_loader does not list, and no scx_loader at all"):
     checked = machine.succeed("gamecore check /etc/gamecore/config.toml")

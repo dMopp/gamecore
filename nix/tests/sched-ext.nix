@@ -17,6 +17,12 @@
 #                auto and the status says so; the socket refuses to save it with that scheduler
 #   fresh        scx_loader restarted with another configuration while GameCore runs: the
 #                command, the socket and the next game start have the new modes
+#   locked       what a scheduler decides itself (nice, cores …) is not written for its game,
+#                inherited or not; a profile that sets both is refused. While ananicy-cpp runs
+#                with a rule that sets nice, no scheduler is started; once it stops, it is
+#   x3d          the X3D mode (a stand-in for the driver's file) is set before the scheduler
+#                starts and kept while it runs: another game's mode is held back; at the end
+#                the scheduler goes first, the mode after it
 #   missing      a scheduler scx_loader does not list, or lists but whose program is not
 #                installed, is passed over with a remark - unless forced; without scx_loader
 #                the setting is not applicable, with the reason
@@ -39,6 +45,13 @@ let
     exec systemd-run --quiet --collect --unit="$unit" --uid=bob --property=Type=exec \
       --setenv=WAYLAND_DISPLAY=wayland-gc \
       ${pkgs.bash}/bin/bash -c 'exec -a "$0" ${shamGame}/bin/shamgame "$@"' "$@"
+  '';
+
+  # A stand-in for ananicy-cpp: a process of that name that does nothing. GameCore only looks
+  # for the process and reads the rules below /etc/ananicy.d, as ananicy-cpp does.
+  fakeAnanicy = pkgs.writeCBin "ananicy-cpp" ''
+    #include <unistd.h>
+    int main(void) { for (;;) pause(); }
   '';
 
   # Three of the schedulers, so that scx_loader lists others whose program is not installed.
@@ -86,6 +99,15 @@ in
     systemd.services.scx_loader.wantedBy = lib.mkForce [ ];
 
     environment.systemPackages = [ game ];
+    # an I/O scheduler that honours the I/O priority, switched on by the test (subtest locked)
+    boot.kernelModules = [ "bfq" ];
+
+    # ananicy-cpp, not started at boot, with a rule for some program that is no game (a line of
+    # our own, in the form of CachyOS's rules): its nice reaches every scheduler as the weight
+    systemd.services.ananicy-cpp.serviceConfig.ExecStart = "${fakeAnanicy}/bin/ananicy-cpp";
+    environment.etc."ananicy.d/10-tools/helper.rules".text = ''
+      {"name": "helper", "nice": 10}
+    '';
 
     services.gamecore = {
       enable = true;
@@ -97,6 +119,15 @@ in
           disable_split_lock = false;
           power_profile = "keep";
         };
+        # nice and the I/O priority for the game with the scheduler: nice is the scheduler's
+        regex = [
+          {
+            name = "priorities";
+            pattern = "locked\\.exe$";
+            nice = -5;
+            io_priority = "best-effort/0";
+          }
+        ];
         games = {
           "lavd.exe" = {
             scx_scheduler = "scx_lavd";
@@ -112,6 +143,14 @@ in
           };
           # no such scheduler in scx_loader's list
           "unknown.exe".scx_scheduler = "scx_nothere";
+          # a scheduler of its own, the priorities from the regex profile below
+          "locked.exe".scx_scheduler = "scx_lavd";
+          # the X3D mode together with a scheduler, and another mode without one
+          "x3d.exe" = {
+            scx_scheduler = "scx_lavd";
+            x3d_mode = "cache";
+          };
+          "freq.exe".x3d_mode = "frequency";
           # in the list, but its program is not installed
           "rusty.exe".scx_scheduler = "scx_rusty";
         };

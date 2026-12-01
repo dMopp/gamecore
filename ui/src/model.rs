@@ -60,6 +60,8 @@ pub struct GameSetting {
     /// `cpu_weight`: the systemd unit that got it, and how many processes that holds.
     pub unit: Option<String>,
     pub processes: Option<usize>,
+    /// ananicy-cpp sets it for some processes of the game, which GameCore leaves to it.
+    pub ananicy: Option<String>,
 }
 
 /// A temporary override of a running game's settings.
@@ -251,6 +253,26 @@ pub struct Hardware {
     pub settings: BTreeMap<String, Support>,
     /// Mains or battery; only on a machine with a battery.
     pub power: Option<Power>,
+    /// A running ananicy-cpp; daemons from before do not say.
+    pub ananicy: Option<Ananicy>,
+}
+
+/// ananicy-cpp as the daemon sees it: it sets some of GameCore's settings itself.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Ananicy {
+    /// `ananicy-cpp`, or `ananicy` for the older one.
+    pub program: String,
+    pub pid: u32,
+    pub dir: String,
+    pub rules: usize,
+    /// Per game profile (program name) its rules name, the settings GameCore leaves to it,
+    /// each with why.
+    pub games: BTreeMap<String, BTreeMap<String, String>>,
+    /// What its rules set on this machine (`nice`, `sched` …), each with a rule that does.
+    pub sets: BTreeMap<String, String>,
+    /// The sched_ext schedulers GameCore does not start while it runs, each with why.
+    pub schedulers: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]

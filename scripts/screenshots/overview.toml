@@ -1,0 +1,16 @@
+# The configuration behind docs/images/overview.png (scripts/screenshots.sh): a Steam game with
+# a profile of its own, and two units the general profile pauses while a game runs.
+version = 1
+
+[default]
+x3d_mode = "cache"
+power_profile = "performance"
+
+[default.units]
+"btrfs-scrub@-.service" = "frozen"
+"nix-gc.service" = "stopped"
+
+[games.1942280]
+name = "Brotato"
+inhibit_idle = true
+nice = -5

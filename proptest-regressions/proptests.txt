@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc cecb06fec96f3e5a23d46254ee21f76e56c698ff6564e03bd9c6a5d8707d1039 # shrinks to general = Layer { x3d_mode: None, disable_split_lock: None, power_profile: None, scx_scheduler: Some(Named("0")), scx_mode: None, inhibit_idle: None, nice: None, cpu_weight: None, io_priority: None, pin_cores: None, start: None, stop: None, free: {"kernel.sched_autogroup_enabled": Some("0")} }, rule = Layer { x3d_mode: None, disable_split_lock: None, power_profile: None, scx_scheduler: None, scx_mode: None, inhibit_idle: None, nice: None, cpu_weight: None, io_priority: None, pin_cores: None, start: None, stop: None, free: {} }, game = Layer { x3d_mode: None, disable_split_lock: None, power_profile: None, scx_scheduler: None, scx_mode: None, inhibit_idle: None, nice: None, cpu_weight: None, io_priority: None, pin_cores: None, start: None, stop: None, free: {} }, priority = 0, listed = false

@@ -10,6 +10,95 @@ change behaviour, the configuration format (`version` in the file) and the socke
 
 Pull requests add their entry here.
 
+## [0.1.0] - 2026-12-02
+
+The first stable version. Since 0.1.0-beta.3: a new window, the games GameCore has seen start,
+GameCore and ananicy-cpp or a sched_ext scheduler no longer writing the same settings in turn,
+a safety net for paused units, and a lighter daemon.
+
+### Added
+
+- **Next to ananicy-cpp:** where ananicy-cpp runs and its rules name a process of a game,
+  GameCore leaves to it what the rule sets – `nice` (for `nice`, `latency_nice`, `sched`),
+  `io_priority` (`ioclass`), `cpu_weight` (`cgroup`) and `pin_cores` (`cpuset`) – instead of
+  both writing in turn. The rules are read as ananicy-cpp reads them (types, overrides,
+  `name_regex`, `ananicy.conf`, broken lines passed over). Status, `gamecore hardware`,
+  `gamecore check`, the window (greyed rows, "Set in this profile, not applied") and a new tip
+  `ananicy` in `gamecore advice`, which recommends turning ananicy-cpp off, say so. A sched_ext
+  scheduler that reads what its rules set (the nice value, the class, cgroups, cores) is not
+  started while it runs. Why off is better, with sources: [docs/ananicy.md](docs/ananicy.md).
+- **What a sched_ext scheduler decides itself is not written:** while a game's profile names a
+  scheduler, GameCore runs one for another game, or one runs that GameCore did not start,
+  `nice`, `cpu_weight`, `pin_cores` and the free settings of the kernel's scheduler are left
+  alone, with the reason in the status, the log and the window; `io_priority` stays. The X3D
+  mode is set before the scheduler starts, kept while one runs, and put back after it. The
+  table per scheduler, from their sources: [docs/sched-ext.md](docs/sched-ext.md#what-a-scheduler-decides-itself).
+- **The window's table "Settings right now"** has a line for the priorities and cores of each
+  running game, and marks what a profile sets that is not applied, with why.
+- **Games seen starting:** the daemon notes every game it begins to look after – key, name,
+  what made it a game, first and last start, how often, who played it – in
+  `/var/lib/gamecore/seen.json` (at most 500, the one started longest ago goes first; a broken
+  file is put aside). Only real starts count: not a game taken over after a restart, never an
+  ignored program, an app Steam calls an application or a tool, or Steam's install scripts.
+  The socket gives the list with `games.seen` (for everyone, with `has_profile` for each) and
+  takes games off it with `games.forget` (profile rights); protocol version 2, only added to.
+  `gamecore seen [--json]` and `gamecore seen forget KEY...` do the same on the command line.
+  The window's *Detected games* shows it. Guide: [docs/commands.md](docs/commands.md#gamecore-seen).
+
+### Changed
+
+- **A new window.** The pages are in a sidebar. The Overview shows a running game at the top –
+  its picture, its profile, what GameCore changed for it, *Save as game profile* – and
+  *Settings right now* as a table by group (now, without a game, set by, a note), with the
+  explanation of the chosen row beside it, and the last measurements. The Profiles page shows the
+  general and regex profiles in a table and the game profiles as cards with pictures or as a
+  list, with a filter, an order and two card sizes; the editor opens beside the chosen profile,
+  and a new game profile is made with an assistant that leads through the groups of settings.
+  *Detected games* lists the games seen starting that have no profile, with *Add profile* and
+  *Forget*. Pictures come only from this machine – one chosen with *Choose picture…*
+  (`~/.local/share/gamecore/covers`), Steam's library cache, Steam's grid pictures of shortcuts,
+  Lutris and Faugus Launcher; nothing is downloaded. Hardware, Advice and Benchmark begin with
+  tiles of their figures. [docs/window.md](docs/window.md).
+- **A profile that names a sched_ext scheduler and sets `nice`, `cpu_weight`, `pin_cores` or
+  a free setting of the kernel's scheduler itself is refused** (`gamecore check`,
+  `profiles.set`): the scheduler decides these itself. Take one of the two out. Inherited, such
+  a value is not refused but not applied, and `gamecore check` notes it. `x3d_mode` together
+  with a scheduler is fine.
+- **The window: "general profile" and `[default]`.** Hints that say where something goes in the
+  configuration speak of the general profile and name the table once ("in the general profile
+  ([default.units])"), with the file and its NixOS counterpart in the tooltip and a link to the
+  documentation. The Profiles page and the documentation say once that the general profile is
+  `[default]`.
+- **The window: choices seen whole.** No choice of a dropdown is longer than fits beside its
+  row ("Cache cores", "Own list", "100 (default)", "Best effort 4", "Kernel scheduler"); what a
+  choice means is said below the row – for "Pin to cores" with the CPUs of this machine. An
+  own list of CPUs is checked as it is typed and keeps the profile from being saved while it
+  is none. Groups of settings a daemon does not know are not shown empty.
+- Documentation: a new page, [Where each setting is set](docs/settings.md), says for every
+  setting whether the window can change it, in which kind of profile, and why units, free
+  settings and `pin_cores` are limited; it also says that the window's *General profile* is
+  `[default]` in the file and `services.gamecore.settings.default` on NixOS, and the pages use
+  these names alike. Pausing units and pinning to cores start with a step-by-step setup.
+- **Smaller, and lighter while the window is open.** Both programs are built optimised for
+  size: the daemon is 4.1 MB, the window 2.9 MB. A look of the window asked systemd about
+  every paused unit three times and waited 10 ms for each answer; it now asks once (what
+  systemd said stands for 250 ms, a scan always asks anew) and the daemon answers in about
+  27 ms. A scan reads each command line in `/proc` in one read. On the development machine the
+  daemon takes 0.16 % of one core without a window and 1.1 % with one. Documentation: a new
+  page, [Resource use](docs/performance.md), with the figures and how they were measured.
+
+### Fixed
+
+- **Paused units run again when the daemon is gone for good.** A daemon that died and did not
+  come back – systemd's start limit after a crash loop, a configuration that no longer loads,
+  `systemctl kill` followed by a stop – left frozen units frozen and stopped ones stopped until
+  the next reboot. systemd now runs `gamecore restore-leftovers` after every end of the
+  daemon (`ExecStopPost=`); it puts back what is left in `restore.json` without a daemon and
+  without the configuration. A pause is also written to `restore.json` before the unit is
+  frozen or stopped, not after, so a daemon killed in between leaves it behind too; and what
+  cannot be put back stays there for the next try. [docs/quiet.md](docs/quiet.md#what-guarantees-the-units-run-again)
+  lists every case.
+
 ## [0.1.0-beta.3] - 2026-12-01
 
 Fixes: a game's profile no longer switches on while Steam runs the game's install scripts, and
@@ -378,7 +467,8 @@ Ryzen 9 9950X3D; the README says what was tested where.
 - **NixOS module and flake** (`services.gamecore`), a plain unit file for other distributions
   (`data/gamecore.service`), and packages for Arch-, Fedora- and Debian-based systems.
 
-[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.1.0-beta.3...HEAD
+[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/dMopp/gamecore/compare/v0.1.0-beta.3...v0.1.0
 [0.1.0-beta.3]: https://github.com/dMopp/gamecore/compare/v0.1.0-beta.2...v0.1.0-beta.3
 [0.1.0-beta.2]: https://github.com/dMopp/gamecore/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/dMopp/gamecore/compare/v0.1.0-alpha.2...v0.1.0-beta.1

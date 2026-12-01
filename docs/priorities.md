@@ -54,14 +54,40 @@ not know them – and only that user may open its private socket, so GameCore as
 `systemd-run --uid=<uid> … systemctl --user`, as it asks GameMode. The state is kept in
 `/run/gamecore/weights.json` against a crash or `kill -9`.
 
+## Pinning to cores
+
+> **How to set it up**
+>
+> 1. **Measure first.** Start the game and let it run where it is busy. Then use the window's
+>    *Benchmark* page (setting *Pin to cores*; it proposes the values `cache` and `keep`), or
+>    run `gamecore measure pin_cores cache keep`
+>    ([Measuring a setting](measuring.md)). Go on only if pinning measured better.
+> 2. **Open the game's own profile.** In the window, *Profiles* page: the game's entry under
+>    *Game profiles*, or a new one (*New* under *Game profiles*, <kbd>Ctrl</kbd>+<kbd>N</kbd>)
+>    with the game's Steam AppId or program name as its key. From the Benchmark page,
+>    *Put into the game profile…* opens it with the value filled in.
+> 3. **Choose the cores.** In the group *Priorities and cores*, row *Pin to cores*: *Cores with
+>    the larger L3 cache* (AMD X3D, Intel with a large cache on part of the cores), *P-cores*
+>    (Intel hybrid) or *CPU list* with a list such as `0-7,16-23`. The row shows which CPUs
+>    each choice stands for on this machine. Save.
+> 4. **Check it.** While the game runs, the *Overview* shows *Pin to cores* for it, and
+>    `gamecore status` writes below the game, for example
+>    `pin_cores: 0-7,16-23 for 42 thread(s), will return to 0-31`.
+>
+> In the file the same is `pin_cores = "cache"` in `[games."KEY"]`, on NixOS
+> `services.gamecore.settings.games."KEY".pin_cores = "cache";`.
+
 **Pinning is something else than the cache mode.** `x3d_mode = "cache"` only changes the order
 in which the scheduler prefers the cores: once the preferred ones are busy, or when it balances
 the load, threads of the game run on the other CCD. `pin_cores` forbids that – the game may run
 on those cores only, roughly what core parking does on Windows. That is a strict limit, and a
 game that keeps more threads busy than the pinned cores offer loses the rest. So it is:
 
-- **per game only:** `[default]` and regex profiles refuse it (`gamecore check` and the socket
-  say so, the window offers it in game profiles only), only `[games.<key>]` takes it;
+- **per game only.** The general profile (`[default]`) and regex profiles (`[[regex]]`) refuse it
+  (`gamecore check` and the socket say so): there it would pin every game they cover, also
+  those that need more cores than the pinned ones. In the window the row *Pin to cores* is
+  greyed out in the general profile and in a regex profile, with the note "Only in a game
+  profile"; only a game profile (`[games."KEY"]`) takes it.
 - **off unless set**, and meant for a game where a measurement has shown a gain over the cache
   mode alone – without one there is no evidence that it helps on Linux.
 
@@ -72,7 +98,36 @@ the same way, for example `gamecore measure cpu_weight 1000 keep`.
 
 `"cache"` and `"p-cores"` stand for the CPUs `gamecore hardware` lists for them; where the
 machine has no such cores the setting is passed over with a remark, as is a list with a CPU
-that is not online. The service needs two rights for this that it had not had before ([What the service needs for it](#what-the-service-needs-for-it)).
+that is not online. The service needs two rights for this that it had not had before
+([What the service needs for it](#what-the-service-needs-for-it)). Where each setting may be
+set, and why, is in [Where each setting is set](settings.md).
+
+## Under a sched_ext scheduler
+
+A sched_ext scheduler reads the nice value as a thread's weight, decides itself what a cgroup's
+weight does, and places the threads on the cores. So while a scheduler runs or is to run for a
+game – the one its profile names, the one GameCore runs for another game, or one that runs
+without GameCore – GameCore writes none of `nice`, `cpu_weight` and `pin_cores`; `io_priority`
+stays. A profile that sets one of them together with the scheduler is refused, one that
+inherits it gets it not applied, and says so. The X3D mode is set before the scheduler starts
+and kept while it runs. The table per scheduler with its sources:
+[What a scheduler decides itself](sched-ext.md#what-a-scheduler-decides-itself).
+
+| Setting | Under a sched_ext scheduler |
+|---|---|
+| `nice` | not written: every scheduler of sched-ext/scx reads it as the weight |
+| `cpu_weight` | not written: only schedulers with cgroup callbacks see it, and they decide what it does |
+| `pin_cores` | not written: the allowed cores narrow the scheduler's own placement |
+| `io_priority` | written: it is the I/O scheduler's |
+
+## Next to ananicy-cpp
+
+GameCore recommends turning ananicy-cpp off (`gamecore advice`, tip `ananicy`). Where it runs
+and its rules name a process of a game, GameCore leaves to it what the rule sets – `nice` for
+`nice`, `latency_nice` or `sched`, `io_priority` for `ioclass`, `cpu_weight` for `cgroup`,
+`pin_cores` for `cpuset` – also a value the game's own profile sets, and says so in the status,
+the window and `gamecore check`; and it starts no sched_ext scheduler that reads what the rules
+set. Why, with the sources, and the three cases one by one: [Next to ananicy-cpp](ananicy.md).
 
 ## What fits your machine
 
@@ -134,5 +189,5 @@ set through `systemd-run --uid`.
 
 **Real hardware, briefly:** on the development machine (Ryzen 9 9950X3D) `nice`, `pin_cores`
 and `cpu_weight` were set for a sham game in a scope of its own and put back when it ended. On
-a Ryzen 7 5800X3D and an Intel laptop the detection ran ([README status](../README.md#status-beta)).
+a Ryzen 7 5800X3D and an Intel laptop the detection ran ([README status](../README.md#status)).
 No real game has been pinned or reniced yet.

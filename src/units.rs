@@ -39,6 +39,12 @@ pub const RUNNING: &str = "running";
 /// call returns.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long what systemd said about a unit stands. The window asks for the status, the
+/// hardware and the profiles one after the other, each of which looks at every unit; within
+/// this time that is one `systemctl show`, not three. A scan comes every few seconds and so
+/// always asks anew, and whatever GameCore does to the unit forgets the answer at once.
+const SEEN_FRESH: Duration = Duration::from_millis(250);
+
 /// Units that are never paused, with the reason. The game, GameCore and what both need to
 /// work run in them.
 const REFUSED: [(&str, &str); 10] = [
@@ -184,12 +190,26 @@ pub struct UnitKnob {
     cgroup: PathBuf,
     /// The control group GameCore runs in (`/proc/self/cgroup`), so it never freezes itself.
     own_cgroup: Option<String>,
+    /// What systemd said about the unit last, and when; stands for `fresh_for`.
+    seen: Option<(Instant, Said)>,
+    fresh_for: Duration,
 }
+
+/// The properties of a unit as systemd gave them; as the error, why it could not be asked.
+type Said = Result<BTreeMap<String, String>, String>;
 
 impl UnitKnob {
     /// The knob of the unit `name`; None for a name that is no valid unit name.
     pub fn new(name: &str) -> Option<UnitKnob> {
-        UnitKnob::with_command(name, &["systemctl"], PathBuf::from("/sys/fs/cgroup"))
+        let knob = UnitKnob::with_command(name, &["systemctl"], PathBuf::from("/sys/fs/cgroup"))?;
+        Some(knob.fresh_for(SEEN_FRESH))
+    }
+
+    /// Take what systemd said about the unit for `time` instead of asking again (`SEEN_FRESH`;
+    /// without it, as in the tests, every look asks).
+    pub fn fresh_for(mut self, time: Duration) -> UnitKnob {
+        self.fresh_for = time;
+        self
     }
 
     /// The same, talking to systemd through `command` and looking for cgroups below `cgroup`
@@ -207,6 +227,8 @@ impl UnitKnob {
             command: command.iter().map(|part| part.to_string()).collect(),
             cgroup,
             own_cgroup,
+            seen: None,
+            fresh_for: Duration::ZERO,
         })
     }
 
@@ -231,11 +253,15 @@ impl UnitKnob {
             .spawn()
             .map_err(|error| format!("{program} cannot be started: {error}"))?;
         let deadline = Instant::now() + CALL_TIMEOUT;
+        // `systemctl show` is done in a few milliseconds: look again soon at first, then less
+        // often, so that the daemon, which waits here, is not held up longer than the call
+        let mut pause = Duration::from_millis(1);
         loop {
             match child.try_wait() {
                 Ok(Some(_)) => break,
                 Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10))
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(Duration::from_millis(10));
                 }
                 _ => {
                     let _ = child.kill();
@@ -268,20 +294,31 @@ impl UnitKnob {
     }
 
     /// What systemd says about the unit: the properties GameCore looks at.
-    fn properties(&self) -> Result<BTreeMap<String, String>, String> {
-        let out = self.call(&[
-            "show",
-            "--property=LoadState,ActiveState,FreezerState,CanFreeze,ControlGroup",
-        ])?;
-        Ok(out
-            .lines()
-            .filter_map(|line| line.split_once('='))
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect())
+    fn properties(&mut self) -> Said {
+        if let Some((when, said)) = &self.seen {
+            if when.elapsed() < self.fresh_for {
+                return said.clone();
+            }
+        }
+        let said = self
+            .call(&[
+                "show",
+                "--property=LoadState,ActiveState,FreezerState,CanFreeze,ControlGroup",
+            ])
+            .map(|out| {
+                out.lines()
+                    .filter_map(|line| line.split_once('='))
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect()
+            });
+        if !self.fresh_for.is_zero() {
+            self.seen = Some((Instant::now(), said.clone()));
+        }
+        said
     }
 
     /// The unit's state as a value of the setting; Err: why the unit is not there.
-    fn state(&self) -> Result<(String, BTreeMap<String, String>), String> {
+    fn state(&mut self) -> Result<(String, BTreeMap<String, String>), String> {
         let properties = self.properties()?;
         let get = |key: &str| properties.get(key).map(String::as_str).unwrap_or_default();
         match get("LoadState") {
@@ -347,6 +384,8 @@ impl Knob for UnitKnob {
     }
 
     fn write(&mut self, value: &str) -> io::Result<()> {
+        // what is done to the unit is decided on what systemd says now, and changes it
+        self.seen = None;
         let action: &[&str] = match value {
             FROZEN => &["freeze"],
             // the stop and the start are jobs of systemd: queued, not waited for
@@ -361,6 +400,7 @@ impl Knob for UnitKnob {
             }
             other => return Err(io::Error::other(format!("'{other}' is no state of a unit"))),
         };
+        self.seen = None;
         self.call(action).map(|_| ()).map_err(io::Error::other)
     }
 
@@ -645,6 +685,36 @@ esac
     }
 
     #[test]
+    fn what_systemd_said_stands_for_a_moment_and_what_gamecore_does_forgets_it() {
+        let dir = TempDir::new("unit-fresh");
+        let mut unit = knob(dir.path(), SCRUB).fresh_for(Duration::from_secs(60));
+        let shows = |dir: &std::path::Path| {
+            calls(dir)
+                .iter()
+                .filter(|call| call.starts_with("show"))
+                .count()
+        };
+        fake_unit(dir.path(), SCRUB, "active");
+        // the status, the hardware and the profiles of one look of the window: one question
+        assert_eq!(unit.read().as_deref(), Some(RUNNING));
+        assert_eq!(unit.unavailable(), None);
+        unit.offers(STOPPED).unwrap();
+        assert_eq!(shows(dir.path()), 1);
+        // GameCore stops it: what follows asks again and sees the unit stopped
+        unit.write(STOPPED).unwrap();
+        assert_eq!(unit.read().as_deref(), Some(STOPPED));
+        unit.write(RUNNING).unwrap();
+        assert_eq!(unit.read().as_deref(), Some(RUNNING));
+        assert_eq!(calls(dir.path()).last().unwrap(), &format!("show --property=LoadState,ActiveState,FreezerState,CanFreeze,ControlGroup -- {SCRUB}"));
+        // without the time, as in the other tests, every look asks
+        let mut plain = knob(dir.path(), SCRUB);
+        let before = shows(dir.path());
+        plain.read();
+        plain.read();
+        assert_eq!(shows(dir.path()), before + 2);
+    }
+
+    #[test]
     fn freezing_needs_cgroup_v2_and_a_unit_systemd_can_freeze() {
         let dir = TempDir::new("unit-freeze");
         let mut unit = knob(dir.path(), NIX);
@@ -786,6 +856,43 @@ esac
         second.recover();
         assert_eq!(unit_value(dir.path(), SCRUB, "freezer"), "running");
         assert_eq!(unit_value(dir.path(), NIX, "active"), "active");
+        assert!(!dir.path().join("restore.json").exists());
+    }
+
+    #[test]
+    fn a_pause_systemd_refuses_is_not_remembered() {
+        let dir = TempDir::new("unit-tuner-refused");
+        fake_unit(dir.path(), SCRUB, "active");
+        set_unit(dir.path(), SCRUB, "fail", "Access denied");
+        let mut tuner = tuner(dir.path());
+        tuner.set_free(BTreeSet::from([SCRUB.to_string()]));
+        tuner.apply(&wish(&[(SCRUB, FROZEN)]));
+        assert_eq!(unit_value(dir.path(), SCRUB, "freezer"), "running");
+        assert!(tuner.changed().is_empty());
+        assert!(!dir.path().join("restore.json").exists());
+    }
+
+    #[test]
+    fn a_unit_that_cannot_be_put_back_stays_remembered_for_the_next_try() {
+        let dir = TempDir::new("unit-tuner-retry");
+        fake_unit(dir.path(), SCRUB, "active");
+        let mut first = tuner(dir.path());
+        first.set_free(BTreeSet::from([SCRUB.to_string()]));
+        first.apply(&wish(&[(SCRUB, FROZEN)]));
+        drop(first);
+        // systemd does not answer for a moment
+        set_unit(dir.path(), SCRUB, "fail", "Failed to connect to bus");
+        let mut second = tuner(dir.path());
+        second.recover();
+        assert_eq!(unit_value(dir.path(), SCRUB, "freezer"), "frozen");
+        assert_eq!(second.changed()[SCRUB].saved, RUNNING);
+        assert!(dir.path().join("restore.json").exists());
+        // the next one puts it back
+        fs::remove_file(dir.path().join("units").join(SCRUB).join("fail")).unwrap();
+        let mut third = tuner(dir.path());
+        third.recover();
+        assert_eq!(unit_value(dir.path(), SCRUB, "freezer"), "running");
+        assert!(third.changed().is_empty());
         assert!(!dir.path().join("restore.json").exists());
     }
 

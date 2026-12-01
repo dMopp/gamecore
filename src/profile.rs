@@ -538,6 +538,83 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// The sched_ext scheduler the profile names, if it names one.
+    pub fn scx_named(&self) -> Option<&str> {
+        match &self.scx_scheduler {
+            ScxScheduler::Named(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The settings the profile sets that a sched_ext scheduler decides itself (`nice`,
+    /// `cpu_weight`, `pin_cores`, and free settings of the kernel's scheduler). The X3D mode is
+    /// none: it is set before the scheduler starts (`schedlock::x3d_reason`).
+    pub fn sets_lockable(&self) -> Vec<&str> {
+        let mut set = Vec::new();
+        if matches!(self.nice, Nice::Value(_)) {
+            set.push(tasks::NICE);
+        }
+        if matches!(self.cpu_weight, CpuWeight::Value(_)) {
+            set.push(crate::weight::CPU_WEIGHT);
+        }
+        if self.pin_cores != PinCores::Keep {
+            set.push(tasks::PIN_CORES);
+        }
+        set.extend(
+            self.free
+                .keys()
+                .map(String::as_str)
+                .filter(|name| crate::schedlock::free(name)),
+        );
+        set
+    }
+
+    /// What `scheduler` keeps GameCore from writing of this profile, each with why.
+    pub fn locked_by(&self, scheduler: &str) -> BTreeMap<String, String> {
+        crate::schedlock::locks(scheduler, self.sets_lockable())
+    }
+
+    /// The same for a scheduler that runs without GameCore having started it.
+    pub fn locked_by_running(&self, scheduler: &str) -> BTreeMap<String, String> {
+        self.sets_lockable()
+            .into_iter()
+            .filter_map(|setting| {
+                let why = crate::schedlock::reason_running(scheduler, setting)?;
+                Some((setting.to_string(), why))
+            })
+            .collect()
+    }
+
+    /// What the scheduler the profile names keeps GameCore from writing of it.
+    pub fn sched_locks(&self) -> BTreeMap<String, String> {
+        self.scx_named()
+            .map(|scheduler| self.locked_by(scheduler))
+            .unwrap_or_default()
+    }
+
+    /// This profile with the settings `names` kept as they are: what GameCore writes. A name
+    /// that is no such setting (`sched_ext`) changes nothing.
+    pub fn without<'a>(&self, names: impl IntoIterator<Item = &'a String>) -> Profile {
+        let mut profile = self.clone();
+        for name in names {
+            match name.as_str() {
+                tasks::NICE => profile.nice = Nice::Keep,
+                crate::weight::CPU_WEIGHT => profile.cpu_weight = CpuWeight::Keep,
+                tasks::PIN_CORES => profile.pin_cores = PinCores::Keep,
+                knobs::X3D_MODE => profile.x3d_mode = X3dMode::Keep,
+                free => {
+                    profile.free.remove(free);
+                }
+            }
+        }
+        profile
+    }
+
+    /// What GameCore writes of this profile: without what its own scheduler decides itself.
+    pub fn applied(&self) -> Profile {
+        self.without(self.sched_locks().keys())
+    }
+
     /// The value the game asks the sched_ext setting for (`knobs::SCHED_EXT`): `none`, or the
     /// scheduler and its mode as `scx_lavd/gaming`. None: the game asks for nothing.
     pub fn scx_wish(&self) -> Option<String> {
@@ -721,6 +798,45 @@ pub struct Layer {
 }
 
 impl Layer {
+    /// A layer that names a sched_ext scheduler and sets itself what that scheduler decides
+    /// itself (`schedlock`): refused, with what to do about it. Inherited values are not this
+    /// layer's doing; they are not written while the scheduler runs, and said so.
+    pub fn sched_conflict(&self) -> Result<(), String> {
+        let Some(ScxScheduler::Named(scheduler)) = &self.scx_scheduler else {
+            return Ok(());
+        };
+        let mut set = Vec::new();
+        if matches!(self.nice, Some(Nice::Value(_))) {
+            set.push(tasks::NICE);
+        }
+        if matches!(self.cpu_weight, Some(CpuWeight::Value(_))) {
+            set.push(crate::weight::CPU_WEIGHT);
+        }
+        if matches!(&self.pin_cores, Some(cores) if *cores != PinCores::Keep) {
+            set.push(tasks::PIN_CORES);
+        }
+        set.extend(
+            self.free
+                .iter()
+                .filter(|(name, value)| value.is_some() && crate::schedlock::free(name))
+                .map(|(name, _)| name.as_str()),
+        );
+        if set.is_empty() {
+            return Ok(());
+        }
+        let (them, it) = if set.len() == 1 {
+            ("it", "it")
+        } else {
+            ("them", "these")
+        };
+        Err(format!(
+            "scx_scheduler = \"{scheduler}\" and {} in one profile: {scheduler} decides {it} \
+             itself, so GameCore would not write {them} - remove {them}, or the scheduler \
+             (docs/sched-ext.md)",
+            set.join(", ")
+        ))
+    }
+
     /// The settings this layer decides, by the name of the setting as [`Profile::wishes`]
     /// names them: `scx_scheduler` and `scx_mode` both decide `sched_ext`. Start and stop
     /// commands are no settings.

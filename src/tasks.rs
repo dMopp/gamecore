@@ -512,6 +512,10 @@ pub struct GameSetting {
     /// share the weight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processes: Option<usize>,
+    /// ananicy-cpp sets this for some processes of the game, which GameCore leaves to it: the
+    /// sentence that says so. Where it sets it for all of them, `skipped` says so instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ananicy: Option<String>,
 }
 
 fn is_zero(count: &usize) -> bool {
@@ -542,6 +546,9 @@ struct Game {
     /// The values given right now, by setting, as written (`pin_cores` as CPUs).
     set: BTreeMap<String, String>,
     skipped: BTreeMap<String, Skipped>,
+    /// Per setting, what ananicy-cpp sets for some of the game's processes and GameCore
+    /// therefore leaves to it there.
+    ananicy: BTreeMap<String, String>,
     /// Threads and settings whose value could not be written: not tried again.
     failed: BTreeSet<(u32, String)>,
 }
@@ -567,6 +574,8 @@ pub struct Tasks {
     saved: String,
     /// Errors already said, as (setting, value, error).
     said: BTreeSet<(String, String, String)>,
+    /// A running ananicy-cpp: what its rules set for a process is left to it.
+    ananicy: Option<crate::ananicy::Ananicy>,
 }
 
 /// Per setting, how many threads were set and to what, during one pass; for the log.
@@ -593,7 +602,14 @@ impl Tasks {
             games: BTreeMap::new(),
             saved: String::new(),
             said: BTreeSet::new(),
+            ananicy: None,
         }
+    }
+
+    /// A running ananicy-cpp, or None. What its rules set for a process of a game, GameCore
+    /// leaves to it from the next `apply` on; a value GameCore had set there goes back.
+    pub fn set_ananicy(&mut self, ananicy: Option<crate::ananicy::Ananicy>) {
+        self.ananicy = ananicy;
     }
 
     /// The settings that do nothing on this machine (`Hardware::without_effect`); names of
@@ -658,6 +674,7 @@ impl Tasks {
                 skipped: game.skipped.get(name).cloned(),
                 unit: None,
                 processes: None,
+                ananicy: game.ananicy.get(name).cloned(),
             };
             if setting != GameSetting::default() {
                 status.insert(name.to_string(), setting);
@@ -771,8 +788,10 @@ impl Tasks {
         }
         let game = self.games.entry(wish.key.clone()).or_default();
         game.label.clone_from(&wish.label);
+        // what was passed over at the last pass: said once, not on every scan
+        let before = std::mem::take(&mut game.skipped);
         for (name, skip) in &skipped {
-            if game.skipped.get(name) != Some(skip) {
+            if before.get(name) != Some(skip) {
                 log::info(format!(
                     "{name}: '{}' for {} is not set: {}",
                     skip.value, wish.label, skip.reason
@@ -795,14 +814,39 @@ impl Tasks {
         let mut present = BTreeSet::new();
         let mut written = Counts::new();
         let mut back = Counts::new();
+        // per setting the processes ananicy-cpp has a rule for, with the first reason, and how
+        // many processes there are with threads to set
+        let mut held: BTreeMap<String, (BTreeSet<u32>, BTreeSet<String>, String)> = BTreeMap::new();
+        let mut processes = 0;
         if !wanted.is_empty() {
             for pid in tree {
+                let theirs = self
+                    .ananicy
+                    .as_ref()
+                    .and_then(|ananicy| {
+                        let name = crate::ananicy::process_name(&self.proc_root, pid)?;
+                        Some((name.clone(), ananicy.held(&name)))
+                    })
+                    .unwrap_or_default();
+                let mut own = wanted.clone();
+                for (setting, reason) in &theirs.1 {
+                    if own.remove(setting).is_some() {
+                        let entry = held
+                            .entry(setting.clone())
+                            .or_insert_with(|| (BTreeSet::new(), BTreeSet::new(), reason.clone()));
+                        entry.0.insert(pid);
+                        entry.1.insert(theirs.0.clone());
+                    }
+                }
                 let task = self.proc_root.join(pid.to_string()).join("task");
                 let mut tids = numbers(&task);
                 if tids.is_empty() && self.proc_root.join(pid.to_string()).is_dir() {
                     // no task directory (a hand-made /proc): the process is its one thread;
                     // a process that is gone has none
                     tids.push(pid);
+                }
+                if !tids.is_empty() {
+                    processes += 1;
                 }
                 for tid in tids {
                     if !claimed.insert(tid) {
@@ -816,12 +860,47 @@ impl Tasks {
                         pid,
                         tid,
                         start,
-                        &wanted,
+                        &own,
                         procs,
                         &mut written,
                         &mut back,
                     );
                 }
+            }
+        }
+        // what ananicy-cpp sets for every process of the game is no wish of GameCore's here;
+        // for some of them, it is said beside the value
+        let mut left = BTreeMap::new();
+        for (setting, (pids, names, reason)) in held {
+            let all = pids.len() >= processes;
+            let text = if names.len() == 1 {
+                reason
+            } else {
+                let mut shown: Vec<String> = names.into_iter().skip(1).collect();
+                shown.truncate(4);
+                format!("{} (and other processes: {})", reason, shown.join(", "))
+            };
+            if all {
+                if let Some(value) = wish.wishes.get(&setting) {
+                    let skip = Skipped {
+                        value: value.clone(),
+                        reason: format!("{text}; GameCore leaves it alone"),
+                    };
+                    let game = self.games.get_mut(&wish.key).expect("made above");
+                    if before.get(&setting) != Some(&skip) {
+                        log::info(format!(
+                            "{setting}: '{}' for {} is not set: {}",
+                            skip.value, wish.label, skip.reason
+                        ));
+                    }
+                    game.skipped.insert(setting.clone(), skip);
+                    wanted.remove(&setting);
+                }
+            } else {
+                left.insert(
+                    setting,
+                    format!("{text}; GameCore leaves those processes alone"),
+                );
             }
         }
         // threads of the game not found: gone, or a process that left the tree; one that
@@ -858,6 +937,12 @@ impl Tasks {
             }
         }
         let game = self.games.get_mut(&wish.key).expect("made above");
+        for (setting, text) in &left {
+            if game.ananicy.get(setting) != Some(text) {
+                log::info(format!("{setting}: for {}: {text}", wish.label));
+            }
+        }
+        game.ananicy = left;
         game.set = wanted;
         game.failed.retain(|(tid, _)| present.contains(tid));
         let label = game.label.clone();
@@ -1430,6 +1515,82 @@ mod tests {
         tasks.apply(&[]);
         assert_eq!(memory.0.borrow().len(), writes);
         assert!(tasks.status("game").is_empty());
+    }
+
+    /// An ananicy-cpp below `dir` whose rules name the game (nice, I/O) and a helper
+    /// (`sched` only), in the form of CachyOS's rules.
+    fn ananicy(dir: &TempDir) -> crate::ananicy::Ananicy {
+        let etc = dir.path().join("etc/ananicy.d");
+        fs::create_dir_all(&etc).unwrap();
+        fs::write(
+            etc.join("games.rules"),
+            "{\"name\": \"Wow.exe\", \"nice\": -3, \"ioclass\": \"best-effort\"}\n\
+             {\"name\": \"wineserver\", \"sched\": \"rr\"}\n",
+        )
+        .unwrap();
+        let proc = dir.path().join("proc/9");
+        fs::create_dir_all(&proc).unwrap();
+        fs::write(proc.join("comm"), "ananicy-cpp\n").unwrap();
+        crate::ananicy::find(&dir.path().join("proc"), &dir.path().join("etc")).unwrap()
+    }
+
+    #[test]
+    fn what_ananicy_cpp_sets_for_a_process_of_the_game_is_left_to_it() {
+        let dir = TempDir::new("tasks-ananicy");
+        let proc = dir.path().join("proc");
+        // the game, and the wineserver it started; both have rules, the third has none
+        process(&proc, 100, 1, &[(100, 50), (101, 51)]);
+        fs::write(proc.join("100/cmdline"), b"/games/Wow.exe\0").unwrap();
+        process(&proc, 200, 100, &[(200, 60)]);
+        fs::write(proc.join("200/cmdline"), b"/usr/bin/wineserver\0").unwrap();
+        let memory = Memory::default();
+        memory.set(NICE, 100, "-3");
+        let mut tasks = tasks(&dir, &memory, false);
+        tasks.set_ananicy(Some(ananicy(&dir)));
+        let wishes = [
+            (NICE, "-5"),
+            (IO_PRIORITY, "best-effort/0"),
+            (PIN_CORES, "0-3"),
+        ];
+        tasks.apply(&[wish("game", &[100], &wishes)]);
+        // every process has a rule with nice: not GameCore's, and said why - and the next
+        // pass keeps it so
+        tasks.apply(&[wish("game", &[100], &wishes)]);
+        assert_eq!(memory.get(NICE, 100), "-3");
+        assert_eq!(memory.get(NICE, 200), "0");
+        let status = tasks.status("game");
+        let skipped = status[NICE].skipped.as_ref().unwrap();
+        assert!(
+            skipped
+                .reason
+                .starts_with("ananicy-cpp sets this for Wow.exe (rule in ")
+                && skipped.reason.contains("and other processes: wineserver"),
+            "{}",
+            skipped.reason
+        );
+        assert_eq!(status[NICE].set, None);
+        // only the game has a rule with ioclass: the wineserver gets GameCore's, and it is said
+        assert_eq!(memory.get(IO_PRIORITY, 100), "none");
+        assert_eq!(memory.get(IO_PRIORITY, 200), "best-effort/0");
+        assert!(status[IO_PRIORITY]
+            .ananicy
+            .as_ref()
+            .unwrap()
+            .ends_with("GameCore leaves those processes alone"));
+        assert_eq!(status[IO_PRIORITY].skipped, None);
+        // no rule sets the cores: GameCore pins as before
+        assert_eq!(memory.get(PIN_CORES, 101), "0-3");
+        // ananicy-cpp stops: GameCore sets everything again
+        tasks.set_ananicy(None);
+        tasks.apply(&[wish("game", &[100], &wishes)]);
+        assert_eq!(memory.get(NICE, 100), "-5");
+        assert_eq!(memory.get(IO_PRIORITY, 100), "best-effort/0");
+        assert!(tasks.status("game")[NICE].skipped.is_none());
+        // and it comes back: what GameCore had set for those processes goes back
+        tasks.set_ananicy(Some(ananicy(&dir)));
+        tasks.apply(&[wish("game", &[100], &wishes)]);
+        assert_eq!(memory.get(NICE, 100), "-3");
+        assert_eq!(memory.get(NICE, 200), "0");
     }
 
     #[test]

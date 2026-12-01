@@ -81,6 +81,9 @@ pub struct Snapshot {
     /// The programs running now that the configuration makes game candidates or takes out,
     /// each with the profile that decided. Asked only while a template is in use.
     pub processes: Option<Vec<Process>>,
+    /// The games recognised once by a real start (`games.seen`); empty where the daemon does
+    /// not know the method.
+    pub seen: Vec<protocol::SeenGame>,
     /// The declarative file, for the settings that are not profiles.
     pub config: ConfigFile,
     pub config_path: PathBuf,
@@ -304,6 +307,12 @@ impl Source {
         let list: ProcessList =
             client.ask("processes.list", json!({"games_only": true, "limit": 2000}))?;
         let processes = Some(list.processes);
+        // a daemon from before the list of seen games refuses the method: none are shown
+        let seen = match client.ask::<protocol::SeenList>("games.seen", Value::Null) {
+            Ok(list) => list.games,
+            Err(CallError::Refused(_)) => Vec::new(),
+            Err(error) => return Err(error),
+        };
         let config_path = if profiles.sources.config.path.is_empty() {
             self.config_path.clone()
         } else {
@@ -317,6 +326,7 @@ impl Source {
             profiles: Ok(profiles),
             effective,
             processes,
+            seen,
             config: read_config(&config_path),
             config_path,
             bench: Local::default(),
@@ -437,6 +447,7 @@ impl Snapshot {
             profiles: profiles_of_file(&config, config_path),
             effective: BTreeMap::new(),
             processes: None,
+            seen: Vec::new(),
             config,
             config_path: config_path.to_path_buf(),
             bench: Local::default(),

@@ -13,6 +13,9 @@
         gamecore = pkgs.callPackage ./nix/package.nix { };
         # The window (GTK4/libadwaita); a program of its own in ui/
         gamecore-ui = pkgs.callPackage ./nix/ui-package.nix { };
+        # The same window with an application id and a title of its own, to try a new design
+        # beside the installed one: nix run .#gamecore-ui-preview
+        gamecore-ui-preview = pkgs.callPackage ./nix/ui-package.nix { preview = true; };
         default = gamecore;
       });
 

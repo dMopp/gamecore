@@ -476,6 +476,38 @@ pub const BATTERY: About = About {
     }],
 };
 
+pub const ANANICY: About = About {
+    id: "ananicy",
+    title: "Turn ananicy-cpp off",
+    why: "ananicy-cpp sets the nice value, scheduling class, I/O priority, cgroup and cores of \
+          every process its rules name by program name, whenever such a process starts. Next to \
+          GameCore that costs: GameCore leaves those settings of a game's process to it, so a \
+          profile's value does not apply there; a sched_ext scheduler reads the nice value and \
+          the class, so GameCore does not start one whose input the rules set; the rules match \
+          names the kernel cuts to 15 characters and that wrappers and Wine change; and a \
+          process that suddenly has nice 19 or I/O class idle is hard to trace back. Its use is \
+          on a machine whose CPU is full all the time; for a game, GameCore's profiles say the \
+          same per game.",
+    sources: &[
+        Source {
+            title: "GameCore documentation: next to ananicy-cpp, why off is better",
+            url: concat!(
+                "https://github.com/dMopp/gamecore/blob/v",
+                env!("CARGO_PKG_VERSION"),
+                "/docs/ananicy.md"
+            ),
+        },
+        Source {
+            title: "ananicy-cpp README: rules, types and what they set",
+            url: "https://gitlab.com/ananicy-cpp/ananicy-cpp#rules",
+        },
+        Source {
+            title: "CachyOS wiki, sched-ext: ananicy-cpp & sched-ext",
+            url: "https://wiki.cachyos.org/configuration/sched-ext/",
+        },
+    ],
+};
+
 #[cfg(feature = "measure")]
 pub const MEASURING: About = About {
     id: "measuring",
@@ -513,6 +545,7 @@ pub const CATALOGUE: &[&About] = &[
     &NVIDIA_MODESET,
     &RESIZABLE_BAR,
     &COMPETITORS,
+    &ANANICY,
     &BACKGROUND_LOAD,
     &BATTERY,
     #[cfg(feature = "measure")]
@@ -523,12 +556,14 @@ pub const CATALOGUE: &[&About] = &[
 
 /// Look at the machine. `hidden` are the ids the user hid; they are checked all the same.
 /// `performance`: the profiles that ask for the performance power profile, as `gamecore
-/// check` names them ("[default]", "the built-in default", `game "wow.exe"`).
+/// check` names them ("[default]", "the built-in default", `game "wow.exe"`). `games`: the
+/// keys of the game profiles, for the tip about ananicy-cpp.
 pub fn check(
     roots: &Roots,
     user: &User,
     hidden: &BTreeSet<String>,
     performance: &[String],
+    games: &[String],
 ) -> Advice {
     let distribution = Distribution::read(roots);
     let ntsync = ntsync(roots, &distribution);
@@ -541,6 +576,7 @@ pub fn check(
         (&NVIDIA_MODESET, nvidia_modeset(roots, user, &distribution)),
         (&RESIZABLE_BAR, resizable_bar(roots)),
         (&COMPETITORS, competitors(roots, &distribution)),
+        (&ANANICY, ananicy(roots, games, &distribution)),
         (&BACKGROUND_LOAD, background_load(roots)),
         (&BATTERY, battery(roots, performance)),
         #[cfg(feature = "measure")]
@@ -1290,6 +1326,78 @@ fn competitors(roots: &Roots, distribution: &Distribution) -> Check {
     )
 }
 
+/// A running ananicy-cpp, and for how many game profiles of the configuration its rules set
+/// what GameCore would set too. A hint, no fault: both work side by side.
+fn ananicy(roots: &Roots, games: &[String], distribution: &Distribution) -> Check {
+    let etc = roots
+        .proc
+        .parent()
+        .map_or_else(|| PathBuf::from("/etc"), |root| root.join("etc"));
+    let Some(ananicy) = crate::ananicy::find(&roots.proc, &etc) else {
+        return Check::not_applicable("ananicy-cpp is not running");
+    };
+    let mut found = format!(
+        "{} is running (pid {}, {} in {})",
+        ananicy.program,
+        ananicy.pid,
+        crate::ananicy::rules_text(ananicy.rules.len()),
+        ananicy.dir.display()
+    );
+    if !ananicy.sets.is_empty() {
+        let keys: Vec<&str> = ananicy.sets.keys().map(String::as_str).collect();
+        found.push_str(&format!("; its rules set {}", keys.join(", ")));
+    }
+    let ruled: Vec<String> = games
+        .iter()
+        .filter(|key| !crate::config::is_appid(key))
+        .filter_map(|key| {
+            let rule = ananicy.rules.named([key.as_str()]).into_iter().next()?;
+            let held = ananicy.held(&rule.name);
+            (!held.is_empty()).then(|| {
+                let names: Vec<&str> = held.keys().map(String::as_str).collect();
+                format!("{} ({})", rule.name, names.join(", "))
+            })
+        })
+        .collect();
+    if !ruled.is_empty() {
+        let count = match ruled.len() {
+            1 => "1 game".to_string(),
+            n => format!("{n} games"),
+        };
+        found.push_str(&format!(
+            "; for {count} it sets priorities, GameCore leaves those alone: {}",
+            ruled.join(", ")
+        ));
+    }
+    // what a sched_ext scheduler reads: GameCore starts none that reads it
+    if ["nice", "sched", "cpuset"]
+        .iter()
+        .any(|key| ananicy.sets.contains_key(*key))
+    {
+        found.push_str("; GameCore starts no sched_ext scheduler that reads what they set");
+    }
+    let nixos = distribution.family == Family::Nixos;
+    Check::hint(
+        found,
+        remedy(
+            format!(
+                "Turn it off, and GameCore's profiles apply as written, sched_ext schedulers \
+                 included (docs/ananicy.md says why, with the sources). To keep it, GameCore \
+                 goes on leaving to it what its rules set for a game's process; a rule can be \
+                 removed, or overridden with a file of your own that sorts after it \
+                 ({}/99-gamecore.rules with {{\"name\": \"…\"}} and none of these keys; \
+                 ananicy-cpp reads its rules when it starts).",
+                ananicy.dir.display()
+            ),
+            Some(if nixos {
+                "services.ananicy.enable = false;".to_string()
+            } else {
+                format!("sudo systemctl disable --now {}", ananicy.program)
+            }),
+        ),
+    )
+}
+
 fn background_load(roots: &Roots) -> Check {
     let btrfs = roots.sys.join("fs/btrfs");
     let mut filesystems: Vec<PathBuf> = fs::read_dir(&btrfs)
@@ -1577,7 +1685,13 @@ mod tests {
     }
 
     fn advice(tree: &TempDir, user: &User) -> Advice {
-        check(&Roots::under(tree.path()), user, &BTreeSet::new(), &DEFAULT)
+        check(
+            &Roots::under(tree.path()),
+            user,
+            &BTreeSet::new(),
+            &DEFAULT,
+            &["wow.exe".to_string(), "427520".to_string()],
+        )
     }
 
     fn outcomes(advice: &Advice) -> BTreeMap<&'static str, Outcome> {
@@ -1743,6 +1857,7 @@ mod tests {
         assert_eq!(
             outcomes(&advice),
             BTreeMap::from([
+                ("ananicy", NotApplicable),
                 ("ntsync", Fine),
                 ("fd-limit", NotApplicable),
                 ("max-map-count", Fine),
@@ -1775,6 +1890,7 @@ mod tests {
         assert_eq!(
             outcomes(&advice),
             BTreeMap::from([
+                ("ananicy", NotApplicable),
                 ("ntsync", Fine),
                 ("fd-limit", NotApplicable),
                 ("max-map-count", Fine),
@@ -1841,6 +1957,28 @@ mod tests {
         assert!(found("resizable-bar").contains("32 GiB"));
         assert!(found("competitors").contains("falcond is running (pid 812)"));
         assert!(found("competitors").contains("auto-cpufreq is running (pid 905)"));
+        // ananicy-cpp runs: turn it off; its rule for Wow.exe, its type laid under it, and
+        // what that means for sched_ext are said
+        let ananicy = tip(&advice, "ananicy");
+        assert!(
+            ananicy
+                .found
+                .starts_with("ananicy-cpp is running (pid 833, 1 rule in ")
+                && ananicy.found.contains(
+                    "; its rules set ioclass, latency_nice, nice; for 1 game it sets priorities, \
+                     GameCore leaves those alone: Wow.exe (io_priority, nice); GameCore starts \
+                     no sched_ext scheduler that reads what they set"
+                ),
+            "{}",
+            ananicy.found
+        );
+        assert!(ananicy
+            .remedy
+            .as_ref()
+            .unwrap()
+            .text
+            .starts_with("Turn it off"));
+        assert_eq!(copied(ananicy), "sudo systemctl disable --now ananicy-cpp");
         assert!(found("background-load").contains("balance"));
         assert!(found("background-load").contains("mounted on /"));
         #[cfg(feature = "measure")]
@@ -1890,6 +2028,7 @@ mod tests {
         assert_eq!(
             outcomes(&advice),
             BTreeMap::from([
+                ("ananicy", NotApplicable),
                 ("ntsync", NotApplicable),
                 ("fd-limit", Fine),
                 ("max-map-count", Fine),
@@ -1919,6 +2058,7 @@ mod tests {
             &user,
             &BTreeSet::new(),
             &DEFAULT,
+            &[],
         );
         let driver = tip(&advice, "cpufreq-driver");
         assert_eq!(driver.outcome, NotApplicable);
@@ -1936,7 +2076,7 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hardware/i5-8350u-laptop");
         let roots = Roots::under(&laptop);
         let tip = |roots: &Roots, performance: &[String]| {
-            let advice = check(roots, &player(), &BTreeSet::new(), performance);
+            let advice = check(roots, &player(), &BTreeSet::new(), performance, &[]);
             advice
                 .tips
                 .into_iter()
@@ -2209,19 +2349,20 @@ mod tests {
             wayland: true,
             ..player()
         };
-        let advice = check(&Roots::under(tree.path()), &user, &hidden, &DEFAULT);
+        let advice = check(&Roots::under(tree.path()), &user, &hidden, &DEFAULT, &[]);
         assert!(tip(&advice, "ntsync").hidden);
         assert_eq!(tip(&advice, "ntsync").outcome, Outcome::Hint);
-        // nine hints there, the two about measuring are none for this player
-        assert_eq!(advice.hints(), 7);
+        // ten hints there (ananicy-cpp runs: one, with or without games it names), the two
+        // about measuring are none for this player
+        assert_eq!(advice.hints(), 8);
 
         let text = advice.describe(false);
-        assert!(text.contains("7 hints:"), "{text}");
+        assert!(text.contains("8 hints:"), "{text}");
         assert!(!text.contains("\nmeasuring – "), "{text}");
         assert!(!text.contains("\nntsync – "));
         assert!(text.contains("Hidden: ntsync, fd-limit"));
         let all = advice.describe(true);
-        assert!(all.contains("9 hints:"));
+        assert!(all.contains("10 hints:"));
         assert!(
             all.contains("\nntsync – Fast synchronisation for Wine and Proton (ntsync) (hidden)")
         );
@@ -2246,6 +2387,7 @@ mod tests {
             &player(),
             &BTreeSet::new(),
             &DEFAULT,
+            &[],
         )
         .describe(false);
         assert!(text.contains("\nmax-map-count – Memory map limit (vm.max_map_count)\n  found:   "));
@@ -2276,6 +2418,7 @@ mod tests {
                 &player(),
                 &BTreeSet::new(),
                 &DEFAULT,
+                &[],
             )
             .to_json(),
         )

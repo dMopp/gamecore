@@ -123,6 +123,8 @@ impl Session {
             .env("RUNTIME_DIRECTORY", dir.join("run"))
             .env("PATH", path)
             .env("GAMECORE_UI_TRACE", "1")
+            // the window's choices go to the test's folder, never to the user's
+            .env("GAMECORE_UI_CHOICES", dir.join("window.json"))
             // no session bus: the test must not meet a GameCore window that is really open
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env_remove("DISPLAY")

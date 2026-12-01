@@ -5,8 +5,8 @@
   recognised without being listed, and one entry covers a game no matter how many programs it
   consists of. The title in the log comes from Steam's app manifest.
 - **Everything else** (Battle.net through Faugus/umu, Lutris, Heroic, native games): by program
-  name, and only if the configuration knows the name – it has a game profile, or a regex
-  profile matches it. For Wine programs the name is that of the `.exe`. The name is always
+  name, and only if the configuration knows the name – it has a game profile (`[games."KEY"]`), or a regex
+  profile (`[[regex]]`) matches it. For Wine programs the name is that of the `.exe`. The name is always
   that of the program itself: an `.exe` that is merely mentioned in the arguments of a
   wrapper, a file manager or a shell does not count, except for Wine's own loaders (`wine`,
   `wine64`, `wine-preloader`, `wine64-preloader`, `wineloader`), which run the program named
@@ -107,7 +107,7 @@ that with five profiles:
 | `wine-system` | 100, ignore | Every program Wine and Proton install (`explorer.exe`, `services.exe`, `winedevice.exe`, `svchost.exe`, `rpcss.exe`, `plugplay.exe`, `lsass.exe`, `conhost.exe`, `tabtip.exe`, `xalia.exe` …), what Steam runs inside a prefix, anti-cheat services and embedded browsers that come with games, and crash reporters, installers, uninstallers and redistributables of any name |
 | `wine-launchers` | 100, ignore | Launchers and stores with their helpers: Battle.net and its `Agent.exe`, Ubisoft Connect, EA app and Origin, Epic, GOG Galaxy, Amazon Games, Rockstar, Riot, Wargaming, Arc, VK Play, Steam for Windows and Proton's `steam.exe`, and the launchers of single games (Star Citizen, Final Fantasy XIV, Cyberpunk 2077 …) |
 | `wine-launcher-dirs` | 100, ignore | Launchers whose name says too little and that are told by their folder instead: `Launcher.exe` in `Rockstar Games\Launcher` |
-| `wine-games` | 0 | Every other `.exe` is a game and gets `[default]` |
+| `wine-games` | 0 | Every other `.exe` is a game and gets the general profile (`[default]`) |
 
 The exceptions have a higher priority than the catch-all, so they win wherever both match;
 the gap between 0 and 100 is room for profiles of your own. The lists are anchored: a game

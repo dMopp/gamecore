@@ -15,15 +15,20 @@ gamecore hardware [--json] [--config FILE] [--root DIR]
 gamecore advice [--json] [--all] [--root DIR]
                                            what else could be set up for games here
 gamecore advice hide|unhide ID             do not show a tip, or show it again
+gamecore seen [--json] [--socket PATH]     the games the daemon has seen starting, and
+                                           which of them have no profile yet
+gamecore seen forget KEY...                take games off that list (profile rights)
 gamecore measure [--game KEY] [--rounds N] [--settle S] [--duration S] [--log FILE] [--delay S] [--json] SETTING [A B]
                                            switch a setting of the running game back and forth
                                            and compare MangoHud's frame times
+gamecore restore-leftovers                 put back what a daemon that is gone had changed;
+                                           the service runs it whenever the daemon ends
 gamecore call [--socket PATH] [--follow] METHOD [PARAMS]
                                            ask the running daemon through its socket
 ```
 
 The configuration is `/etc/gamecore/config.toml` unless `--config FILE` names another one.
-Only `status` and `call` need the running daemon; `scan`, `check` and `hardware` read the
+Only `status`, `seen` and `call` need the running daemon; `scan`, `check` and `hardware` read the
 files themselves (`scan` both configuration files), and `advice` only looks at the machine.
 
 ## `gamecore run`
@@ -81,15 +86,41 @@ and the profile or rule that decided ([How games are recognised](games.md)). It 
 configuration and the daemon's own profile file itself, so it works without a running daemon.
 
 `gamecore scan --all` adds every program of a regular user (uid `min_uid` and above) under the
-name a game profile would use for it – the way to find the key for a native game Steam does not
+name a game profile (`[games."KEY"]`) would use for it – the way to find the key for a native game Steam does not
 start. It shows names only, never a command line.
+
+## `gamecore seen`
+
+The games the daemon has seen starting, last started first: their key and name, how often and
+when they last started, what made them a game (Steam, a game profile, a regex profile), who
+played them, and whether they have a profile of their own yet – for one without, the line
+says which table to add. The window shows the same as *Detected games* below the profiles.
+
+```
+$ gamecore seen
+Games seen starting, last started first (2 of at most 500; 1 without a profile):
+  Transport Fever 3 (3493540)
+      4 starts, last 2 h ago, by Steam, alice; no profile: [games.3493540]
+  World of Warcraft (wow.exe)
+      12 starts, last 1 day ago, by regex "wine-games", alice; has a profile
+```
+
+Only real starts count: a game the daemon takes over after a restart of the service is not
+counted again, and what is no game never gets on the list – an ignored program, an app
+Steam calls an application or a tool, Steam's install scripts. The list is kept in
+`/var/lib/gamecore/seen.json` (only root can read it; everyone asks the daemon through the
+socket), at most 500 games; the one started longest ago goes first. `--json` prints the
+daemon's answer as it is ([`games.seen`](protocol.md#gamesseen)).
+
+`gamecore seen forget KEY...` takes games off the list – for a key you have no use for; it
+comes back with its next start. It needs the right to change profiles.
 
 ## `gamecore check`
 
 Validates a configuration file: an unknown key or value, an invalid pattern or a file for a
 newer GameCore is an error, and the command fails
 ([Errors and versions](configuration.md#errors-and-versions)). For a valid file it prints a
-summary, the regex profiles in the order they are tried, the forced settings and the free
+summary, the regex profiles (`[[regex]]`) in the order they are tried, the forced settings and the free
 settings, and adds a note for every setting that does not fit this machine – never an error,
 since one file may serve several machines
 ([One configuration for several machines](hardware.md#one-configuration-for-several-machines)).
@@ -132,6 +163,15 @@ too, `--json` prints everything, and `--root DIR` reads another tree, such as on
 
 Switches one setting of the running game back and forth and compares the frame times
 MangoHud logs; it has a page of its own: [Measuring a setting](measuring.md).
+
+## `gamecore restore-leftovers`
+
+Puts back what a daemon that is gone had changed, from `/run/gamecore/restore.json`: paused
+units are thawed or started, settings get their value from before the game. The service runs
+it after every end of the daemon (`ExecStopPost=`); after a clean stop there is nothing left.
+It reads no configuration, needs root, and refuses while a daemon answers on the socket. What
+it cannot put back stays in the file for the next daemon, and it then ends with an error.
+See [What guarantees the units run again](quiet.md#what-guarantees-the-units-run-again).
 
 ## `gamecore call`
 

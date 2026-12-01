@@ -364,3 +364,41 @@ with subtest("a game whose scope goes with it: nothing to say and nothing to put
     assert not said, said
     warnings = machine.succeed(f"journalctl -u {SERVICE} -p warning -o cat --no-pager")
     assert "cannot" not in warnings, warnings
+
+
+with subtest("next to ananicy-cpp: what its rules set for a game is left to it, the rest is set"):
+    machine.succeed("systemctl start ananicy-cpp")
+    hw = machine.succeed("gamecore hardware")
+    assert "Ananicy:  ananicy-cpp runs" in hw and "1 rule in /etc/ananicy.d" in hw, hw
+    checked = machine.succeed(f"gamecore check {CONFIG}")
+    assert "note: games.ruled: ananicy-cpp is running and has a rule for ruled: GameCore leaves nice of it" in checked, checked
+    machine.succeed("gc-game gc-ruled /opt/games/ruled")
+    wait_for("game ruled recognised", lambda: len(lines(r"^game started: ruled ")) == 1)
+    pid = game_pid("ruled")
+    wait_for("pinned as asked", lambda: all(cpus(tid) == "0,1" for tid in tids(pid)), 10)
+    time.sleep(2)
+    # nice is ananicy-cpp's (the stand-in sets nothing, so it stays as it was)
+    assert all(nice(tid) == "0" for tid in tids(pid)), [nice(tid) for tid in tids(pid)]
+    setting = game_status("ruled")["settings"]["nice"]
+    assert setting.get("set") is None, setting
+    reason = setting["skipped"]["reason"]
+    assert reason.startswith("ananicy-cpp sets this for ruled (rule in /etc/ananicy.d/10-games/test.rules, type Game)"), reason
+    assert "not set here: ananicy-cpp sets this for ruled" in game_status("ruled")["profile"]
+    assert lines(r"^ananicy-cpp is running \(pid \d+, 1 rule in /etc/ananicy\.d\)"), journal()[-2000:]
+    # said once, not with every scan
+    said = lines(r"^nice: '-5' for ruled is not set: ananicy-cpp sets this")
+    assert len(said) == 1, said
+    # a game without a rule is set as before, also while ananicy-cpp runs
+    start_game("pin")
+    wait_for("pin.exe gets its nice", lambda: all_are("pin", PINNED), 10)
+    end_game("pin")
+    # the advice says it, as a hint for the user
+    advice = json.loads(machine.succeed("runuser -u bob -- gamecore advice --json"))
+    tip = next(t for t in advice["tips"] if t["id"] == "ananicy")
+    assert tip["outcome"] == "hint" and "for 1 game it sets priorities" in tip["found"], tip
+    # ananicy-cpp stops; with the next look (a reload) GameCore sets nice itself
+    machine.succeed("systemctl stop ananicy-cpp")
+    machine.succeed(f"systemctl reload {SERVICE}")
+    wait_for("nice set once ananicy-cpp is gone", lambda: all(nice(tid) == "-5" for tid in tids(pid)), 15)
+    machine.succeed("systemctl stop gc-ruled")
+    wait_for("game ruled ended", lambda: len(lines(r"^game ended: ruled$")) == 1)

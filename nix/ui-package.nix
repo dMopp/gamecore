@@ -1,7 +1,10 @@
-{ lib, rustPlatform, pkg-config, wrapGAppsHook4, gtk4, libadwaita }:
+{ lib, rustPlatform, pkg-config, wrapGAppsHook4, gtk4, libadwaita
+  # the preview of the next design: its own application id and title (feature "preview")
+, preview ? false
+}:
 
 rustPlatform.buildRustPackage {
-  pname = "gamecore-ui";
+  pname = if preview then "gamecore-ui-preview" else "gamecore-ui";
   version = (lib.importTOML ../ui/Cargo.toml).package.version;
 
   src = lib.fileset.toSource {
@@ -21,6 +24,9 @@ rustPlatform.buildRustPackage {
       ../docs/troubleshooting.md
       ../docs/games.md
       ../docs/measuring.md
+      # the window links to sections of these; a test checks that they are there
+      ../docs/quiet.md
+      ../docs/free-settings.md
       # the results file of gamecore measure, as the daemon writes it
       ../tests/fixtures/measure
       ../data/io.github.dmopp.GameCore.desktop
@@ -29,6 +35,7 @@ rustPlatform.buildRustPackage {
   };
   sourceRoot = "source/ui";
   cargoLock.lockFile = ../ui/Cargo.lock;
+  buildFeatures = lib.optionals preview [ "preview" ];
 
   nativeBuildInputs = [ pkg-config wrapGAppsHook4 ];
   buildInputs = [ gtk4 libadwaita ];

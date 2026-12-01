@@ -309,7 +309,7 @@ impl RawProfile {
     }
 
     fn layer(&mut self) -> Result<Layer, String> {
-        Ok(Layer {
+        let layer = Layer {
             x3d_mode: self.x3d_mode,
             disable_split_lock: self.disable_split_lock,
             power_profile: power_profile(self.power_profile, self.performance)?,
@@ -323,7 +323,9 @@ impl RawProfile {
             start: self.start.take(),
             stop: self.stop.take(),
             free: free_settings(self.sysfs.take(), self.sysctl.take(), self.units.take())?,
-        })
+        };
+        layer.sched_conflict()?;
+        Ok(layer)
     }
 
     /// A game profile; `key` is the key as it is spelled.
@@ -341,7 +343,7 @@ impl RawProfile {
 impl RawRegex {
     /// The settings of the table. A mistake here is one in the profile, not in its pattern.
     fn layer(&mut self) -> Result<Layer, String> {
-        Ok(Layer {
+        let layer = Layer {
             x3d_mode: self.x3d_mode,
             disable_split_lock: self.disable_split_lock,
             power_profile: power_profile(self.power_profile, self.performance)
@@ -358,7 +360,11 @@ impl RawRegex {
             stop: self.stop.take(),
             free: free_settings(self.sysfs.take(), self.sysctl.take(), self.units.take())
                 .map_err(|error| format!("regex \"{}\": {error}", self.name))?,
-        })
+        };
+        layer
+            .sched_conflict()
+            .map_err(|error| format!("regex \"{}\": {error}", self.name))?;
+        Ok(layer)
     }
 
     fn profile(self, layer: Layer) -> Result<RegexProfile, String> {
@@ -2744,6 +2750,50 @@ mod tests {
         assert!(Config::parse("[games.\"a.exe\"]\npin_cores = \"cache\"").is_ok());
         // the same for the daemon's own file and the socket
         assert!(ProfileSet::parse("[default]\npin_cores = \"p-cores\"").is_err());
+        // a profile that names a scheduler does not set what the scheduler decides itself
+        for (table, prefix) in [
+            ("[default]", "default: "),
+            ("[games.\"a.exe\"]", "games.a.exe: "),
+            ("[[regex]]\nname = \"w\"\npattern = 'x'", "regex \"w\": "),
+        ] {
+            for (setting, named) in [
+                ("nice = -5", "nice"),
+                ("cpu_weight = 300", "cpu_weight"),
+                (
+                    "sysctl.\"kernel.sched_autogroup_enabled\" = 0",
+                    "kernel.sched_autogroup_enabled",
+                ),
+            ] {
+                let text = format!("{table}\nscx_scheduler = \"scx_lavd\"\n{setting}\n");
+                let error = Config::parse(&text).unwrap_err();
+                assert!(
+                    error.contains(&format!(
+                        "scx_scheduler = \"scx_lavd\" and {named} in one profile: scx_lavd decides \
+                         it itself"
+                    )) && error.contains(prefix.trim_end_matches(' ')),
+                    "{text}: {error}"
+                );
+            }
+        }
+        let error = Config::parse(
+            "[games.\"a.exe\"]\nscx_scheduler = \"scx_x\"\nnice = 1\npin_cores = \"0-1\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("and nice, pin_cores in one profile: scx_x decides these itself"),
+            "{error}"
+        );
+        assert!(ProfileSet::parse("[default]\nscx_scheduler = \"scx_lavd\"\nnice = -1").is_err());
+        // keep, none and the I/O priority are no conflict; from another profile it is a note
+        for text in [
+            "[default]\nscx_scheduler = \"scx_lavd\"\nnice = \"keep\"\nio_priority = \"idle\"",
+            "[default]\nscx_scheduler = \"none\"\nnice = -5",
+            // the X3D mode is set before the scheduler starts
+            "[default]\nscx_scheduler = \"scx_lavd\"\nx3d_mode = \"cache\"",
+            "[default]\nscx_scheduler = \"scx_lavd\"\n[games.\"a.exe\"]\nnice = -5",
+        ] {
+            assert!(Config::parse(text).is_ok(), "{text}");
+        }
         let json = |value: serde_json::Value| Entry::from_json(value.as_object().unwrap().clone());
         for refused in [
             serde_json::json!({"kind": "general", "pin_cores": "cache"}),

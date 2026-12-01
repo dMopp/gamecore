@@ -1,4 +1,5 @@
-//! The dialog that creates or changes one profile.
+//! The page that creates or changes one profile: a sidebar of sections ("Own settings", the
+//! profile itself, the groups of settings) and the rows of the chosen one beside it.
 //!
 //! Every change of the form is checked twice: at once by `edit::Draft::remarks`, and a moment
 //! later by the daemon (`profiles.check`, for a regex profile also `regex.test`). The daemon is
@@ -15,15 +16,20 @@ use gamecore_ui::config::X3dMode;
 use gamecore_ui::config::{Effective, Layer};
 use gamecore_ui::config::{ScxMode, Target, SCX_KEEP};
 use gamecore_ui::edit::{
-    cores_choices, io_choices, mode_choices, mode_note, nice_choices, power_choices,
-    scheduler_choices, weight_choices, Draft, Input, Intent,
+    cores_choices, cpu_list_problem, io_choices, mode_choices, mode_note, nice_choices,
+    power_choices, scheduler_choices, scx_lock, scx_locks_text, weight_choices, Draft, Input,
+    Intent, IDLE_CHOICES, SPLIT_LOCK_CHOICES, X3D_CHOICES,
 };
 use gamecore_ui::model::Origin;
 use gamecore_ui::model::State;
 use gamecore_ui::protocol::{
     CallError, Checked, Hello, Kind, PowerForm, ProcessList, ProfileList, RegexTest,
 };
-use gamecore_ui::view::{inherited_text, tidy, Field, Group, Machine, FIELDS, PIN_NOTE};
+use gamecore_ui::view::ANANICY_OFF_COMMAND;
+use gamecore_ui::view::{
+    inherited_text, named_in_general_profile, set_here, tidy, Field, Group, Machine, ANANICY_OFF,
+    ANANICY_REMEDY, FIELDS, FREE_DOCS, UNITS_DOCS,
+};
 use gtk::glib;
 use serde_json::{json, Value};
 
@@ -31,7 +37,23 @@ use serde_json::{json, Value};
 pub struct Shared {
     pub worker: Rc<Worker>,
     pub toasts: adw::ToastOverlay,
+    /// The window's pages: the profile editor is pushed onto it, over the main view.
+    pub nav: adw::NavigationView,
+    /// The section the next editor opens at, by a word of its title ("priorities"); for
+    /// scripts and the pictures of the window. None: as fits the profile.
+    pub start_section: RefCell<Option<String>>,
+    /// The step forward of the editor's assistant, while one is open: for scripts and the
+    /// pictures of the window, as its Next button.
+    pub next_step: RefCell<Option<Rc<dyn Fn()>>>,
+    /// Leaving the editor open as a page, as its back button does: for scripts and tests.
+    pub leave: RefCell<Option<Rc<dyn Fn()>>>,
+    /// A choice of the open editor made as a click makes it, "scheduler=scx_lavd": for scripts,
+    /// tests and the pictures of the window.
+    pub choose: RefCell<Option<ChooseFn>>,
 }
+
+/// What `Shared::choose` holds.
+pub type ChooseFn = Rc<dyn Fn(&str, &str)>;
 
 /// How long the form has to rest before the daemon is asked.
 const SETTLE: Duration = Duration::from_millis(250);
@@ -45,7 +67,14 @@ enum Verdict {
 }
 
 struct Editor {
-    dialog: adw::Dialog,
+    /// "Own settings": what the profile sets itself, rebuilt with every change.
+    set_here: adw::PreferencesGroup,
+    set_here_rows: RefCell<Vec<gtk::Widget>>,
+    /// The sections in the sidebar, with the label that counts what is set in each.
+    sections: RefCell<Vec<(Section, gtk::ListBoxRow, Option<gtk::Label>)>>,
+    sidebar: gtk::ListBox,
+    /// Shown beside the table of profiles rather than as a page of its own: saving keeps it.
+    beside: bool,
     shared: Rc<Shared>,
     draft: RefCell<Draft>,
     list: ProfileList,
@@ -56,8 +85,6 @@ struct Editor {
     key: Option<adw::EntryRow>,
     /// The box around the pattern's text, marked when the pattern is wrong.
     pattern: Option<gtk::Widget>,
-    /// The groups of settings; hidden for a profile that says its programs are no games.
-    settings: Vec<adw::PreferencesGroup>,
     outcome: adw::PreferencesGroup,
     outcome_rows: RefCell<Vec<adw::ActionRow>>,
     matches: adw::PreferencesGroup,
@@ -66,6 +93,46 @@ struct Editor {
     /// Counts the changes of the form; an answer to an older state is dropped.
     generation: Cell<u64>,
     saving: Cell<bool>,
+    /// Beside the form, wide: the game the key names and what the profile sets so far.
+    aside: gtk::Box,
+    seen: Vec<gamecore_ui::protocol::SeenGame>,
+    /// The marks of the steps done, while the assistant leads through a new profile.
+    done: RefCell<Vec<(Section, gtk::Image)>>,
+    /// The section shown is the own settings.
+    on_summary: Cell<bool>,
+    /// The profile as the editor opened with it: leaving asks only when it was changed.
+    initial: gamecore_ui::protocol::Profile,
+    /// A line under the name, the key or the pattern saying what is wrong with it.
+    hints: RefCell<Vec<(Input, gtk::Label)>>,
+}
+
+/// How the editor is opened: what the profile lies over, as far as it is known, and where it
+/// is shown - beside the table of profiles, or as a page of its own (None).
+pub struct Opening {
+    pub below: Option<Vec<(Origin, Layer)>>,
+    pub beside: Option<adw::Bin>,
+    /// The games GameCore recognised once, offered for a game profile's key.
+    pub seen: Vec<gamecore_ui::protocol::SeenGame>,
+}
+
+/// One entry of the editor's sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    /// Only what this profile sets itself.
+    SetHere,
+    /// Name, key or pattern, and whether its programs are games.
+    Profile,
+    Group(Group),
+}
+
+impl Section {
+    fn title(self) -> &'static str {
+        match self {
+            Section::SetHere => "Own settings",
+            Section::Profile => "Profile",
+            Section::Group(group) => group.title(),
+        }
+    }
 }
 
 /// A row with an icon in front and text that may wrap.
@@ -156,6 +223,75 @@ fn pattern_input(text: Option<&str>) -> (gtk::ListBoxRow, gtk::ScrolledWindow, g
 /// A setting with a fixed set of values, the first of which is "say nothing".
 /// `inherited`: what the first choice ("Inherit", "Built-in default") comes to, said below the
 /// row while it is chosen.
+/// A row whose setting ananicy-cpp sets for this game: greyed, with why and what to do. One
+/// that has a value of its own stays usable, so that the value can be taken out.
+fn ananicy_greys(row: &adw::ComboRow, field: Field, key: Option<&str>, support: &Machine) {
+    let Some(reason) = key.and_then(|key| support.ananicy_has(key, field)) else {
+        return;
+    };
+    if row.selected() != 0 {
+        // a value of the profile's own: in sight, not applied
+        row.set_subtitle(&format!("Set in this profile, not applied: {reason}"));
+        row.set_sensitive(true);
+    } else {
+        row.set_subtitle(&format!("{reason}: GameCore leaves it alone"));
+        row.set_sensitive(false);
+    }
+    row.set_tooltip_text(Some(ANANICY_REMEDY));
+}
+
+/// The scheduler a profile ends up with, by the choice of its scheduler row.
+type EndsWith = Rc<dyn Fn(&adw::ComboRow) -> String>;
+
+/// A row whose setting the sched_ext scheduler the profile ends up with (`scheduler`) decides
+/// itself: greyed, with why. A value of the profile's own stays usable, so that it can be taken
+/// out - the daemon refuses a profile with both. Once no scheduler locks it, the row is as it
+/// was (its own notes again, those of ananicy-cpp too).
+fn scx_greys(
+    row: &adw::ComboRow,
+    field: Field,
+    scheduler: &str,
+    inherit: &str,
+    key: Option<&str>,
+    support: &Machine,
+) {
+    const LOCKED: &str = "scx-locked";
+    match scx_lock(scheduler, field, support.scx_running.as_deref()) {
+        Some(reason) => {
+            row.add_css_class(LOCKED);
+            if row.selected() != 0 && scheduler == SCX_KEEP {
+                // a scheduler that runs without GameCore: the value may stay, it waits
+                row.set_subtitle(&format!(
+                    "Set in this profile, not applied: {reason}. It applies once no scheduler runs"
+                ));
+                row.set_sensitive(true);
+            } else if row.selected() != 0 {
+                row.set_subtitle(&format!(
+                    "Set in this profile, not applied: {reason}. Choose {inherit}: a profile \
+                     with a scheduler cannot set it as well"
+                ));
+                row.set_sensitive(true);
+            } else {
+                row.set_subtitle(&format!("{reason}."));
+                row.set_sensitive(false);
+            }
+            row.set_tooltip_text(Some(
+                "A sched_ext scheduler places the threads and shares the CPU out itself, from \
+                 what this setting changes (docs/sched-ext.md).",
+            ));
+        }
+        None if row.has_css_class(LOCKED) => {
+            row.remove_css_class(LOCKED);
+            row.set_sensitive(true);
+            row.set_tooltip_text(None);
+            // the row's own notes come back with its choice
+            row.notify("selected");
+            ananicy_greys(row, field, key, support);
+        }
+        None => {}
+    }
+}
+
 fn choice_row(
     field: Field,
     choices: &[&str],
@@ -246,9 +382,15 @@ pub fn open(
     list: ProfileList,
     support: &Machine,
     hello: &Hello,
-    below: Option<Vec<(Origin, Layer)>>,
+    how: Opening,
 ) {
+    let Opening {
+        below,
+        beside,
+        seen,
+    } = how;
     let kind = draft.profile.kind;
+    let draft_is_new = draft.intent == Intent::New;
     let inherit = if kind == Kind::General {
         "Built-in default"
     } else {
@@ -280,15 +422,12 @@ pub fn open(
         .css_classes(["suggested-action"])
         .sensitive(false)
         .build();
-    let cancel = gtk::Button::with_label("Cancel");
-    let header = adw::HeaderBar::builder()
-        .show_start_title_buttons(false)
-        .show_end_title_buttons(false)
-        .build();
-    header.pack_start(&cancel);
-    header.pack_end(&save);
-
-    let page = adw::PreferencesPage::new();
+    // leaving the page is cancelling: its back button, Escape, or the back gesture
+    // its back button only where the sections fold into a list; wide, the sidebar has the one
+    // that leaves the editor
+    let content_header = adw::HeaderBar::builder().show_back_button(false).build();
+    content_header.pack_end(&save);
+    let editor_page = adw::NavigationPage::builder().title(draft.title()).build();
     let identity = adw::PreferencesGroup::new();
     if kind == Kind::Regex {
         identity.set_description(Some(
@@ -297,28 +436,26 @@ pub fn open(
         ));
     }
     let settings = adw::PreferencesGroup::builder()
-        .title("Settings")
         .description(match kind {
-            Kind::General => "What a recognised game gets when no other profile says otherwise.",
+            Kind::General => {
+                "What a recognised game gets when no other profile says otherwise. Here are only \
+                 the values this profile sets; the sections on the left hold every setting."
+            }
             Kind::Regex => {
-                "What is left on \u{201c}Inherit\u{201d} comes from the general profile."
+                "Only the values this profile sets. What is left on \u{201c}Inherit\u{201d} \
+                 comes from the general profile."
             }
             Kind::Game => {
-                "What is left on \u{201c}Inherit\u{201d} comes from the regex profile that \
-                 matches the game, then from the general profile."
+                "Only the values this profile sets. What is left on \u{201c}Inherit\u{201d} \
+                 comes from the regex profile that matches the game, then from the general \
+                 profile."
             }
         })
         .build();
     let groups: BTreeMap<Group, adw::PreferencesGroup> = Group::ALL
         .into_iter()
-        .map(|group| {
-            (
-                group,
-                adw::PreferencesGroup::builder()
-                    .title(group.title())
-                    .build(),
-            )
-        })
+        // no heading: the header above the rows names the section already
+        .map(|group| (group, adw::PreferencesGroup::new()))
         .collect();
     // the rows of the settings, put into their groups in the order of FIELDS once all are made
     let mut placed: Vec<(usize, Group, gtk::Widget)> = Vec::new();
@@ -329,19 +466,8 @@ pub fn open(
         .title("Matches right now")
         .visible(kind == Kind::Regex)
         .build();
-    let outcome = adw::PreferencesGroup::builder()
-        .title("What saving does")
-        .build();
-
-    let toolbar = adw::ToolbarView::new();
-    toolbar.add_top_bar(&header);
-    toolbar.set_content(Some(&page));
-    let dialog = adw::Dialog::builder()
-        .title(draft.title())
-        .content_width(640)
-        .content_height(820)
-        .child(&toolbar)
-        .build();
+    // what saving does, said only where it is not plain from the button
+    let outcome = adw::PreferencesGroup::new();
 
     let entry = |title: &str, text: Option<&str>| {
         adw::EntryRow::builder()
@@ -357,8 +483,13 @@ pub fn open(
     let key =
         (kind == Kind::Game).then(|| entry("Steam AppId or program name", profile.key.as_deref()));
 
+    let initial = draft.profile.clone();
     let editor = Rc::new(Editor {
-        dialog: dialog.clone(),
+        set_here: settings.clone(),
+        set_here_rows: RefCell::default(),
+        sections: RefCell::default(),
+        sidebar: gtk::ListBox::new(),
+        beside: beside.is_some(),
         shared,
         draft: RefCell::new(draft),
         sees_everyone: hello.write,
@@ -369,9 +500,6 @@ pub fn open(
         pattern: pattern
             .as_ref()
             .map(|(_, frame, _)| frame.clone().upcast::<gtk::Widget>()),
-        settings: std::iter::once(settings.clone())
-            .chain(groups.values().cloned())
-            .collect(),
         outcome: outcome.clone(),
         outcome_rows: RefCell::default(),
         matches: matches.clone(),
@@ -379,6 +507,19 @@ pub fn open(
         verdict: RefCell::new(Verdict::Pending),
         generation: Cell::new(0),
         saving: Cell::new(false),
+        aside: gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(18)
+            .width_request(380)
+            .hexpand(false)
+            .margin_top(18)
+            .margin_end(12)
+            .build(),
+        seen,
+        done: RefCell::default(),
+        on_summary: Cell::new(false),
+        initial,
+        hints: RefCell::default(),
     });
     // Change the draft, then look at it again.
     let change = |editor: &Rc<Editor>, with: Box<dyn Fn(&mut Draft)>| {
@@ -411,6 +552,9 @@ pub fn open(
                 buffer.connect_changed(move |_| apply());
                 identity.add(name);
                 identity.add(row);
+                for input in [Input::Name, Input::Pattern] {
+                    identity.add(&editor.hint(input));
+                }
             }
             let target = adw::ComboRow::builder()
                 .title("Matched against")
@@ -458,6 +602,7 @@ pub fn open(
                 );
                 key.connect_changed(move |_| apply());
                 identity.add(key);
+                identity.add(&editor.hint(Input::Key));
             }
             let display = entry("Display name (optional)", profile.name.as_deref());
             let row = display.clone();
@@ -492,10 +637,14 @@ pub fn open(
         identity.add(&ignore);
     }
 
+    // the rows a sched_ext scheduler decides itself, and the scheduler row with what the
+    // profile ends up with: locked while that is a scheduler
+    let scx_rows: Rc<RefCell<Vec<(Field, adw::ComboRow)>>> = Rc::default();
+    let mut scx_source: Option<(adw::ComboRow, EndsWith)> = None;
     let x3d_inherit = inherit.to_string();
     let x3d = choice_row(
         Field::X3dMode,
-        &[x3d_inherit.as_str(), "Cache", "Frequency", "Leave alone"],
+        &[[x3d_inherit.as_str()].as_slice(), X3D_CHOICES.as_slice()].concat(),
         match profile.x3d_mode {
             None => 0,
             Some(X3dMode::Cache) => 1,
@@ -523,7 +672,11 @@ pub fn open(
     let split_inherit = inherit.to_string();
     let split_lock = choice_row(
         Field::DisableSplitLock,
-        &[split_inherit.as_str(), "Off", "Leave alone"],
+        &[
+            [split_inherit.as_str()].as_slice(),
+            SPLIT_LOCK_CHOICES.as_slice(),
+        ]
+        .concat(),
         switch_choice(profile.disable_split_lock),
         support,
         inherited_line(Field::DisableSplitLock),
@@ -545,7 +698,7 @@ pub fn open(
         let idle_inherit = inherit.to_string();
         let idle = choice_row(
             Field::InhibitIdle,
-            &[idle_inherit.as_str(), "Keep the screen on", "Leave alone"],
+            &[[idle_inherit.as_str()].as_slice(), IDLE_CHOICES.as_slice()].concat(),
             switch_choice(profile.inhibit_idle),
             support,
             inherited_line(Field::InhibitIdle),
@@ -659,6 +812,51 @@ pub fn open(
                     .unwrap_or_else(|| below.clone())
             }
         };
+        scx_source = Some((scheduler.clone(), Rc::new(ends_with.clone())));
+        // a scheduler ananicy-cpp would get in the way of cannot be chosen: the choice before
+        // stays, and a dialog says why and what to do
+        {
+            let choices = schedulers.clone();
+            let shared = editor.shared.clone();
+            let before = Rc::new(Cell::new(scheduler.selected()));
+            scheduler.connect_selected_notify(move |row| {
+                let chosen = row.selected();
+                let refused = choices
+                    .get(chosen as usize)
+                    .filter(|_| chosen != before.get())
+                    .and_then(|choice| Some((choice.value.clone()?, choice.blocked.clone()?)));
+                let Some((name, why)) = refused else {
+                    before.set(chosen);
+                    return;
+                };
+                row.set_selected(before.get());
+                let dialog = adw::AlertDialog::new(
+                    Some(&format!("{name} cannot be chosen while ananicy-cpp runs")),
+                    Some(&format!("{why}.\n\n{ANANICY_OFF}")),
+                );
+                // the command copied, as the window copies commands elsewhere
+                dialog.add_response("copy", "Copy command");
+                dialog.add_response("ok", "OK");
+                dialog.set_default_response(Some("ok"));
+                dialog.set_close_response("ok");
+                let shared = shared.clone();
+                dialog.connect_response(Some("copy"), move |dialog, _| {
+                    dialog.clipboard().set_text(ANANICY_OFF_COMMAND);
+                    shared.toasts.add_toast(adw::Toast::new("Copied"));
+                });
+                dialog.present(Some(row));
+            });
+            // the same choice as a click makes it, for scripts and pictures
+            let (row, schedulers) = (scheduler.clone(), schedulers.clone());
+            *editor.shared.choose.borrow_mut() = Some(Rc::new(move |field, value| {
+                let index = schedulers
+                    .iter()
+                    .position(|choice| choice.value.as_deref() == Some(value));
+                if let (true, Some(index)) = (field == "scheduler", index) {
+                    row.set_selected(index as u32);
+                }
+            }));
+        }
         let mode_inherit = inherit.to_string();
         let (choices, open) = mode_choices(
             &mode_inherit,
@@ -694,6 +892,18 @@ pub fn open(
                 );
                 Rc::new(move |scheduler: &adw::ComboRow, mode: &adw::ComboRow| {
                     let chosen = schedulers.get(scheduler.selected() as usize);
+                    // a scheduler ananicy-cpp would get in the way of, and what one locks
+                    // short below the row, the whole reason in its tooltip
+                    let why = chosen.and_then(|choice| choice.blocked.clone());
+                    scheduler.set_tooltip_text(
+                        why.as_ref()
+                            .map(|why| format!("{why}.\n{ANANICY_OFF}"))
+                            .as_deref(),
+                    );
+                    let blocked = why.map(|_| {
+                        "Not started while ananicy-cpp runs: turn ananicy-cpp off".to_string()
+                    });
+                    let locks = scx_locks_text(&ends_with(scheduler));
                     scheduler.set_subtitle(&with_notes(
                         Field::ScxScheduler,
                         &[
@@ -702,9 +912,11 @@ pub fn open(
                             } else {
                                 ""
                             }),
+                            blocked.as_deref(),
                             scheduler_line
                                 .as_deref()
                                 .filter(|_| scheduler.selected() == 0),
+                            locks.as_deref(),
                         ],
                     ));
                     let value = modes
@@ -803,6 +1015,8 @@ pub fn open(
             }),
         );
         nice.connect_selected_notify(move |_| apply());
+        ananicy_greys(&nice, Field::Nice, profile.key.as_deref(), support);
+        scx_rows.borrow_mut().push((Field::Nice, nice.clone()));
         placed.push((at(Field::Nice, 0), Group::Priorities, nice.upcast()));
 
         if editor.list.knows_weight() {
@@ -827,6 +1041,10 @@ pub fn open(
                 }),
             );
             weight.connect_selected_notify(move |_| apply());
+            ananicy_greys(&weight, Field::CpuWeight, profile.key.as_deref(), support);
+            scx_rows
+                .borrow_mut()
+                .push((Field::CpuWeight, weight.clone()));
             placed.push((at(Field::CpuWeight, 0), Group::Priorities, weight.upcast()));
         }
 
@@ -851,6 +1069,7 @@ pub fn open(
             }),
         );
         io.connect_selected_notify(move |_| apply());
+        ananicy_greys(&io, Field::IoPriority, profile.key.as_deref(), support);
         placed.push((at(Field::IoPriority, 0), Group::Priorities, io.upcast()));
 
         // pinning is for one game at a time: the daemon refuses it in [default] and regex
@@ -876,7 +1095,10 @@ pub fn open(
                 inherited_line(Field::PinCores),
             );
             let list = adw::EntryRow::builder()
-                .title("CPUs, as in 0-7,16-23")
+                // the title stands in the empty field as its placeholder
+                .title("CPU numbers, such as 0-7,16-23")
+                .input_purpose(gtk::InputPurpose::FreeForm)
+                .css_classes(["monospace"])
                 .text(
                     choices
                         .iter()
@@ -886,31 +1108,65 @@ pub fn open(
                 )
                 .visible(choices.get(chosen).is_some_and(|choice| choice.list))
                 .build();
+            // what the choice means, with the CPUs of this machine where they are known; for an
+            // own list, how to write it and whether what is typed is one
             let note = {
                 let choices = choices.clone();
                 let line = inherited_line(Field::PinCores);
-                move |row: &adw::ComboRow| {
+                let cores_here = support.cores.clone().unwrap_or_default();
+                let entry = list.clone();
+                Rc::new(move |row: &adw::ComboRow| {
                     let choice = choices.get(row.selected() as usize);
                     let inherits = line.as_deref().filter(|_| row.selected() == 0);
+                    // short lines: a long one squeezes the choice beside it
+                    let here = |name: &str| {
+                        cores_here
+                            .get(name)
+                            .map(|cpus| format!("\nHere: CPUs {cpus}"))
+                            .unwrap_or_default()
+                    };
+                    let mut problem = None;
+                    let text = match choice {
+                        Some(choice) if choice.missing => {
+                            "This machine does not have them\nThe game is not pinned here"
+                                .to_string()
+                        }
+                        Some(choice) if choice.list => {
+                            problem = cpu_list_problem(&entry.text());
+                            match cores_here.get("cache") {
+                                Some(cpus) => format!(
+                                    "CPU numbers as lscpu shows them\nCache cores here: {cpus}"
+                                ),
+                                None => {
+                                    "CPU numbers as lscpu shows them, such as 0-7,16-23".to_string()
+                                }
+                            }
+                        }
+                        Some(choice) if choice.value.as_deref() == Some("cache") => {
+                            format!("The cores with the larger L3 cache{}", here("cache"))
+                        }
+                        Some(choice) if choice.value.as_deref() == Some("p-cores") => {
+                            format!("The performance cores{}", here("p-cores"))
+                        }
+                        _ => "Off unless a measurement showed a gain".to_string(),
+                    };
+                    if problem.is_some() {
+                        entry.add_css_class("error");
+                    } else {
+                        entry.remove_css_class("error");
+                    }
                     row.set_subtitle(&with_notes(
                         Field::PinCores,
-                        &[Some(match choice {
-                            Some(choice) if choice.missing => {
-                                "This machine does not have the chosen cores; the game is not pinned here"
-                            }
-                            Some(choice)
-                                if choice.value.as_deref().is_some_and(|v| v != "keep") =>
-                            {
-                                PIN_NOTE
-                            }
-                            _ => "Off unless a measurement showed a gain",
-                        }), inherits],
+                        &[Some(&text), problem, inherits],
                     ));
-                }
+                })
             };
             if support_note(Field::PinCores, support).is_none() {
                 note(&cores);
-                cores.connect_selected_notify(note);
+                let on_choice = note.clone();
+                cores.connect_selected_notify(move |row| on_choice(row));
+                let (on_text, row) = (note.clone(), cores.clone());
+                list.connect_changed(move |_| on_text(&row));
             }
             let (row, entry) = (cores.clone(), list.clone());
             let choices_now = choices.clone();
@@ -930,6 +1186,8 @@ pub fn open(
             let on_list = apply.clone();
             cores.connect_selected_notify(move |_| apply());
             list.connect_changed(move |_| on_list());
+            ananicy_greys(&cores, Field::PinCores, profile.key.as_deref(), support);
+            scx_rows.borrow_mut().push((Field::PinCores, cores.clone()));
             placed.push((at(Field::PinCores, 0), Group::Priorities, cores.upcast()));
             placed.push((at(Field::PinCores, 1), Group::Priorities, list.upcast()));
         } else {
@@ -943,6 +1201,44 @@ pub fn open(
                 .sensitive(false)
                 .build();
             placed.push((at(Field::PinCores, 0), Group::Priorities, cores.upcast()));
+        }
+    }
+
+    // a sched_ext scheduler locks what it decides itself, at once when it is chosen; a row's
+    // own choice changes what its note says
+    if let Some((scheduler, ends_with)) = scx_source {
+        let lock = {
+            let (rows, inherit, key, support) = (
+                scx_rows.clone(),
+                inherit.to_string(),
+                profile.key.clone(),
+                support.clone(),
+            );
+            let ends_with = ends_with.clone();
+            Rc::new(move |scheduler: &adw::ComboRow| {
+                let name = ends_with(scheduler);
+                for (field, row) in rows.borrow().iter() {
+                    scx_greys(row, *field, &name, &inherit, key.as_deref(), &support);
+                }
+            })
+        };
+        lock(&scheduler);
+        let on_scheduler = lock.clone();
+        scheduler.connect_selected_notify(move |row| on_scheduler(row));
+        for (field, row) in scx_rows.borrow().iter() {
+            let (field, scheduler, ends_with) = (*field, scheduler.clone(), ends_with.clone());
+            let (inherit, key, support) =
+                (inherit.to_string(), profile.key.clone(), support.clone());
+            row.connect_selected_notify(move |row| {
+                scx_greys(
+                    row,
+                    field,
+                    &ends_with(&scheduler),
+                    &inherit,
+                    key.as_deref(),
+                    &support,
+                )
+            });
         }
     }
 
@@ -1064,56 +1360,447 @@ pub fn open(
             .values()
             .any(|info| (info.kind == "units") == units)
     };
-    if !named(true) {
+    // where they would be named, in the window's words, with the file and NixOS in the tooltip
+    let config_path = if editor.list.sources.config.path.is_empty() {
+        gamecore_ui::backend::DEFAULT_CONFIG.to_string()
+    } else {
+        editor.list.sources.config.path.clone()
+    };
+    let none_named = |title: &str, what: &str, tables: &[&str], (page, section): (&str, &str)| {
+        let (line, details) = named_in_general_profile(what, tables, &config_path);
         let row = adw::ActionRow::builder()
-            .title("No units to pause")
-            .subtitle("The configuration names none; they are named in [default.units] of the declarative file")
-            .sensitive(false)
+            .title(title)
+            .subtitle(tidy(&line))
+            .tooltip_text(tidy(&details))
             .build();
+        // the text is dimmed, the link to the documentation stays usable
+        row.add_css_class("dim-label");
+        row.add_suffix(&crate::window::link_icon(&gamecore_ui::view::docs(
+            page, section,
+        )));
+        row
+    };
+    if !named(true) {
+        let row = none_named("No units to pause", "Units", &["units"], UNITS_DOCS);
         placed.push((usize::MAX - 1, Group::Quiet, row.upcast()));
     }
     if !named(false) {
-        let row = adw::ActionRow::builder()
-            .title("No free settings")
-            .subtitle("The configuration names none; they are named in [default.sysfs] or [default.sysctl] of the declarative file")
-            .sensitive(false)
-            .build();
+        let row = none_named(
+            "No free settings",
+            "Free settings",
+            &["sysfs", "sysctl"],
+            FREE_DOCS,
+        );
         placed.push((usize::MAX, Group::Free, row.upcast()));
     }
     placed.sort_by_key(|(order, _, _)| *order);
     for (_, group, widget) in &placed {
         groups[group].add(widget);
     }
-
-    page.add(&identity);
+    // --- the page: the sections in a sidebar, the rows of the chosen one beside them ---------
+    let filled: BTreeSet<Group> = placed.iter().map(|(_, group, _)| *group).collect();
+    let profile_box = gtk::Box::new(gtk::Orientation::Vertical, 24);
+    profile_box.append(&identity);
     if let (Kind::Game, Some(key_row)) = (kind, &key) {
         if key_row.text().is_empty() {
-            page.add(&running_games(&editor.shared, key_row));
+            profile_box.append(&running_games(&editor, key_row));
         }
     }
-    page.add(&matches);
-    page.add(&settings);
+    profile_box.append(&matches);
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(24)
+        .margin_top(18)
+        .margin_bottom(18)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    content.append(&settings);
+    content.append(&profile_box);
     for group in groups.values() {
-        page.add(group);
+        content.append(group);
     }
-    page.add(&outcome);
-    identity.set_visible(kind != Kind::General);
+    // what saving does follows the rows of the section shown, not the bottom of the window:
+    // a short section left a wide gap above it
+    content.append(&outcome);
+    // wide: the form, and beside it the game the key names and what is set so far
+    let form_and_aside = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+    let form = adw::Clamp::builder()
+        .maximum_size(860)
+        .child(&content)
+        .hexpand(true)
+        .build();
+    form_and_aside.append(&form);
+    form_and_aside.append(&editor.aside);
+    editor.aside.set_visible(beside.is_none());
+    let scroll = gtk::ScrolledWindow::builder()
+        .child(
+            &adw::Clamp::builder()
+                .maximum_size(1400)
+                .child(&form_and_aside)
+                .build(),
+        )
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .build();
+    let content_view = adw::ToolbarView::new();
+    content_view.add_top_bar(&content_header);
+    content_view.set_content(Some(&scroll));
+    // a new profile: Back and Next lead through the sections, the last one creates it; the
+    // button in the header creates it at any step, as Ctrl+S does
+    if draft_is_new {
+        // Next is what to do; Back and creating at once are there, but quieter
+        let back = gtk::Button::builder()
+            .label("Back")
+            .css_classes(["flat"])
+            .build();
+        let next = gtk::Button::builder()
+            .label("Next")
+            .css_classes(["suggested-action", "pill"])
+            .build();
+        let create = gtk::Button::builder()
+            .label("Create profile")
+            .css_classes(["suggested-action", "pill"])
+            .visible(false)
+            .build();
+        save.bind_property("sensitive", &create, "sensitive")
+            .sync_create()
+            .build();
+        // creating at once leaves the header for the line of the steps, as a quiet button
+        content_header.remove(&save);
+        save.set_label("Skip the rest and create");
+        save.remove_css_class("suggested-action");
+        save.add_css_class("flat");
+        // right under what the step shows, not at the bottom of the window
+        let buttons = gtk::Box::builder().spacing(12).margin_top(6).build();
+        back.set_hexpand(true);
+        back.set_halign(gtk::Align::Start);
+        buttons.append(&back);
+        buttons.append(&save);
+        buttons.append(&next);
+        buttons.append(&create);
+        content.append(&buttons);
+        let step = {
+            // weak: the window keeps the step, and the editor must be able to go
+            let (editor, sidebar) = (Rc::downgrade(&editor), editor.sidebar.clone());
+            move |by: i32| {
+                let Some(editor) = editor.upgrade() else {
+                    return;
+                };
+                let rows = editor.sections.borrow().clone();
+                let now = sidebar
+                    .selected_row()
+                    .and_then(|row| rows.iter().position(|(_, shown, _)| *shown == row))
+                    .unwrap_or(0);
+                // the steps that can be taken: a section that offers nothing is passed over
+                let mut at = now as i32;
+                loop {
+                    at += by;
+                    let Some((section, row, _)) =
+                        usize::try_from(at).ok().and_then(|at| rows.get(at))
+                    else {
+                        return;
+                    };
+                    if row.is_sensitive() && row.is_selectable() {
+                        if by > 0 {
+                            if let Some((_, mark)) = editor
+                                .done
+                                .borrow()
+                                .iter()
+                                .find(|(done, _)| *done == rows[now].0)
+                            {
+                                mark.set_visible(true);
+                            }
+                        }
+                        let _ = section;
+                        sidebar.select_row(Some(row));
+                        return;
+                    }
+                }
+            }
+        };
+        let step = Rc::new(step);
+        let forward = step.clone();
+        next.connect_clicked(move |_| forward(1));
+        let backward = step.clone();
+        back.connect_clicked(move |_| backward(-1));
+        let forward = step.clone();
+        *editor.shared.next_step.borrow_mut() = Some(Rc::new(move || forward(1)));
+        // the buttons fit the step: no Back on the first, Create on the last
+        editor.sidebar.connect_row_selected(glib::clone!(
+            #[weak]
+            editor,
+            #[weak]
+            back,
+            #[weak]
+            next,
+            #[weak]
+            create,
+            move |_, row| {
+                let rows = editor.sections.borrow();
+                let at = row.and_then(|row| rows.iter().position(|(_, shown, _)| shown == row));
+                let last = at == Some(rows.len().saturating_sub(1));
+                back.set_sensitive(at.is_some_and(|at| at > 0));
+                next.set_visible(!last);
+                create.set_visible(last);
+                editor.save.set_visible(!last);
+            }
+        ));
+        create.connect_clicked(glib::clone!(
+            #[strong]
+            editor,
+            move |_| editor.save()
+        ));
+    }
+    let content_page = adw::NavigationPage::new(&content_view, Section::SetHere.title());
 
-    cancel.connect_clicked(glib::clone!(
+    // a new profile is walked through from what names it to what it sets in the end; one
+    // that exists opens at what it sets
+    let mut sections = if draft_is_new {
+        vec![]
+    } else {
+        vec![Section::SetHere]
+    };
+    if kind != Kind::General {
+        sections.push(Section::Profile);
+    }
+    sections.extend(
+        Group::ALL
+            .into_iter()
+            .filter(|group| filled.contains(group))
+            .map(Section::Group),
+    );
+    if draft_is_new {
+        sections.push(Section::SetHere);
+    }
+    let sidebar = editor.sidebar.clone();
+    sidebar.add_css_class("navigation-sidebar");
+    for section in &sections {
+        let line = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(12)
+            .margin_top(6)
+            .margin_bottom(6)
+            .margin_start(6)
+            .margin_end(6)
+            .build();
+        line.append(
+            &gtk::Label::builder()
+                .label(section.title())
+                .xalign(0.0)
+                .hexpand(true)
+                .build(),
+        );
+        // how many values the profile sets in the group, as a file manager counts items
+        let count = matches!(section, Section::Group(_) | Section::SetHere).then(|| {
+            gtk::Label::builder()
+                .css_classes(["dim-label", "numeric"])
+                .tooltip_text("Values set in this profile")
+                .build()
+        });
+        if let Some(count) = &count {
+            line.append(count);
+        }
+        // the assistant marks the steps done
+        if draft_is_new {
+            let mark = gtk::Image::builder()
+                .icon_name("object-select-symbolic")
+                .css_classes(["success"])
+                .visible(false)
+                .tooltip_text("Done")
+                .build();
+            line.append(&mark);
+            editor.done.borrow_mut().push((*section, mark));
+        }
+        let row = gtk::ListBoxRow::builder().child(&line).build();
+        sidebar.append(&row);
+        editor.sections.borrow_mut().push((*section, row, count));
+    }
+    let show = {
+        let (settings, profile_box, groups, content_page, scroll) = (
+            settings.clone(),
+            profile_box.clone(),
+            groups.clone(),
+            content_page.clone(),
+            scroll.clone(),
+        );
+        move |section: Section| {
+            settings.set_visible(section == Section::SetHere);
+            profile_box.set_visible(section == Section::Profile);
+            for (group, widget) in &groups {
+                widget.set_visible(section == Section::Group(*group));
+            }
+            content_page.set_title(section.title());
+            scroll.vadjustment().set_value(0.0);
+        }
+    };
+    let split = adw::NavigationSplitView::builder()
+        .min_sidebar_width(180.0)
+        .max_sidebar_width(240.0)
+        .build();
+    sidebar.connect_row_selected(glib::clone!(
         #[weak]
-        dialog,
-        move |_| {
-            dialog.close();
+        editor,
+        #[weak]
+        split,
+        move |_, row| {
+            let Some(row) = row else { return };
+            let section = editor
+                .sections
+                .borrow()
+                .iter()
+                .find(|(_, shown, _)| shown == row)
+                .map(|(section, _, _)| *section);
+            if let Some(section) = section {
+                show(section);
+                // folded, the section opens over the list of them; side by side there is
+                // nothing to open, and a content shown would take the first "back" for itself
+                split.set_show_content(split.is_collapsed());
+                editor.on_summary.set(section == Section::SetHere);
+                editor.refresh_aside();
+            }
         }
     ));
+    let sidebar_view = adw::ToolbarView::new();
+    // the way out: our own button, so that a changed profile is not lost without asking
+    let sidebar_header = adw::HeaderBar::builder().show_back_button(false).build();
+    if beside.is_none() {
+        let back = gtk::Button::builder()
+            .icon_name("go-previous-symbolic")
+            .tooltip_text("Back")
+            .build();
+        crate::window::name_icon_button(&back, "Back");
+        back.connect_clicked(glib::clone!(
+            #[weak]
+            editor,
+            move |_| editor.leave()
+        ));
+        sidebar_header.pack_start(&back);
+    }
+    sidebar_view.add_top_bar(&sidebar_header);
+    sidebar_view.set_content(Some(
+        &gtk::ScrolledWindow::builder()
+            .child(&sidebar)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .build(),
+    ));
+    // the kind of profile is enough above the sections; the button says what saving does
+    let short = match kind {
+        Kind::General => "General profile",
+        Kind::Regex => "Regex profile",
+        Kind::Game => "Game profile",
+    };
+    split.set_sidebar(Some(&adw::NavigationPage::new(&sidebar_view, short)));
+    split.set_content(Some(&content_page));
+    // narrow: the sections are a list, and one opens over it
+    let bin = adw::BreakpointBin::builder()
+        .width_request(360)
+        .height_request(300)
+        .child(&split)
+        .build();
+    let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MaxWidth,
+        620.0,
+        adw::LengthUnit::Sp,
+    ));
+    narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
+    narrow.add_setter(&content_header, "show-back-button", Some(&true.to_value()));
+    narrow.add_setter(&editor.aside, "visible", Some(&false.to_value()));
+    bin.add_breakpoint(narrow);
+    editor_page.set_child(Some(&bin));
+    // Ctrl+S saves at any step, as the button in the header does
+    let keys = gtk::ShortcutController::new();
+    keys.set_scope(gtk::ShortcutScope::Managed);
+    keys.add_shortcut(gtk::Shortcut::new(
+        gtk::ShortcutTrigger::parse_string("<Control>s"),
+        Some(gtk::CallbackAction::new(glib::clone!(
+            #[weak]
+            editor,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, _| {
+                if editor.save.is_sensitive() {
+                    editor.save();
+                }
+                glib::Propagation::Stop
+            }
+        ))),
+    ));
+    bin.add_controller(keys);
+    // narrow: the form alone
+    let without_aside = adw::Breakpoint::new(adw::BreakpointCondition::new_and(
+        adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MinWidth,
+            621.0,
+            adw::LengthUnit::Sp,
+        ),
+        adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            1100.0,
+            adw::LengthUnit::Sp,
+        ),
+    ));
+    without_aside.add_setter(&editor.aside, "visible", Some(&false.to_value()));
+    bin.add_breakpoint(without_aside);
+
     save.connect_clicked(glib::clone!(
         #[strong]
         editor,
         move |_| editor.save()
     ));
-    dialog.set_default_widget(Some(&save));
+    if let Some(holder) = &beside {
+        // beside the table: the sections and rows take the place of what was there
+        editor_page.set_child(None::<&gtk::Widget>);
+        holder.set_child(Some(&bin));
+        editor.changed();
+        select_start(&editor, &sections, draft_is_new, kind, &sidebar);
+        return;
+    }
+    // Enter in a line of the form saves, as the highlighted button does
+    let window = parent.root().and_downcast::<gtk::Window>();
+    if let Some(window) = &window {
+        window.set_default_widget(Some(&save));
+    }
+    editor_page.connect_hidden(move |_| {
+        if let Some(window) = &window {
+            window.set_default_widget(None::<&gtk::Widget>);
+        }
+    });
     editor.changed();
-    dialog.present(Some(parent));
+    // one editor at a time: another one opened replaces it
+    editor.shared.nav.pop_to_tag("main");
+    editor.shared.nav.push(&editor_page);
+    select_start(&editor, &sections, draft_is_new, kind, &sidebar);
+    split.set_show_content(split.is_collapsed());
+    split.connect_collapsed_notify(|split| split.set_show_content(split.is_collapsed()));
+    // the page leaves only through the editor's own way out, which asks when there are
+    // changes: the back button, Escape, Alt+Left
+    editor_page.set_can_pop(false);
+    let keys = gtk::ShortcutController::new();
+    keys.set_scope(gtk::ShortcutScope::Managed);
+    for trigger in ["Escape", "<Alt>Left"] {
+        keys.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string(trigger),
+            Some(gtk::CallbackAction::new(glib::clone!(
+                #[weak]
+                editor,
+                #[upgrade_or]
+                glib::Propagation::Proceed,
+                move |_, _| {
+                    editor.leave();
+                    glib::Propagation::Stop
+                }
+            ))),
+        ));
+    }
+    editor_page.add_controller(keys);
+    let leaving = Rc::downgrade(&editor);
+    *editor.shared.leave.borrow_mut() = Some(Rc::new(move || {
+        if let Some(editor) = leaving.upgrade() {
+            editor.leave();
+        }
+    }));
     match (&name, &key) {
         (Some(row), _) | (_, Some(row)) => {
             row.grab_focus();
@@ -1122,15 +1809,97 @@ pub fn open(
     }
 }
 
-/// The programs running now that the configuration takes for games and that have no profile
-/// of their own yet: a click on one fills in its key. Hidden while there is none.
-fn running_games(shared: &Rc<Shared>, key_row: &adw::EntryRow) -> adw::PreferencesGroup {
+/// Choose the section the editor opens at: the one a script asked for, else for a new profile
+/// what names it, for one that exists what it sets.
+fn select_start(
+    editor: &Rc<Editor>,
+    sections: &[Section],
+    draft_is_new: bool,
+    kind: Kind,
+    sidebar: &gtk::ListBox,
+) {
+    let asked = editor
+        .shared
+        .start_section
+        .borrow_mut()
+        .take()
+        .and_then(|word| {
+            sections.iter().copied().find(|section| {
+                section
+                    .title()
+                    .to_lowercase()
+                    .replace(' ', "-")
+                    .starts_with(&word.to_lowercase())
+            })
+        });
+    let start = asked.unwrap_or(if draft_is_new && kind != Kind::General {
+        Section::Profile
+    } else {
+        Section::SetHere
+    });
+    if let Some((_, row, _)) = editor
+        .sections
+        .borrow()
+        .iter()
+        .find(|(section, _, _)| *section == start)
+    {
+        sidebar.select_row(Some(row));
+    }
+}
+
+/// The games without a profile of their own that the key could be: those running now, then
+/// those GameCore recognised once. A click fills in the key and the name; the key can still be
+/// typed. Hidden while there is none.
+fn running_games(editor: &Rc<Editor>, key_row: &adw::EntryRow) -> gtk::Box {
+    let both = gtk::Box::new(gtk::Orientation::Vertical, 24);
+    let detected = adw::PreferencesGroup::builder()
+        .title("Detected games")
+        .description("Games GameCore recognised when they started. Choose one to fill it in.")
+        .visible(false)
+        .build();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    for game in editor.seen.iter().filter(|game| !game.has_profile).take(12) {
+        let row = adw::ActionRow::builder()
+            .title(&game.name)
+            .subtitle(format!(
+                "{} \u{00b7} {} \u{00b7} last {}",
+                game.key,
+                match game.by.as_str() {
+                    "steam" => "by Steam",
+                    "regex" => "by a regex profile",
+                    _ => "by a game profile",
+                },
+                gamecore_ui::view::ago_text(now.saturating_sub(game.last_seen))
+            ))
+            .use_markup(false)
+            .activatable(true)
+            .build();
+        row.add_suffix(&gtk::Image::from_icon_name("list-add-symbolic"));
+        let (key, name) = (game.key.clone(), game.name.clone());
+        row.connect_activated(glib::clone!(
+            #[weak]
+            key_row,
+            #[weak]
+            editor,
+            move |_| {
+                editor.draft.borrow_mut().profile.name = Some(name.clone());
+                key_row.set_text(&key);
+            }
+        ));
+        detected.add(&row);
+        detected.set_visible(true);
+    }
     let group = adw::PreferencesGroup::builder()
         .title("Running now")
         .description("Choose one to fill in its key.")
         .visible(false)
         .build();
-    let answer = shared
+    both.append(&group);
+    both.append(&detected);
+    let answer = editor
+        .shared
         .worker
         .call("processes.list", json!({"games_only": true}));
     glib::spawn_future_local(glib::clone!(
@@ -1179,20 +1948,289 @@ fn running_games(shared: &Rc<Shared>, key_row: &adw::EntryRow) -> adw::Preferenc
             group.set_visible(!seen.is_empty());
         }
     ));
-    group
+    both
 }
 
 impl Editor {
+    /// The line under a field that says what is wrong with it, hidden while nothing is.
+    fn hint(&self, input: Input) -> gtk::Label {
+        let hint = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .visible(false)
+            .margin_top(6)
+            .margin_start(12)
+            .css_classes(["error", "caption"])
+            .build();
+        self.hints.borrow_mut().push((input, hint.clone()));
+        hint
+    }
+
+    /// Leave the editor: at once when nothing was changed, else after asking.
+    fn leave(self: &Rc<Self>) {
+        let changed = self.draft.borrow().profile != self.initial;
+        if !changed {
+            self.shared.nav.pop();
+            return;
+        }
+        let new = self.draft.borrow().intent == Intent::New;
+        let dialog = adw::AlertDialog::new(
+            Some(if new {
+                "Discard the new profile?"
+            } else {
+                "Discard your changes?"
+            }),
+            Some(if new {
+                "What you entered is not kept."
+            } else {
+                "The profile stays as it was saved."
+            }),
+        );
+        dialog.add_response("keep", "Keep editing");
+        dialog.add_response("discard", "Discard");
+        dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("keep"));
+        dialog.set_close_response("keep");
+        dialog.connect_response(
+            Some("discard"),
+            glib::clone!(
+                #[weak(rename_to = editor)]
+                self,
+                move |_, _| {
+                    editor.shared.nav.pop();
+                }
+            ),
+        );
+        dialog.present(Some(&self.shared.nav));
+    }
+
+    /// Beside the form: for a game profile the game its key names - its picture, what the key
+    /// is, whether GameCore has seen it start -, and for every profile what it sets so far.
+    fn refresh_aside(&self) {
+        while let Some(child) = self.aside.first_child() {
+            self.aside.remove(&child);
+        }
+        let draft = self.draft.borrow();
+        let profile = &draft.profile;
+        if profile.kind == Kind::Game {
+            let key = profile.key.clone().unwrap_or_default();
+            let seen = self.seen.iter().find(|game| game.key == key);
+            let name = profile
+                .name
+                .clone()
+                .filter(|name| !name.is_empty())
+                .or_else(|| seen.map(|game| game.name.clone()))
+                .unwrap_or_else(|| key.clone());
+            let card = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+            let picture: gtk::Widget =
+                crate::window::game_picture(&key, &name, gamecore_ui::art::Art::Poster, 120, 180)
+                    .map(|picture| picture.upcast())
+                    .unwrap_or_else(|| {
+                        crate::window::initials_picture(
+                            if name.is_empty() { "?" } else { &name },
+                            120,
+                            180,
+                        )
+                    });
+            // a poster's size, however large the picture is
+            card.append(
+                &adw::Clamp::builder()
+                    .maximum_size(120)
+                    .tightening_threshold(120)
+                    // at the left edge of the column, as the heading above and the list below
+                    .halign(gtk::Align::Start)
+                    .valign(gtk::Align::Start)
+                    .child(&picture)
+                    .build(),
+            );
+            let words = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(6)
+                .valign(gtk::Align::Start)
+                .build();
+            let title = if key.is_empty() {
+                "No game yet".to_string()
+            } else {
+                name.clone()
+            };
+            words.append(
+                &gtk::Label::builder()
+                    .label(&title)
+                    .xalign(0.0)
+                    .wrap(true)
+                    .max_width_chars(34)
+                    .css_classes(["title-4"])
+                    .build(),
+            );
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            let lines = [
+                if key.is_empty() {
+                    "Type its Steam AppId or the name of its program, or choose one of the \
+                     games on the left"
+                        .to_string()
+                } else if gamecore_ui::config::is_appid(&key) {
+                    format!("A Steam game: AppId {key}")
+                } else {
+                    format!("A program, by its name: {key}")
+                },
+                match seen {
+                    Some(game) => format!(
+                        "GameCore has seen it start {} {}, last {}",
+                        game.starts,
+                        if game.starts == 1 { "time" } else { "times" },
+                        gamecore_ui::view::ago_text(now.saturating_sub(game.last_seen))
+                    ),
+                    None if key.is_empty() => String::new(),
+                    None => "Not seen yet: GameCore recognises it when it starts".to_string(),
+                },
+            ];
+            for line in lines.iter().filter(|line| !line.is_empty()) {
+                words.append(
+                    &gtk::Label::builder()
+                        .label(line)
+                        .xalign(0.0)
+                        .wrap(true)
+                        // a long line wraps rather than widening the column
+                        .max_width_chars(34)
+                        .css_classes(["dim-label"])
+                        .build(),
+                );
+            }
+            card.append(&words);
+            let group = adw::PreferencesGroup::builder().title("The game").build();
+            group.add(&card);
+            self.aside.append(&group);
+        }
+        // what the profile sets so far, the rest inherited; the step of the own settings shows
+        // that list itself
+        if self.on_summary.get() {
+            return;
+        }
+        let set = set_here(&profile.layer());
+        let so_far = adw::PreferencesGroup::builder()
+            .title("Own settings so far")
+            .description(if set.is_empty() {
+                "None yet: the profile inherits everything"
+            } else {
+                "Everything else is inherited"
+            })
+            .build();
+        for (_, title, value) in &set {
+            let row = adw::ActionRow::builder()
+                .title(title)
+                .use_markup(false)
+                .build();
+            row.add_suffix(&gtk::Label::new(Some(value)));
+            so_far.add(&row);
+        }
+        self.aside.append(&so_far);
+    }
+
+    /// What the sidebar and "Own settings" say after a change: how many values each group sets,
+    /// and the list of them. For programs that are no games no setting applies: the groups
+    /// cannot be chosen then.
+    fn refresh_sections(self: &Rc<Self>) {
+        let draft = self.draft.borrow();
+        let set = set_here(&draft.profile.layer());
+        let games = !draft.profile.ignored();
+        drop(draft);
+        let mut chosen_away = false;
+        for (section, row, count) in self.sections.borrow().iter() {
+            let number = match section {
+                Section::SetHere => set.len(),
+                Section::Group(group) => set.iter().filter(|(g, _, _)| g == group).count(),
+                Section::Profile => 0,
+            };
+            if let Some(count) = count {
+                count.set_label(&if number == 0 {
+                    String::new()
+                } else {
+                    number.to_string()
+                });
+            }
+            if let Section::Group(_) = section {
+                row.set_sensitive(games);
+                chosen_away |= !games && row.is_selected();
+            }
+        }
+        if chosen_away {
+            if let Some((_, row, _)) = self
+                .sections
+                .borrow()
+                .iter()
+                .find(|(section, _, _)| *section == Section::Profile)
+            {
+                self.sidebar.select_row(Some(row));
+            }
+        }
+        // "Own settings": one row per value, a click opens its group
+        for row in self.set_here_rows.borrow_mut().drain(..) {
+            self.set_here.remove(&row);
+        }
+        let rows: Vec<gtk::Widget> = if !games {
+            vec![adw::ActionRow::builder()
+                .title("Not a game")
+                .subtitle("Matching programs get no profile, so no setting applies")
+                .build()
+                .upcast()]
+        } else if set.is_empty() {
+            vec![adw::ActionRow::builder()
+                .title("No own settings")
+                .subtitle("Every setting is inherited; the sections on the left change them")
+                .css_classes(["dim-label"])
+                .build()
+                .upcast()]
+        } else {
+            set.into_iter()
+                .map(|(group, title, value)| {
+                    let row = adw::ActionRow::builder()
+                        .title(&title)
+                        .subtitle(group.title())
+                        .activatable(true)
+                        .use_markup(false)
+                        .build();
+                    row.add_suffix(
+                        &gtk::Label::builder()
+                            .label(&value)
+                            .ellipsize(gtk::pango::EllipsizeMode::End)
+                            .max_width_chars(28)
+                            .tooltip_text(&value)
+                            .build(),
+                    );
+                    row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+                    let editor = Rc::downgrade(self);
+                    row.connect_activated(move |_| {
+                        let Some(editor) = editor.upgrade() else {
+                            return;
+                        };
+                        let sections = editor.sections.borrow();
+                        if let Some((_, row, _)) = sections
+                            .iter()
+                            .find(|(section, _, _)| *section == Section::Group(group))
+                        {
+                            editor.sidebar.select_row(Some(row));
+                        }
+                    });
+                    row.upcast()
+                })
+                .collect()
+        };
+        for row in &rows {
+            self.set_here.add(row);
+        }
+        *self.set_here_rows.borrow_mut() = rows;
+    }
+
     /// The form changed: say what is plain to see, and ask the daemon once it rests.
     fn changed(self: &Rc<Self>) {
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
         *self.verdict.borrow_mut() = Verdict::Pending;
-        let shown = !self.draft.borrow().profile.ignored();
-        for group in &self.settings {
-            group.set_visible(shown);
-        }
+        self.refresh_sections();
         self.render();
+        self.refresh_aside();
         glib::timeout_add_local_once(
             SETTLE,
             glib::clone!(
@@ -1351,14 +2389,30 @@ impl Editor {
                 .iter()
                 .any(|remark| remark.input == input && remark.blocks);
             // an untouched new form is not accused of being empty in red
-            if wrong && self.generation.get() > 1 {
+            let accused = wrong && self.generation.get() > 1;
+            if accused {
                 row.add_css_class("error");
             } else {
                 row.remove_css_class("error");
             }
+            // what is wrong is said right under the field
+            if let Some((_, hint)) = self.hints.borrow().iter().find(|(at, _)| *at == input) {
+                let message = remarks
+                    .iter()
+                    .find(|remark| remark.input == input && remark.blocks)
+                    .map(|remark| remark.message.clone())
+                    .unwrap_or_default();
+                hint.set_label(&message);
+                hint.set_visible(accused);
+            }
         }
         let mut rows = Vec::new();
-        for remark in &remarks {
+        // the fields' own mistakes are at the fields
+        let at_field = |input: Input| matches!(input, Input::Name | Input::Key | Input::Pattern);
+        for remark in remarks
+            .iter()
+            .filter(|remark| !(remark.blocks && at_field(remark.input)))
+        {
             rows.push(if remark.blocks {
                 message_row("dialog-error-symbolic", &remark.message, Some("error"))
             } else {
@@ -1368,11 +2422,6 @@ impl Editor {
         let complete = !remarks.iter().any(|remark| remark.blocks);
         let mut fine = false;
         match &*self.verdict.borrow() {
-            Verdict::Pending if complete => rows.push(message_row(
-                "content-loading-symbolic",
-                "Checking\u{2026}",
-                None,
-            )),
             Verdict::Pending => {}
             Verdict::Refused(message) => {
                 let row = message_row("dialog-error-symbolic", message, Some("error"));
@@ -1382,19 +2431,33 @@ impl Editor {
             }
             Verdict::Fine(checked) => {
                 fine = true;
+                // what the button does not say already; creating or changing one's own
+                // profile it says
                 let what = match (checked.created, checked.overrides) {
-                    (true, true) => {
+                    (true, true) => Some(
                         "Creates your own version; it replaces the declarative profile of the \
-                         same name. Delete yours to get the declarative one back."
-                    }
-                    (true, false) => "Creates a new profile of your own.",
-                    (false, true) => {
+                         same name. Delete yours to get the declarative one back.",
+                    ),
+                    (false, true) => Some(
                         "Changes your version, which replaces the declarative profile of the \
-                         same name."
-                    }
-                    (false, false) => "Changes your profile.",
+                         same name.",
+                    ),
+                    _ => None,
                 };
-                rows.push(message_row("emblem-ok-symbolic", what, Some("success")));
+                if let Some(what) = what {
+                    rows.push(message_row("dialog-information-symbolic", what, None));
+                }
+                if draft.profile.ignored() {
+                    let what = match draft.profile.kind {
+                        Kind::Regex => "the programs the pattern matches".to_string(),
+                        _ => draft.profile.key.clone().unwrap_or_default(),
+                    };
+                    rows.push(message_row(
+                        "dialog-information-symbolic",
+                        &format!("Makes {what} no game: GameCore applies no profile to it."),
+                        None,
+                    ));
+                }
                 if draft.profile.kind == Kind::Regex {
                     if let Some(place) = checked
                         .regex_order
@@ -1431,6 +2494,8 @@ impl Editor {
         for row in &rows {
             self.outcome.add(row);
         }
+        // nothing to say: no box at all
+        self.outcome.set_visible(!rows.is_empty());
         *self.outcome_rows.borrow_mut() = rows;
         self.save
             .set_sensitive(complete && fine && !self.saving.get());
@@ -1459,7 +2524,10 @@ impl Editor {
                             .shared
                             .toasts
                             .add_toast(adw::Toast::new("Profile saved"));
-                        editor.dialog.close();
+                        // beside the table the editor stays; the new list brings it anew
+                        if !editor.beside {
+                            editor.shared.nav.pop();
+                        }
                     }
                     Err(error) => {
                         if error.name() == "conflict" {

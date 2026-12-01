@@ -9,8 +9,21 @@ use adw::prelude::*;
 use gamecore_ui::backend::Source;
 use gtk::glib;
 
-/// Also the name of the icon and of the desktop file.
+/// Also the name of the desktop file. The preview of the next design has an id of its own,
+/// so that it runs beside the installed window instead of handing over to it.
+#[cfg(not(feature = "preview"))]
 pub const APP_ID: &str = "io.github.dmopp.GameCore";
+#[cfg(feature = "preview")]
+pub const APP_ID: &str = "io.github.dmopp.GameCore.Preview";
+
+/// The name of the icon, the same for the preview.
+pub const ICON: &str = "io.github.dmopp.GameCore";
+
+/// The title of the window, which tells the preview apart.
+#[cfg(not(feature = "preview"))]
+pub const TITLE: &str = "GameCore";
+#[cfg(feature = "preview")]
+pub const TITLE: &str = "GameCore (preview)";
 
 const USAGE: &str = "GameCore - the window for the gamecore daemon
 

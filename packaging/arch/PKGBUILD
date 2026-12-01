@@ -10,7 +10,7 @@ pkgbase=gamecore
 pkgname=(gamecore gamecore-ui)
 # A pkgver must not contain a hyphen, and vercmp sorts 0.1.0alpha.1 before 0.1.0
 # (0.1.0_alpha.1 and 0.1.0.alpha.1 would sort after it).
-_pkgver=0.1.0-beta.3
+_pkgver=0.1.0
 pkgver=${_pkgver//-/}
 pkgrel=1
 pkgdesc='Per-game system tuning: X3D mode, power profile, sched_ext, priorities'

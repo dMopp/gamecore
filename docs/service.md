@@ -56,8 +56,10 @@ runs.
 
 ## Restarting or stopping the service while a game runs
 
-On `SIGTERM` all settings are restored; should the daemon ever die without doing so, the next
-start restores them from `/run/gamecore/restore.json` (the settings of the games' threads from
+On `SIGTERM` all settings are restored; should the daemon ever die without doing so,
+`gamecore restore-leftovers` puts them back from `/run/gamecore/restore.json` right after
+(`ExecStopPost=`, which systemd runs after every end of the service, a failed one included),
+and what it cannot put back the next start does (the settings of the games' threads from
 `threads.json`, the CPU weight of their units from `weights.json`, both next to it).
 
 The game keeps running, so nothing happens to it: when the daemon exits, the settings go back and

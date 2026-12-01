@@ -78,7 +78,6 @@ pub fn call(socket: &Path, method: &str, params: Value, follow: bool) -> Result<
     }
 }
 
-#[cfg(feature = "measure")]
 /// A connection that stays open for several requests, as `gamecore measure` needs: what the
 /// daemon does for a connection (a temporary override) ends when it closes.
 pub struct Session {
@@ -86,7 +85,6 @@ pub struct Session {
     next_id: u64,
 }
 
-#[cfg(feature = "measure")]
 /// Why a request of a `Session` failed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Failure {
@@ -96,7 +94,6 @@ pub enum Failure {
     Gone(String),
 }
 
-#[cfg(feature = "measure")]
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -106,7 +103,6 @@ impl std::fmt::Display for Failure {
     }
 }
 
-#[cfg(feature = "measure")]
 impl Session {
     pub fn connect(socket: &Path) -> Result<Session, String> {
         let stream = UnixStream::connect(socket).map_err(|error| {

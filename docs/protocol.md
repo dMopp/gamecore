@@ -101,6 +101,7 @@ After a connection was closed a client connects again and reads the state anew.
 `hello` returns `protocol`, a whole number, now `2`. Within one version only things are
 added: methods, keys in results, events, error codes. A client must ignore keys and events it
 does not know. Anything that would break a client that follows this document raises the number.
+Within 0.1.x the protocol stays compatible: every 0.1 release speaks version 2.
 
 ### What version 2 changed
 
@@ -123,6 +124,15 @@ power-profiles-daemon). Nothing else changed; no method, error code or event was
 
 Only keys were added, so the number stayed:
 
+- `hardware.ananicy` (a running ananicy-cpp: `program`, `pid`, `dir`, `rules`, `broken`,
+  `x3d_mode`, and `games`, per game profile its rules name the settings GameCore leaves to it,
+  each with why; `sets`, what its rules set on the machine, and `schedulers`, the sched_ext
+  schedulers it keeps from being started, each with why), and
+  `games[].settings.<name>.ananicy`, the sentence for a setting ananicy-cpp sets for some
+  processes of the game ([Next to ananicy-cpp](ananicy.md));
+- in `games[].settings`, also `x3d_mode`, `sched_ext` and free settings, each with `skipped`
+  only: set in the profile, not applied, with why – what a sched_ext scheduler decides itself,
+  a scheduler ananicy-cpp would get in the way of ([What a scheduler decides itself](sched-ext.md#what-a-scheduler-decides-itself));
 - the settings `scx_scheduler` and `scx_mode` in every profile, in `builtin`, in
   `profiles.effective` and in `why.fields`;
 - the setting `sched_ext` in `status.settings` and `hardware.settings`, with `values`,
@@ -138,7 +148,9 @@ Only keys were added, so the number stayed:
   one file is one entry of `status.settings`, by the file's own path;
 - the methods `overrides.set` and `overrides.clear` ([Temporary overrides](#temporary-overrides-write)),
   the key `override` of a game in `status.games[]` and the game events, and the error codes
-  12 `busy` and 13 `not_written`.
+  12 `busy` and 13 `not_written`;
+- the methods [`games.seen`](#gamesseen) and [`games.forget`](#gamesforget), the games the
+  daemon has seen starting. A daemon from before answers `method_not_found`.
 
 A daemon that knows `inhibit_idle` has it in `builtin`; a client shows the key only there,
 as with `scx_scheduler`, because a daemon from before refuses an unknown key.
@@ -157,7 +169,7 @@ No parameters. Who the daemon is and what this connection may do.
 {"jsonrpc":"2.0","id":1,"method":"hello"}
 {"jsonrpc":"2.0","id":1,"result":{
   "protocol": 2,
-  "version": "0.1.0-beta.3",
+  "version": "0.1.0",
   "pid": 1234,
   "started": 1764412800,
   "dry_run": false,
@@ -622,6 +634,43 @@ command line can hold what is nobody else's business, and where `/proc` is mount
   (`limit`, or the answer would exceed 1 MiB).
 - `age_ms`: how old the list is. The daemon reads `/proc` for requests at most once per second.
 
+### `games.seen`
+
+The games the daemon has seen starting, last started first – what the window offers a profile
+for. No parameters; for everyone, like `status`.
+
+```json
+{"jsonrpc":"2.0","id":7,"method":"games.seen","params":{}}
+{"jsonrpc":"2.0","id":7,"result":{
+  "limit": 500,
+  "games": [
+    {"key": "3493540", "kind": "steam", "name": "Transport Fever 3",
+     "by": "steam", "regex": null,
+     "first_seen": 1764590400, "last_seen": 1764676800, "starts": 4,
+     "uid": 1000, "user": "alice", "has_profile": false, "running": false},
+    {"key": "wow.exe", "kind": "program", "name": "World of Warcraft",
+     "by": "regex", "regex": "wine-games",
+     "first_seen": 1764500000, "last_seen": 1764670000, "starts": 12,
+     "uid": 1000, "user": "alice", "has_profile": true, "running": true}
+  ]}}
+```
+
+- `kind`: `"steam"` (the key is an AppId) or `"program"` (a program name).
+- `name`: how the game was shown when it last started – its profile's name, a Steam game's
+  title from its app manifest, else `"Steam app <AppId>"` or the program name.
+- `by`: what made it a game – `"steam"`, `"profile"` (a game profile names it) or `"regex"`;
+  `regex`: the regex profile that won for it, or null.
+- `first_seen`, `last_seen`: Unix seconds of the first and the last start; `starts`: how many.
+- `uid`, `user`: who started it last (`user` as in [A process as JSON](#a-process-as-json)).
+- `has_profile`: a game profile for the key is in effect now, in either layer.
+- `running`: the daemon looks after it now.
+
+Only real starts count: a game taken over after a restart of the daemon is not counted again.
+What is no game is never listed: an ignored program, an app Steam calls an application or a
+tool, Steam's install scripts. The daemon keeps at most `limit` games in
+`/var/lib/gamecore/seen.json` (mode `0600`); the one started longest ago goes first. A file it
+cannot read is renamed to `seen.json.broken`, and the list starts empty.
+
 ### `regex.test`
 
 Try a pattern against the running processes without saving anything: the live preview.
@@ -689,13 +738,13 @@ that follows events treats the end of the connection as "state unknown": it conn
 
 ## Methods that change something (*write*)
 
-All of them except the [temporary overrides](#temporary-overrides-write) change the `state` layer only, write `/var/lib/gamecore/profiles.toml` atomically
+All of them except [`games.forget`](#gamesforget) and the [temporary overrides](#temporary-overrides-write) change the `state` layer only, write `/var/lib/gamecore/profiles.toml` atomically
 and take effect at once, as a reload does: a running game stays active and gets
 its new profile, only settings that differ are written, no start or stop command runs for the
 change. A running program that becomes a game through the change counts as newly started; one
 that is no game any more is dropped without its stop command.
 
-Every *write* method takes the optional parameter `if_revision` (number): the call fails with
+Every *write* method on profiles takes the optional parameter `if_revision` (number): the call fails with
 `conflict` unless the daemon's `revision` is that number. Every result carries the new
 `revision`. A call that fails changes nothing.
 
@@ -822,6 +871,23 @@ Take profiles from TOML text into the `state` layer, all or nothing.
   `conflict`,
   `permission_denied`, `storage_failed`.
 - A request without `dry_run` from a connection that may only read is `permission_denied`.
+
+### `games.forget`
+
+Take games off the list of [`games.seen`](#gamesseen). A game comes back with its next start.
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `keys` | array of strings | required | game keys (AppIds or program names; case is ignored), 1 to 500 |
+
+```json
+{"jsonrpc":"2.0","id":14,"method":"games.forget","params":{"keys":["3493540","nothing.exe"]}}
+{"jsonrpc":"2.0","id":14,"result":{"forgotten":["3493540"]}}
+```
+
+- `forgotten`: the keys that were on the list, in the order asked; one that was not is left out.
+- Errors: `invalid_params` (`keys` missing, empty, too long, or not all non-empty strings),
+  `permission_denied` (the connection may only read).
 
 ## Temporary overrides (*write*)
 

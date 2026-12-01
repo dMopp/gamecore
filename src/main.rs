@@ -1,6 +1,7 @@
 //! GameCore: per-game system tuning. See README.md and docs/.
 
 mod advice;
+mod ananicy;
 mod api;
 mod client;
 mod config;
@@ -17,7 +18,9 @@ mod profile;
 #[cfg(test)]
 mod proptests;
 mod scanner;
+mod schedlock;
 mod script;
+mod seen;
 mod socket;
 mod steamapps;
 mod store;
@@ -95,9 +98,14 @@ Usage:
   gamecore advice [--json] [--all] [--root DIR] [--config FILE]
                                              what else could be set up for games here
   gamecore advice hide|unhide ID             do not show a tip, or show it again
+  gamecore seen [--json] [--socket PATH]     the games the daemon has seen starting, and
+                                             which of them have no profile yet
+  gamecore seen forget KEY...                take games off that list (profile rights)
 ",
     measure_usage!(command),
-    "  gamecore call [--socket PATH] [--follow] METHOD [PARAMS]
+    "  gamecore restore-leftovers                 put back what a daemon that is gone had changed;
+                                             the service runs it whenever the daemon ends
+  gamecore call [--socket PATH] [--follow] METHOD [PARAMS]
                                              ask the running daemon through its socket
 
 The configuration defaults to /etc/gamecore/config.toml. 'run --dry-run' changes nothing and
@@ -137,6 +145,8 @@ fn main() -> ExitCode {
         "template" => template(rest),
         "hardware" => hardware(rest),
         "advice" => advice(rest),
+        "seen" => seen(rest),
+        "restore-leftovers" => restore_leftovers(rest),
         #[cfg(feature = "measure")]
         "measure" => {
             return match measure::run::measure(rest, runtime_dir().join(SOCKET_NAME)) {
@@ -269,12 +279,181 @@ fn call(args: &[String]) -> Result<ExitCode, String> {
     client::call(&socket, method, params, options.follow)
 }
 
+/// `gamecore seen [--json]`, `gamecore seen forget KEY...`: the games the daemon has seen
+/// starting (`games.seen`, `games.forget`).
+fn seen(args: &[String]) -> Result<(), String> {
+    let options = options(args)?;
+    let socket = match &options.socket {
+        Some(path) => PathBuf::from(path),
+        None => runtime_dir().join(SOCKET_NAME),
+    };
+    let mut session = client::Session::connect(&socket)?;
+    match options.positional.split_first() {
+        None => {
+            let answer = session
+                .call("games.seen", serde_json::json!({}))
+                .map_err(|failure| failure.to_string())?;
+            if options.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&answer).unwrap_or_default()
+                );
+            } else {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                print!("{}", seen_report(&answer, now));
+            }
+            Ok(())
+        }
+        Some((verb, keys)) if verb == "forget" && !keys.is_empty() => {
+            let answer = session
+                .call("games.forget", serde_json::json!({ "keys": keys }))
+                .map_err(|failure| failure.to_string())?;
+            let forgotten: Vec<&str> = answer["forgotten"]
+                .as_array()
+                .map(|keys| keys.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            if options.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&answer).unwrap_or_default()
+                );
+            } else if forgotten.is_empty() {
+                println!("none of them was on the list");
+            } else {
+                println!("forgotten: {}", forgotten.join(", "));
+            }
+            Ok(())
+        }
+        _ => Err(
+            "usage: gamecore seen [--json] [--socket PATH] | gamecore seen forget KEY..."
+                .to_string(),
+        ),
+    }
+}
+
+/// How long ago `then` was, in words: "5 min ago", "3 h ago", "2 days ago".
+fn ago(now: u64, then: u64) -> String {
+    let seconds = now.saturating_sub(then);
+    match seconds {
+        0..=59 => "just now".to_string(),
+        60..=3599 => format!("{} min ago", seconds / 60),
+        3600..=86_399 => format!("{} h ago", seconds / 3600),
+        86_400..=172_799 => "1 day ago".to_string(),
+        _ => format!("{} days ago", seconds / 86_400),
+    }
+}
+
+/// What `gamecore seen` prints of an answer of `games.seen`.
+fn seen_report(answer: &serde_json::Value, now: u64) -> String {
+    let games = answer["games"].as_array().cloned().unwrap_or_default();
+    if games.is_empty() {
+        return "No game seen starting yet. GameCore notes every game it looks after; \
+                ignored programs and apps that are no games are left out.\n"
+            .to_string();
+    }
+    let without = games
+        .iter()
+        .filter(|game| game["has_profile"] == serde_json::json!(false))
+        .count();
+    let mut out = format!(
+        "Games seen starting, last started first ({} of at most {}; {without} without a profile):\n",
+        games.len(),
+        answer["limit"]
+    );
+    for game in &games {
+        let text = |key: &str| game[key].as_str().unwrap_or_default().to_string();
+        let key = text("key");
+        let name = text("name");
+        let shown = if name.is_empty() || name.eq_ignore_ascii_case(&key) {
+            key.clone()
+        } else {
+            format!("{name} ({key})")
+        };
+        let by = match (text("by").as_str(), game["regex"].as_str()) {
+            ("regex", Some(rule)) => format!("regex \"{rule}\""),
+            ("profile", _) => "game profile".to_string(),
+            ("steam", _) => "Steam".to_string(),
+            (other, _) => other.to_string(),
+        };
+        let starts = game["starts"].as_u64().unwrap_or(0);
+        let mut facts = vec![
+            format!("{starts} start{}", if starts == 1 { "" } else { "s" }),
+            format!("last {}", ago(now, game["last_seen"].as_u64().unwrap_or(0))),
+            format!("by {by}"),
+            text("user"),
+        ];
+        if game["running"] == serde_json::json!(true) {
+            facts.push("running".to_string());
+        }
+        let profile = if game["has_profile"] == serde_json::json!(true) {
+            "has a profile".to_string()
+        } else if game["kind"] == "steam" {
+            format!("no profile: [games.{key}]")
+        } else {
+            format!("no profile: [games.\"{key}\"]")
+        };
+        out.push_str(&format!(
+            "  {shown}\n      {}; {profile}\n",
+            facts.join(", ")
+        ));
+    }
+    out
+}
+
 fn runtime_dir() -> PathBuf {
     // systemd sets this for RuntimeDirectory=; it may list several, colon-separated
     std::env::var("RUNTIME_DIRECTORY")
         .ok()
         .and_then(|dirs| dirs.split(':').next().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(DEFAULT_RUNTIME_DIR))
+}
+
+/// `gamecore restore-leftovers`: put back what a daemon that is gone left changed, from
+/// `restore.json` alone - the units it paused above all. The service runs it after every end
+/// of the daemon (`ExecStopPost=`): a clean stop has put everything back already and leaves no
+/// file, so it only acts after a crash, a kill or a daemon that cannot start again (a
+/// configuration that does not load, systemd's start limit). It reads no configuration, so a
+/// broken one does not keep it from its job, and it refuses while a daemon answers on the
+/// socket. What cannot be put back stays in the file, for the next daemon to try again.
+fn restore_leftovers(args: &[String]) -> Result<(), String> {
+    let options = options(args)?;
+    let runtime = runtime_dir();
+    let state = runtime.join("restore.json");
+    if !state.exists() {
+        return Ok(());
+    }
+    let socket = options
+        .socket
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| runtime.join(SOCKET_NAME));
+    if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+        return Err(format!(
+            "a daemon answers on {}; it puts its settings back itself",
+            socket.display()
+        ));
+    }
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(format!(
+            "{} is left over from a daemon that is gone, but only root can put it back",
+            state.display()
+        ));
+    }
+    let mut tuner = Tuner::new(knobs::system_knobs(), Some(state.clone()), false);
+    tuner.recover();
+    let left: Vec<&str> = tuner.changed().keys().map(String::as_str).collect();
+    if left.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "could not put back {}; kept in {} for the next daemon",
+            left.join(", "),
+            state.display()
+        ))
+    }
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -366,6 +545,9 @@ fn run(args: &[String]) -> Result<(), String> {
     if writable {
         // games a previous run of the daemon was looking after (restart of the service)
         daemon.resume(runtime.join("games.json"), Instant::now());
+        // the games seen starting, for the window's "detected games"; a dry run keeps them in
+        // memory only
+        daemon.keep_seen(store::state_dir().join("seen.json"));
     }
     // The socket for the UI and `gamecore call`. It is there before the daemon reports ready;
     // requests are answered from the first wait on, which is after that report (answering
@@ -499,6 +681,7 @@ fn first_look(daemon: &mut Daemon, scx: &mut hardware::ScxFresh) -> hardware::Ha
     let mut hardware = ask_the_bus();
     scx.seen(Instant::now());
     hardware.force(&daemon.config().force_settings);
+    note_ananicy(&mut hardware, daemon.config(), &hardware::Roots::system());
     log_remarks(hardware.remarks());
     daemon.leave_alone(hardware.without_effect());
     daemon.force(&hardware.forced_settings());
@@ -555,6 +738,7 @@ fn settings_line(values: impl IntoIterator<Item = (String, Option<String>)>) -> 
 /// `force_settings` of the configuration the daemon has now, hence after loading that.
 fn look_again(known: &mut hardware::Hardware, mut found: hardware::Hardware, daemon: &mut Daemon) {
     found.force(&daemon.config().force_settings);
+    note_ananicy(&mut found, daemon.config(), &hardware::Roots::system());
     for change in found.changes_since(known) {
         log::info(change);
     }
@@ -598,6 +782,10 @@ fn check(args: &[String]) -> Result<(), String> {
         let schedulers = found.value_notes(knobs::SCHED_EXT, &schedulers);
         let free = free_notes(&config, &roots);
         let pin = found.pin_notes(&pin_used(&config));
+        let free: Vec<String> = free
+            .into_iter()
+            .chain(ananicy_notes(&config, &roots))
+            .collect();
         for note in found
             .notes(&settings_used(&config))
             .into_iter()
@@ -986,6 +1174,10 @@ fn check_report(path: &str, config: &Config) -> String {
             if rule.ignore { "ignore: " } else { "" },
         ));
     }
+    for note in sched_notes(config) {
+        out.push_str(&note);
+        out.push('\n');
+    }
     out
 }
 
@@ -1061,8 +1253,112 @@ fn hardware_for(options: &Options, system_config: &Path) -> Result<hardware::Har
             None => hardware::Roots::system(),
         };
         found.free = free_unavailable(&config, &roots);
+        note_ananicy(&mut found, &config, &roots);
     }
     Ok(found)
+}
+
+/// ananicy-cpp below `roots` (its process, its rules below `etc` next to `proc`).
+fn ananicy_below(roots: &hardware::Roots) -> Option<ananicy::Ananicy> {
+    let etc = roots
+        .proc
+        .parent()
+        .map_or_else(|| PathBuf::from("/etc"), |root| root.join("etc"));
+    ananicy::find(&roots.proc, &etc)
+}
+
+/// Which game profiles of `config` a running ananicy-cpp has rules for, into `found`.
+fn note_ananicy(found: &mut hardware::Hardware, config: &Config, roots: &hardware::Roots) {
+    if found.ananicy.is_none() {
+        return;
+    }
+    let keys: Vec<String> = config.games.keys().cloned().collect();
+    found.ananicy_games(ananicy_below(roots).as_ref(), &keys);
+}
+
+/// What `gamecore check` says about profiles that name a sched_ext scheduler and get from
+/// another profile a setting the scheduler decides itself: not applied while it runs, a note
+/// (a profile that sets both itself is refused when the configuration is read).
+fn sched_notes(config: &Config) -> Vec<String> {
+    let mut resolved = vec![("default".to_string(), config.default.clone())];
+    for index in 0..config.regex.len() {
+        if let Some(rule) = config.regex.get(index) {
+            let profile = config.resolve(&rule.name, Some(index)).profile;
+            resolved.push((format!("regex \"{}\"", rule.name), profile));
+        }
+    }
+    // a game with a profile of its own also gets the regex profile that matches its name
+    for key in config.games.keys() {
+        let regex = config.regex.winner(key, &[]);
+        resolved.push((format!("games.{key}"), config.resolve(key, regex).profile));
+    }
+    let mut notes = Vec::new();
+    for (place, profile) in resolved.iter().filter(|(_, profile)| !profile.ignore) {
+        for (setting, reason) in profile.sched_locks() {
+            notes.push(format!("note: {place}: {setting} is not applied: {reason}"));
+        }
+    }
+    notes
+}
+
+/// What `gamecore check` says about the game profiles ananicy-cpp has a rule for: per profile
+/// the settings it asks for that GameCore would leave to ananicy-cpp. Notes, as a running
+/// ananicy-cpp is a matter of the machine.
+fn ananicy_notes(config: &Config, roots: &hardware::Roots) -> Vec<String> {
+    let Some(ananicy) = ananicy_below(roots) else {
+        return Vec::new();
+    };
+    let mut notes = Vec::new();
+    for (key, _) in config
+        .games
+        .iter()
+        .filter(|(key, game)| !game.ignore && !config::is_appid(key))
+    {
+        let Some(rule) = ananicy.rules.named([key.as_str()]).into_iter().next() else {
+            continue;
+        };
+        // what a scheduler of the profile decides itself is not asked for in the first place
+        let profile = config.resolve(key, None).profile.applied();
+        let mut asks = profile.thread_wishes();
+        asks.extend(
+            profile
+                .cpu_weight
+                .wish()
+                .map(|value| (weight::CPU_WEIGHT.to_string(), value)),
+        );
+        let held = ananicy.held(&rule.name);
+        let left: Vec<&str> = held
+            .keys()
+            .filter(|setting| asks.contains_key(*setting))
+            .map(String::as_str)
+            .collect();
+        if left.is_empty() {
+            continue;
+        }
+        notes.push(format!(
+            "note: games.{key}: {} is running and has a rule for {}: GameCore leaves {} of it \
+             to ananicy-cpp ({})",
+            ananicy.program,
+            rule.name,
+            left.join(", "),
+            held[left[0]]
+        ));
+    }
+    // a scheduler it would get in the way of is not started
+    let mut profiles = vec![("default".to_string(), config.default.clone())];
+    for key in config.games.keys() {
+        let regex = config.regex.winner(key, &[]);
+        profiles.push((format!("games.{key}"), config.resolve(key, regex).profile));
+    }
+    for (place, profile) in profiles.iter().filter(|(_, profile)| !profile.ignore) {
+        let Some(scheduler) = profile.scx_named() else {
+            continue;
+        };
+        if let Some(why) = schedlock::blocked_by(scheduler, &ananicy.program, &ananicy.sets) {
+            notes.push(format!("note: {place}: {why}"));
+        }
+    }
+    notes
 }
 
 /// The files and sysctls of the configuration the service could not use on the machine below
@@ -1286,22 +1582,26 @@ fn advice_now(roots: &advice::Roots, config: Option<&str>) -> advice::Advice {
         }
         None => Default::default(),
     };
-    let performance = match Store::new(config.map(String::from), &store::state_dir()).load() {
-        Ok(config) => power_profiles_used(&config)
-            .remove("performance")
-            .unwrap_or_default(),
-        Err(error) => {
-            eprintln!("gamecore: {error} (the battery tip does not know the profiles)");
-            Vec::new()
-        }
-    };
+    let (performance, games) =
+        match Store::new(config.map(String::from), &store::state_dir()).load() {
+            Ok(config) => (
+                power_profiles_used(&config)
+                    .remove("performance")
+                    .unwrap_or_default(),
+                config.games.keys().cloned().collect(),
+            ),
+            Err(error) => {
+                eprintln!("gamecore: {error} (the battery tip does not know the profiles)");
+                (Vec::new(), Vec::new())
+            }
+        };
     #[cfg_attr(not(feature = "measure"), allow(unused_mut))]
     let mut user = advice::User::current();
     #[cfg(feature = "measure")]
     {
         user.effective = measured_profiles(&user);
     }
-    advice::check(roots, &user, &hidden, &performance)
+    advice::check(roots, &user, &hidden, &performance, &games)
 }
 
 /// The effective profiles of the games the user measured, from the running daemon, so that
@@ -2131,6 +2431,33 @@ Settings:
     }
 
     #[test]
+    fn seen_says_what_was_started_and_what_has_no_profile_yet() {
+        let answer = serde_json::json!({"limit": 500, "games": [
+            {"key": "3493540", "kind": "steam", "name": "Transport Fever 3", "by": "steam",
+             "regex": null, "first_seen": 1000, "last_seen": 7200, "starts": 4, "uid": 1000,
+             "user": "alice", "has_profile": false, "running": true},
+            {"key": "wow.exe", "kind": "program", "name": "wow.exe", "by": "regex",
+             "regex": "wine-games", "first_seen": 10, "last_seen": 10, "starts": 1, "uid": 1000,
+             "user": "alice", "has_profile": true, "running": false},
+        ]});
+        assert_eq!(
+            seen_report(&answer, 7200 + 3 * 86_400),
+            "Games seen starting, last started first (2 of at most 500; 1 without a profile):\n\
+             \x20 Transport Fever 3 (3493540)\n\
+             \x20     4 starts, last 3 days ago, by Steam, alice, running; no profile: [games.3493540]\n\
+             \x20 wow.exe\n\
+             \x20     1 start, last 3 days ago, by regex \"wine-games\", alice; has a profile\n"
+        );
+        assert!(
+            seen_report(&serde_json::json!({"limit": 500, "games": []}), 0)
+                .starts_with("No game seen starting yet.")
+        );
+        assert_eq!(ago(100, 100), "just now");
+        assert_eq!(ago(4000, 100), "1 h ago");
+        assert_eq!(ago(100_000, 0), "1 day ago");
+    }
+
+    #[test]
     fn verbose_is_an_option_of_its_own() {
         let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
         assert!(!options(&args(&["--dry-run"])).unwrap().verbose);
@@ -2920,11 +3247,12 @@ regex profiles, the first that matches applies:
         assert!(longest < Some(120), "{report}");
     }
 
-    /// The ```toml blocks of a Markdown text.
+    /// The ```toml blocks of a Markdown text, also those in a quote (a box of steps).
     fn toml_blocks(markdown: &str) -> Vec<String> {
         let mut blocks = Vec::new();
         let mut current: Option<String> = None;
         for line in markdown.lines() {
+            let line = line.trim_start().strip_prefix('>').unwrap_or(line);
             match (&mut current, line.trim()) {
                 (None, "```toml") => current = Some(String::new()),
                 (Some(_), "```") => blocks.extend(current.take()),
@@ -3003,7 +3331,7 @@ regex profiles, the first that matches applies:
                 ("docs/hardware.md", 1),
                 ("docs/measuring.md", 1),
                 ("docs/priorities.md", 1),
-                ("docs/quiet.md", 1),
+                ("docs/quiet.md", 2),
                 ("docs/sched-ext.md", 1),
             ],
             "{pages:#?}"
@@ -3073,12 +3401,19 @@ regex profiles, the first that matches applies:
         assert_eq!(of("cyberpunk2077.exe").as_deref(), Some("scx_lavd/gaming"));
         assert_eq!(of("factorio.exe").as_deref(), Some("none"));
 
+        // ... the steps to pause units end in a scrub frozen and a oneshot job stopped ...
+        let steps = Config::parse(&page("docs/quiet.md")[0]).unwrap();
+        assert_eq!(
+            steps.resolve("any.exe", None).profile.free,
+            [
+                ("btrfs-scrub@-.service", "frozen"),
+                ("fstrim.service", "stopped"),
+            ]
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .into()
+        );
         // ... one pauses units: the scrub for every game, the builds for one ...
-        let quiet = blocks
-            .iter()
-            .find(|block| block.contains(".units]"))
-            .map(|block| Config::parse(block).unwrap())
-            .expect("the units example");
+        let quiet = Config::parse(&page("docs/quiet.md")[1]).unwrap();
         let units = |key: &str| quiet.resolve(key, None).profile.free;
         assert_eq!(
             units("cyberpunk2077.exe"),
@@ -3538,5 +3873,83 @@ Settings:
                  is not written here; 'gamecore hardware' says why",
             ]
         );
+    }
+
+    #[test]
+    fn check_notes_the_game_profiles_ananicy_cpp_has_a_rule_for() {
+        let tree = crate::testutil::TempDir::new("check-ananicy");
+        let write = |path: &str, text: &str| {
+            let path = tree.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("proc/812/comm", "ananicy-cpp\n");
+        write(
+            "etc/ananicy.d/g.rules",
+            "{\"name\": \"Wow.exe\", \"type\": \"Game\"}\n",
+        );
+        write(
+            "etc/ananicy.d/t.types",
+            "{\"type\": \"Game\", \"nice\": -2, \"ioclass\": \"best-effort\"}\n",
+        );
+        let config = Config::parse(
+            "[games.\"wow.exe\"]\nnice = -5\npin_cores = \"0-3\"\n[games.\"other.exe\"]\nnice = -5\n",
+        )
+        .unwrap();
+        let roots = hardware::Roots::under(tree.path());
+        let notes = ananicy_notes(&config, &roots);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].starts_with(
+                "note: games.wow.exe: ananicy-cpp is running and has a rule for Wow.exe: GameCore \
+                 leaves nice of it to ananicy-cpp (ananicy-cpp sets this for Wow.exe (rule in "
+            ),
+            "{}",
+            notes[0]
+        );
+        // a profile that asks for none of what the rule sets gets no note
+        let quiet = Config::parse("[games.\"wow.exe\"]\npin_cores = \"0-3\"\n").unwrap();
+        assert!(ananicy_notes(&quiet, &roots).is_empty());
+        // a profile with a scheduler its rules get in the way of: noted, with the way out
+        let scx =
+            Config::parse("[games.\"other.exe\"]\nscx_scheduler = \"scx_bpfland\"\n").unwrap();
+        let notes = ananicy_notes(&scx, &roots);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].starts_with(
+                "note: games.other.exe: scx_bpfland is not started while ananicy-cpp runs: \
+                 ananicy-cpp sets nice for Wow.exe (rule in "
+            ),
+            "{}",
+            notes[0]
+        );
+    }
+
+    #[test]
+    fn check_notes_what_a_profile_gets_from_another_that_its_scheduler_decides_itself() {
+        let config = Config::parse(
+            "[default]\nnice = -2\nx3d_mode = \"keep\"\n\
+             [[regex]]\nname = \"wine\"\npattern = 'exe$'\nscx_scheduler = \"scx_lavd\"\n\
+             [games.\"a.exe\"]\nscx_scheduler = \"scx_cosmos\"\nio_priority = \"best-effort/0\"\n\
+             [games.\"b.exe\"]\nnice = -5\n\
+             [games.\"c.exe\"]\nscx_scheduler = \"scx_p2dq\"\n",
+        )
+        .unwrap();
+        let notes = sched_notes(&config);
+        assert_eq!(
+            notes,
+            [
+                "note: regex \"wine\": nice is not applied: not with \
+                 scx_lavd: it decides this itself (it reads the nice value as a task's weight)",
+                "note: games.a.exe: nice is not applied: not with \
+                 scx_cosmos: it decides this itself (it reads the nice value as a task's weight)",
+                // with the regex profile that matches its name: its scheduler counts
+                "note: games.b.exe: nice is not applied: not with \
+                 scx_lavd: it decides this itself (it reads the nice value as a task's weight)",
+                "note: games.c.exe: nice is not applied: not with \
+                 scx_p2dq: it decides this itself (it reads the nice value as a task's weight)",
+            ]
+        );
+        assert!(check_report("x.toml", &config).contains(&notes[1]));
     }
 }

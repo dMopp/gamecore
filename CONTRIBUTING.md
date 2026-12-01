@@ -2,7 +2,7 @@
 
 Thanks for helping! Bug reports, hardware reports and pull requests are welcome. GameCore is an
 early alpha that has run on one kind of machine so far (see the status section of the
-[README](README.md#status-beta)), so a report from another CPU or distribution is a real contribution.
+[README](README.md#status)), so a report from another CPU or distribution is a real contribution.
 
 ## Reports that help most
 

@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -51,13 +52,20 @@ pub struct Hit {
 /// One process as `/proc/<pid>` shows it. None: it is gone, has no command line, or belongs
 /// to a user below `min_uid`. A process can end between any two steps; that is not an error.
 pub fn read_proc(proc_root: &Path, pid: u32, min_uid: u32) -> Option<Proc> {
-    let path = proc_root.join(pid.to_string());
+    read_proc_into(proc_root, pid, min_uid, &mut Vec::new())
+}
+
+/// `read_proc` with the command line read into `buf`, so that a scan of every process gets
+/// by with one buffer.
+fn read_proc_into(proc_root: &Path, pid: u32, min_uid: u32, buf: &mut Vec<u8>) -> Option<Proc> {
+    let mut path = proc_root.join(pid.to_string());
     let meta = fs::metadata(&path).ok()?;
     if meta.uid() < min_uid {
         return None;
     }
-    let raw = fs::read(path.join("cmdline")).ok()?;
-    let mut argv: Vec<String> = raw
+    path.push("cmdline");
+    read_file(&path, buf).ok()?;
+    let mut argv: Vec<String> = buf
         .split(|b| *b == 0)
         .map(|arg| String::from_utf8_lossy(arg).into_owned())
         .collect();
@@ -78,13 +86,31 @@ pub fn read_procs(proc_root: &Path, min_uid: u32) -> Vec<Proc> {
     let Ok(entries) = fs::read_dir(proc_root) else {
         return Vec::new();
     };
+    let mut buf = Vec::new();
     let mut procs: Vec<Proc> = entries
         .flatten()
         .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-        .filter_map(|pid| read_proc(proc_root, pid, min_uid))
+        .filter_map(|pid| read_proc_into(proc_root, pid, min_uid, &mut buf))
         .collect();
     procs.sort_by_key(|proc| proc.pid);
     procs
+}
+
+/// The whole of a file into `buf`. Unlike `fs::read` it does not ask for the size and position
+/// first, which a file in /proc does not know (it says 0), and it reads in pieces large enough
+/// for a usual command line, so that most files take one read and the one that finds the end.
+fn read_file(path: &Path, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    buf.clear();
+    let mut file = fs::File::open(path)?;
+    let mut piece = [0u8; 4096];
+    loop {
+        match file.read(&mut piece) {
+            Ok(0) => return Ok(()),
+            Ok(count) => buf.extend_from_slice(&piece[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn basename(arg: &str) -> &str {
@@ -653,6 +679,23 @@ mod tests {
         // and once the scripts are done, the game goes on
         let found = games(&[game(300)], wine);
         assert_eq!(found["2289750"].pids, [300]);
+    }
+
+    #[test]
+    fn command_lines_are_read_whole_and_each_on_its_own() {
+        // one scan reads every command line into the same buffer: a long one before a short
+        // one must leave nothing of itself behind, and one longer than a piece is read whole
+        let dir = TempDir::new("scan-long");
+        let long = format!("--{}", "x".repeat(10_000));
+        fake_proc(dir.path(), 200, &["wine", &long, r"C:\Games\Long.exe"]);
+        fake_proc(dir.path(), 201, &["bash"]);
+        fake_proc(dir.path(), 202, &["", "no program"]);
+        let procs = read_procs(dir.path(), 0);
+        assert_eq!(procs.len(), 2);
+        assert_eq!(procs[0].argv, ["wine", long.as_str(), r"C:\Games\Long.exe"]);
+        assert_eq!(procs[1].argv, ["bash"]);
+        assert_eq!(read_proc(dir.path(), 201, 0).unwrap().argv, ["bash"]);
+        assert!(read_proc(dir.path(), 203, 0).is_none());
     }
 
     #[test]

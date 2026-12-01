@@ -58,6 +58,13 @@ let
     }
   '';
 
+  # A stand-in for ananicy-cpp: a process of that name that does nothing. GameCore only looks
+  # for the process and reads the rules below /etc/ananicy.d, as ananicy-cpp does.
+  fakeAnanicy = pkgs.writeCBin "ananicy-cpp" ''
+    #include <unistd.h>
+    int main(void) { for (;;) pause(); }
+  '';
+
   # A program that keeps one CPU busy, to measure what the CPU weight does.
   spin = pkgs.writeCBin "spin" ''
     int main(void) { volatile unsigned long n = 0; for (;;) n++; }
@@ -111,6 +118,18 @@ in
 
     environment.systemPackages = [ game scopeGame spin pkgs.util-linux pkgs.procps ];
 
+    # ananicy-cpp with a rule for the game "ruled" (lines of our own, in the form of the
+    # CachyOS rules); started by the test
+    systemd.services.ananicy-cpp.serviceConfig.ExecStart = "${fakeAnanicy}/bin/ananicy-cpp";
+    environment.etc."ananicy.d/00-types.types".text = ''
+      {"type": "Game", "nice": 3, "latency_nice": -7}
+    '';
+    environment.etc."ananicy.d/10-games/test.rules".text = ''
+      # a rule for the sham game, by its program name
+      {"name": "ruled", "type": "Game"}
+      {"name": "broken", "nice": }
+    '';
+
     services.gamecore = {
       enable = true;
       settings = {
@@ -131,6 +150,11 @@ in
           # a CPU weight for the unit the game runs in
           "hog.exe".cpu_weight = 1000;
           "userhog.exe".cpu_weight = 1000;
+          # a game ananicy-cpp has a rule for
+          ruled = {
+            nice = -5;
+            pin_cores = "0-1";
+          };
           # a game in a scope of its own, which goes with it
           "scoped.exe" = {
             nice = 5;

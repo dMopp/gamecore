@@ -30,15 +30,19 @@ Whether a setting helps a game on your machine, `gamecore measure` finds out: it
 setting back and forth while you play and compares the frame times MangoHud logs
 ([Measuring a setting](docs/measuring.md)).
 
+Next to ananicy-cpp or a sched_ext scheduler, GameCore leaves to them what they decide
+themselves instead of writing the same setting in turn ([Next to ananicy-cpp](docs/ananicy.md),
+[The sched_ext scheduler](docs/sched-ext.md#what-a-scheduler-decides-itself)).
+
 It is for people who play on Linux and want such settings per game instead of per launch
 option – above all on an AMD X3D processor with two CCDs, where the right mode differs from
 game to game. It comes with a window that shows what the daemon does and edits the profiles,
 with a NixOS module, and with packages for the Arch, Fedora and Debian families.
 
-## Status: beta
+## Status
 
-GameCore has run as a service on **three machines**, with real games on one of them. This is
-what has been tried, and how:
+0.1.0 is the first stable version. GameCore has run as a service on **three machines**, with
+real games on one of them. This is what has been tried, and how:
 
 | | How it was tried |
 |---|---|
@@ -52,6 +56,9 @@ what has been tried, and how:
 | A quieter background (`units`, `inhibit_idle`) | `inhibit_idle`: **real hardware, briefly** – on the development machine, for a sham game, the desktop's idle service reported the inhibitor taken when the game started and released when it ended. `units` frozen and stopped, timers firing during the game, restart, `kill -9`: **virtual machine only** (system test `quiet`) |
 | A/B measurement (`gamecore measure`) | **Real hardware, briefly:** World of Warcraft under Proton on the development machine – `scx_scheduler` (`scx_lavd` in `gaming` against `scx_pandemonium`) at a frame rate held at 60 FPS, the run that led to the verdict `capped`, and `x3d_mode` (cache against frequency) twice, with no difference larger than the noise. Both `x3d_mode` runs were started from the window's Benchmark page after its "Set up…" had written MangoHud's settings. MangoHud's control socket never answered under Proton: in the first run the log, started by hand, could not be stopped; in the second, having MangoHud reload its settings started and stopped it and left the file as it was. The profile back after the end, Ctrl+C, `kill -9` and a restart: **virtual machine** (system test `measure`). The countdown: **tests only**. Flatpak Steam: **tests only**, after Flatpak's sources ([what was tried](docs/measuring.md#what-was-tried)) |
 | Steam apps that are no games (`steam_non_games`) | **Real hardware:** the app info cache of the development machine read (1041 apps, of them 172 tools and 8 applications), the same as an independent reader found. Telling them apart while Steam runs: **virtual machine** (`vm`) and tests |
+| Next to ananicy-cpp | **Virtual machine only:** a stand-in ananicy-cpp with a rule for a sham game (system tests `cores-priorities`, `sched-ext`, `vm`); the rules of ananicy-cpp and CachyOS read in tests |
+| Games seen starting (`gamecore seen`, *Detected games*) | **Virtual machine** (`vm`: the list survives a restart, no non-game gets on it) and tests |
+| Paused units put back without a daemon (`gamecore restore-leftovers`) | **Virtual machine only** (system tests `quiet`, `systemd`) |
 | Optimisation advice (`gamecore advice`) | **Real hardware:** the first eight checks run on the development machine, where none of them finds anything to improve – so no tip has been shown for a real problem yet. The tips themselves: **tests and a virtual machine** (`vm`, scenario "Advice"); the ninth, `battery`, on the Intel laptop as well, and in tests against the files of a ThinkPad and a hand-made one on battery; `measuring` and `measured` with [the measurement](docs/measuring.md) |
 | `disable_split_lock` | **Virtual machine only.** The 9950X3D is a processor on which it has no effect, so it was never written on real hardware |
 | Power profile through the CPU governor (no power-profiles-daemon) | **Tests only**, against stand-in files |
@@ -80,7 +87,7 @@ binary cache for NixOS and what each package sets up are in
 
 ```nix
 inputs.gamecore = {
-  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.1.0-beta.3.tar.gz";
+  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.1.0.tar.gz";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 
@@ -95,23 +102,23 @@ services.gamecore = {
 **Arch-based** (CachyOS, Garuda, EndeavourOS):
 
 ```bash
-sudo pacman -U https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore-0.1.0beta.3-1-x86_64.pkg.tar.zst https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore-ui-0.1.0beta.3-1-x86_64.pkg.tar.zst
+sudo pacman -U https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore-0.1.0-1-x86_64.pkg.tar.zst https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore-ui-0.1.0-1-x86_64.pkg.tar.zst
 sudo systemctl enable --now gamecore
 ```
 
 **Fedora-based** (Fedora, Nobara; Bazzite: [layered](docs/installation.md#fedora-based-fedora-nobara-bazzite)):
 
 ```bash
-sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore-0.1.0.beta.3-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore-ui-0.1.0.beta.3-1.fc45.x86_64.rpm
+sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore-0.1.0-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore-ui-0.1.0-1.fc45.x86_64.rpm
 sudo systemctl enable --now gamecore
 ```
 
 **Debian-based** (Debian 13, Ubuntu 24.04 or newer, PikaOS); the package starts the service:
 
 ```bash
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore_0.1.0.beta.3-1_amd64.deb
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore-ui_0.1.0.beta.3-1_amd64.deb
-sudo apt install ./gamecore_0.1.0.beta.3-1_amd64.deb ./gamecore-ui_0.1.0.beta.3-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore_0.1.0-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore-ui_0.1.0-1_amd64.deb
+sudo apt install ./gamecore_0.1.0-1_amd64.deb ./gamecore-ui_0.1.0-1_amd64.deb
 ```
 
 **From source**, on any distribution with systemd: `cargo build --release` here and in
@@ -139,7 +146,10 @@ checks it and reloads the daemon.
 
 Every game Steam starts is recognised by itself; other games are recognised by the name of
 their program, and the Wine template covers Windows games that Wine or Proton run outside
-Steam. A game profile beats a regex profile, and a regex profile beats the general profile:
+Steam. A game profile (`[games."KEY"]`) beats a regex profile (`[[regex]]`), and a regex profile
+beats the general profile (`[default]`); the window calls them *Game profiles*, *Regex
+profiles* and *General profile*
+([where each setting is set](docs/settings.md)):
 
 ```toml
 [default]                 # general profile: for every recognised game
@@ -158,10 +168,13 @@ power_profile = "balanced"
 
 ## The window
 
+[![The window: Brotato running, and what GameCore set for it – X3D mode Cache, power profile Performance, the screen kept on, nice -5, two units paused – next to the values without a game](docs/images/overview.png)](docs/window.md)
+
 `gamecore-ui` shows the games that are running and what every setting is at that moment, edits
-the profiles, and says what fits the processor and what else could be set up for games. Its
-Benchmark page (<kbd>Alt</kbd>+<kbd>5</kbd>) sets up MangoHud's log and runs a measurement for a
-running game. Everyone can look; changing a profile is for root and the administrators' group
+the profiles – the games as cards with their pictures, a new one with an assistant – lists the
+games GameCore has seen start, and says what fits the processor and what else could be set up
+for games. Its Benchmark page (<kbd>Alt</kbd>+<kbd>5</kbd>) sets up MangoHud's log and runs a
+measurement for a running game. Everyone can look; changing a profile is for root and the administrators' group
 ([docs/window.md](docs/window.md), with pictures).
 
 ## Documentation
@@ -170,6 +183,8 @@ running game. Everyone can look; changing a profile is for root and the administ
 
 - [Installation](docs/installation.md) – NixOS module and binary cache, packages for each
   family, building from source, updating and removing.
+- [Where each setting is set](docs/settings.md) – the window, the file or NixOS, which kind of
+  profile, and why units, free settings and pinning are limited.
 - [Configuration](docs/configuration.md) – the file, the three kinds of profile and which one
   wins, regex profiles, profiles made in the window.
 - [How games are recognised](docs/games.md) – Steam, program names, the Wine template, and what
@@ -177,6 +192,8 @@ running game. Everyone can look; changing a profile is for root and the administ
 - [Hardware: what fits your CPU](docs/hardware.md) – X3D mode, split-lock mitigation, power
   profile, `force_settings`, and how the detection works.
 - [The sched_ext scheduler](docs/sched-ext.md) – a scheduler per game through scx_loader.
+- [Next to ananicy-cpp](docs/ananicy.md) – why turning it off is better, and what GameCore
+  leaves to it while it runs.
 - [Priorities and pinning to cores](docs/priorities.md) – CPU and I/O priority, the CPU weight
   of the game's unit, pinning to cores.
 - [Free settings](docs/free-settings.md) – files below `/sys` and sysctls per game.
@@ -191,8 +208,16 @@ running game. Everyone can look; changing a profile is for root and the administ
 - [The service](docs/service.md) – systemd, reload and restart, logging, what the service is
   allowed to do and who may do what.
 - [Socket protocol](docs/protocol.md) – the JSON-RPC interface the window uses.
+- [Resource use](docs/performance.md) – disk space, memory and processor time of the daemon
+  and the window.
 - [Troubleshooting](docs/troubleshooting.md) – what a message means and what to do.
 - [Planned features](docs/planned.md) – ideas for later versions.
+
+## Coming next
+
+Ideas for later versions, without dates: a profile condition "on battery", pausing units of a
+user's own systemd, noticing processes more cheaply and the end of a game at once, and a
+package in the AUR – see [Planned features](docs/planned.md).
 
 ## Scope
 

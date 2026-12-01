@@ -38,7 +38,7 @@ config = $(DESTDIR)$(SYSCONFDIR)/gamecore/config.toml
 
 # data/gamecore.service is written for copying by hand: it opens with instructions for that
 # and starts the program from /usr/local/bin. The package says where it is from instead and
-# names the installed program; everything else stays as it is.
+# names the installed program (ExecStart=, ExecStopPost=); everything else stays as it is.
 install-daemon:
 	install -Dm755 $(TARGET)/gamecore $(DESTDIR)$(BINDIR)/gamecore
 	install -d $(DESTDIR)$(UNITDIR)
@@ -46,10 +46,12 @@ install-daemon:
 	  echo '# "systemctl edit gamecore" for changes. docs/service.md gives the reason'; \
 	  echo '# for every line.'; \
 	  echo; \
-	  sed -e '1,/^$$/d' -e 's|^ExecStart=/usr/local/bin/gamecore |ExecStart=$(BINDIR)/gamecore |' \
+	  sed -e '1,/^$$/d' -e 's|^\(Exec[A-Za-z]*=\)/usr/local/bin/gamecore |\1$(BINDIR)/gamecore |' \
 	      data/gamecore.service; } > $(unit)
 	chmod 644 $(unit)
 	grep -qx 'ExecStart=$(BINDIR)/gamecore run' $(unit)
+	grep -qx 'ExecStopPost=$(BINDIR)/gamecore restore-leftovers' $(unit)
+	! grep -q /usr/local/bin $(unit)
 	grep -qx '\[Unit\]' $(unit)
 	install -d $(DESTDIR)$(SYSCONFDIR)/gamecore
 	sh packaging/default-config.sh -t $(CONFIG_TEMPLATE) config.example.toml $(CONFIG_SET) \

@@ -65,6 +65,94 @@ pub struct Hardware {
     /// no such file, no write permission, or a capability or namespace the service lacks.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub free: BTreeMap<String, String>,
+    /// A running ananicy-cpp, which sets some of GameCore's settings itself; None: none runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ananicy: Option<AnanicyInfo>,
+}
+
+/// What `gamecore hardware` says about a running ananicy-cpp (docs/ananicy.md).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AnanicyInfo {
+    /// `ananicy-cpp`, or `ananicy` (the older one in Python).
+    pub program: String,
+    pub pid: u32,
+    /// Its configuration directory.
+    pub dir: String,
+    /// How many rules for programs it has, and the lines that are no valid rule.
+    pub rules: usize,
+    pub broken: usize,
+    /// The `x3d_mode` it sets when it starts; None: it leaves the mode alone (`auto`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x3d_mode: Option<String>,
+    /// Per game profile of the configuration that its rules name (program names only), the
+    /// settings GameCore leaves to it there, each with why.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub games: BTreeMap<String, BTreeMap<String, String>>,
+    /// What its rules set on this machine, by its key (`nice`, `sched` …), each with a rule
+    /// that does: "for wineserver (rule in …)".
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sets: BTreeMap<String, String>,
+    /// The schedulers scx_loader offers that are not started while it runs, each with why: its
+    /// rules set what they read (`schedlock::blocked_by`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub schedulers: BTreeMap<String, String>,
+}
+
+impl AnanicyInfo {
+    pub fn of(ananicy: &crate::ananicy::Ananicy) -> AnanicyInfo {
+        AnanicyInfo {
+            program: ananicy.program.clone(),
+            pid: ananicy.pid,
+            dir: ananicy.dir.display().to_string(),
+            rules: ananicy.rules.len(),
+            broken: ananicy.rules.broken.len(),
+            x3d_mode: ananicy.x3d_mode.clone(),
+            games: BTreeMap::new(),
+            sets: ananicy.sets.clone(),
+            schedulers: BTreeMap::new(),
+        }
+    }
+}
+
+impl Hardware {
+    /// Note for every game profile of `config` (by program name) what ananicy-cpp's rule
+    /// for that name takes over. A Steam AppId is no program name and is left out.
+    pub fn ananicy_games(&mut self, ananicy: Option<&crate::ananicy::Ananicy>, keys: &[String]) {
+        let (Some(info), Some(ananicy)) = (&mut self.ananicy, ananicy) else {
+            return;
+        };
+        info.games = keys
+            .iter()
+            .filter(|key| !crate::config::is_appid(key))
+            .filter_map(|key| {
+                let rule = ananicy.rules.named([key.as_str()]).into_iter().next()?;
+                let held = ananicy.held(&rule.name);
+                (!held.is_empty()).then(|| (key.clone(), held))
+            })
+            .collect();
+        self.ananicy_schedulers();
+    }
+
+    /// Note which of the schedulers scx_loader offers a running ananicy-cpp keeps from being
+    /// started.
+    pub fn ananicy_schedulers(&mut self) {
+        let offered = self
+            .settings
+            .get(crate::knobs::SCHED_EXT)
+            .and_then(|setting| setting.values.clone())
+            .unwrap_or_default();
+        let Some(info) = &mut self.ananicy else {
+            return;
+        };
+        info.schedulers = offered
+            .iter()
+            .filter(|name| name.starts_with("scx_"))
+            .filter_map(|name| {
+                let why = crate::schedlock::blocked_by(name, &info.program, &info.sets)?;
+                Some((name.clone(), why))
+            })
+            .collect();
+    }
 }
 
 /// Where a machine with a battery takes its power from (`/sys/class/power_supply`).
@@ -527,14 +615,22 @@ fn detect_asking(
     settings.insert(NICE.to_string(), nice_setting(roots));
     settings.insert(IO_PRIORITY.to_string(), io_setting(roots));
     settings.insert(CPU_WEIGHT.to_string(), weight_setting(roots));
+    let etc = roots
+        .proc
+        .parent()
+        .map_or_else(|| PathBuf::from("/etc"), |root| root.join("etc"));
     let mut hardware = Hardware {
         cpu,
         settings,
         power: power_supply(&roots.sys),
         free: BTreeMap::new(),
+        ananicy: crate::ananicy::find(&roots.proc, &etc)
+            .as_ref()
+            .map(AnanicyInfo::of),
     };
     let pin = pin_setting(&hardware.core_sets());
     hardware.settings.insert(PIN_CORES.to_string(), pin);
+    hardware.ananicy_schedulers();
     hardware
 }
 
@@ -753,6 +849,38 @@ impl Hardware {
         }
         if let Some(power) = &self.power {
             out.push_str(&format!("Power:    {}\n", power.describe()));
+        }
+        if let Some(ananicy) = &self.ananicy {
+            out.push_str(&format!(
+                "Ananicy:  {} runs (pid {}), {} in {}: what they set for a process (nice, \
+                 io_priority, cpu_weight, pin_cores) GameCore leaves to it\n",
+                ananicy.program,
+                ananicy.pid,
+                crate::ananicy::rules_text(ananicy.rules),
+                ananicy.dir
+            ));
+            for (game, held) in &ananicy.games {
+                let names: Vec<&str> = held.keys().map(String::as_str).collect();
+                out.push_str(&format!("          for {game}: {}\n", names.join(", ")));
+            }
+            if let Some(mode) = &ananicy.x3d_mode {
+                out.push_str(&format!(
+                    "          it sets x3d_mode = {mode} when it starts; GameCore switches the mode \
+                     per game on top\n"
+                ));
+            }
+            if !ananicy.schedulers.is_empty() {
+                let names: Vec<&str> = ananicy.schedulers.keys().map(String::as_str).collect();
+                out.push_str(&format!(
+                    "          sched_ext schedulers not started while it runs (its rules set what \
+                     they read): {}\n",
+                    names.join(", ")
+                ));
+            }
+            out.push_str(
+                "          advice: turn it off - sudo systemctl disable --now ananicy-cpp \
+                 (NixOS: services.ananicy.enable = false;), docs/ananicy.md\n",
+            );
         }
         out.push_str("\nSettings:\n");
         for (name, setting) in &self.settings {
@@ -2833,5 +2961,64 @@ mod tests {
         // CPUs that are not online
         let wanted = BTreeMap::from([("30-40".to_string(), vec!["game \"d.exe\"".to_string()])]);
         assert!(x3d.pin_notes(&wanted)[0].contains("CPU 32-40 is not online"));
+    }
+
+    #[test]
+    fn a_running_ananicy_cpp_is_shown_with_the_games_its_rules_name() {
+        let dir = tree(
+            "ananicy-hw",
+            &[
+                ("proc/cpuinfo", AMD),
+                ("proc/812/comm", "ananicy-cpp\n"),
+                ("etc/ananicy.d/ananicy.conf", "x3d_mode = cache\n"),
+                (
+                    "etc/ananicy.d/00-default/games.rules",
+                    "{\"name\": \"Wow.exe\", \"nice\": -2, \"cpuset\": \"x3d-cache\"}\n",
+                ),
+            ],
+        );
+        let roots = Roots::under(dir.path());
+        let mut hw = detect_tree(&roots);
+        let info = hw.ananicy.clone().unwrap();
+        assert_eq!((info.pid, info.rules, info.broken), (812, 1, 0));
+        assert_eq!(info.x3d_mode.as_deref(), Some("cache"));
+        let ananicy = crate::ananicy::find(&roots.proc, &dir.path().join("etc"));
+        hw.ananicy_games(
+            ananicy.as_ref(),
+            &[
+                "wow.exe".to_string(),
+                "427520".to_string(),
+                "other.exe".to_string(),
+            ],
+        );
+        let games = &hw.ananicy.as_ref().unwrap().games;
+        assert_eq!(games.keys().collect::<Vec<_>>(), ["wow.exe"]);
+        assert_eq!(
+            games["wow.exe"].keys().collect::<Vec<_>>(),
+            ["nice", "pin_cores"]
+        );
+        let text = hw.describe();
+        assert!(
+            text.contains("Ananicy:  ananicy-cpp runs (pid 812), 1 rule in "),
+            "{text}"
+        );
+        assert!(
+            text.contains("          for wow.exe: nice, pin_cores\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("it sets x3d_mode = cache when it starts"),
+            "{text}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&hw.to_json()).unwrap();
+        assert_eq!(
+            json["ananicy"]["games"]["wow.exe"]["nice"]
+                .as_str()
+                .map(|r| r.starts_with("ananicy-cpp sets this for Wow.exe")),
+            Some(true)
+        );
+        // none runs: nothing said
+        assert!(fixture("plain").ananicy.is_none());
+        assert!(!fixture("plain").describe().contains("Ananicy"));
     }
 }

@@ -42,6 +42,8 @@ pub enum Input {
     Name,
     Key,
     Pattern,
+    /// The own list of CPUs of "Pin to cores".
+    Cores,
 }
 
 /// Something to tell the user about a draft before it is saved.
@@ -149,6 +151,14 @@ impl Draft {
             message: message.to_string(),
             blocks: true,
         };
+        // an own list of CPUs that is none is said before the daemon is asked, and not saved
+        if let Some(cores) = self.profile.pin_cores.as_deref() {
+            if !["cache", "p-cores", THREADS_KEEP].contains(&cores) {
+                if let Some(problem) = cpu_list_problem(cores) {
+                    remarks.push(blocks(Input::Cores, &format!("Pin to cores: {problem}")));
+                }
+            }
+        }
         let (input, identity) = match self.profile.kind {
             Kind::General => return remarks,
             Kind::Regex => {
@@ -460,7 +470,7 @@ pub fn io_choices(inherit: &str, current: Option<&str>) -> Vec<(String, Option<S
 pub struct CoresChoice {
     pub label: String,
     /// None: the profile says nothing. Else `cache`, `p-cores`, `keep`, or for the choice
-    /// "CPU list" the list as it is chosen (empty while none is).
+    /// "Own list" the list as it is chosen (empty while none is).
     pub value: Option<String>,
     /// The choice that takes a list of CPUs.
     pub list: bool,
@@ -480,13 +490,13 @@ pub fn cores_choices(inherit: &str, current: Option<&str>, machine: &Machine) ->
         missing: false,
     }];
     for name in ["cache", "p-cores"] {
-        let cpus = machine.cores.as_ref().and_then(|cores| cores.get(name));
         let offered = machine.offers_cores(name);
         if offered || current == Some(name) {
-            let label = match (cpus, offered) {
-                (Some(cpus), _) => format!("{} (CPUs {cpus})", cores_text(name)),
-                (None, true) => cores_text(name),
-                (None, false) => format!("{} (not available here)", cores_text(name)),
+            // short, so that the dropdown shows it whole; the CPUs are said below the row
+            let label = if offered {
+                cores_text(name)
+            } else {
+                format!("{} (not here)", cores_text(name))
             };
             choices.push(CoresChoice {
                 label,
@@ -498,7 +508,7 @@ pub fn cores_choices(inherit: &str, current: Option<&str>, machine: &Machine) ->
     }
     let list = current.filter(|value| !["cache", "p-cores", THREADS_KEEP].contains(value));
     choices.push(CoresChoice {
-        label: "CPU list".to_string(),
+        label: "Own list".to_string(),
         value: Some(list.unwrap_or_default().to_string()),
         list: true,
         missing: false,
@@ -510,6 +520,33 @@ pub fn cores_choices(inherit: &str, current: Option<&str>, machine: &Machine) ->
         missing: false,
     });
     choices
+}
+
+/// The longest a choice of a dropdown may be: longer, it is cut off beside the row's text.
+pub const LONGEST_CHOICE: usize = 22;
+
+/// The fixed choices of the editor, after its first one ("Inherit" or "Built-in default").
+pub const X3D_CHOICES: [&str; 3] = ["Cache", "Frequency", "Leave alone"];
+pub const SPLIT_LOCK_CHOICES: [&str; 2] = ["Off", "Leave alone"];
+pub const IDLE_CHOICES: [&str; 2] = ["Keep the screen on", "Leave alone"];
+
+/// What is wrong with a list of CPUs as typed for "Own list", if anything: numbers and ranges
+/// as lscpu shows them, separated by commas (`0-7,16-23`). None: it is a list.
+pub fn cpu_list_problem(text: &str) -> Option<&'static str> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Some("Enter the CPUs, such as 0-7,16-23");
+    }
+    let number = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit());
+    let fine = text
+        .split(',')
+        .all(|part| match part.trim().split_once('-') {
+            Some((from, to)) => {
+                number(from) && number(to) && from.parse::<u32>().ok() <= to.parse::<u32>().ok()
+            }
+            None => number(part.trim()),
+        });
+    (!fine).then_some("Not a CPU list; write it as 0-7,16-23")
 }
 
 /// The profiles a draft lies over, weakest first, as far as they are known: what its fields
@@ -576,7 +613,7 @@ pub fn power_choices(
             choices.push(choice(power_name(profile), Some(profile)));
         } else if current == Some(profile) {
             choices.push(PowerChoice {
-                label: format!("{} (not available here)", power_name(profile)),
+                label: format!("{} (not here)", power_name(profile)),
                 value: Some(profile),
                 missing: true,
             });
@@ -595,6 +632,39 @@ pub struct SchedulerChoice {
     pub value: Option<String>,
     /// scx_loader does not offer this scheduler here; it is listed only because it is chosen.
     pub missing: bool,
+    /// GameCore does not start it while ananicy-cpp runs, and why (its rules set what the
+    /// scheduler reads).
+    pub blocked: Option<String>,
+}
+
+/// The settings a sched_ext scheduler decides itself, in the order of the editor: while a
+/// profile ends up with one, they are locked (the daemon's `schedlock`, docs/sched-ext.md). The
+/// X3D mode is none: it is set before the scheduler starts.
+pub const SCX_LOCKED: [Field; 3] = [Field::Nice, Field::CpuWeight, Field::PinCores];
+
+/// Why `field` is locked while the profile ends up with `scheduler` (`scx_lavd`, `none`,
+/// `keep`): "Not with scx_lavd: it decides this itself". A profile that keeps the scheduler
+/// is locked as well while one runs that GameCore did not start (`running`). None: not locked.
+pub fn scx_lock(scheduler: &str, field: Field, running: Option<&str>) -> Option<String> {
+    if !SCX_LOCKED.contains(&field) || scheduler == SCX_NONE {
+        return None;
+    }
+    if scheduler == SCX_KEEP {
+        let running = running?;
+        return Some(format!(
+            "{running} is running (not started by GameCore) and decides this itself"
+        ));
+    }
+    Some(format!("Not with {scheduler}: it decides this itself"))
+}
+
+/// What choosing `scheduler` locks, as the scheduler row says it. None: nothing.
+pub fn scx_locks_text(scheduler: &str) -> Option<String> {
+    scx_lock(scheduler, Field::Nice, None)?;
+    Some(format!(
+        "{scheduler} decides nice, the CPU weight and the cores; the X3D mode is set before it \
+         starts"
+    ))
 }
 
 /// What the editor offers for the sched_ext scheduler: saying nothing (`inherit`), the
@@ -610,11 +680,19 @@ pub fn scheduler_choices(
         label,
         value: value.map(str::to_string),
         missing,
+        blocked: None,
     };
     let mut choices = vec![choice(inherit.to_string(), None, false)];
     let offered = machine.schedulers.clone().unwrap_or_default();
     for name in &offered {
-        choices.push(choice(name.clone(), Some(name), false));
+        // one ananicy-cpp would get in the way of stays, marked with why
+        match machine.ananicy_schedulers.get(name) {
+            Some(why) => choices.push(SchedulerChoice {
+                blocked: Some(why.clone()),
+                ..choice(format!("{name} (blocked)"), Some(name), false)
+            }),
+            None => choices.push(choice(name.clone(), Some(name), false)),
+        }
     }
     if let Some(name) = current.filter(|name| {
         *name != SCX_NONE && *name != SCX_KEEP && !offered.iter().any(|other| other == name)
@@ -622,11 +700,7 @@ pub fn scheduler_choices(
         if machine.offers_scheduler(name) {
             choices.push(choice(name.to_string(), Some(name), false));
         } else {
-            choices.push(choice(
-                format!("{name} (not available here)"),
-                Some(name),
-                true,
-            ));
+            choices.push(choice(format!("{name} (not here)"), Some(name), true));
         }
     }
     choices.push(choice(scheduler_text(SCX_NONE), Some(SCX_NONE), false));
@@ -671,10 +745,8 @@ pub fn mode_choices(
     let stale = chosen.filter(|mode| known.is_some_and(|modes| !modes.contains(mode)));
     if let Some(mode) = stale {
         choices.push(choice(
-            format!(
-                "{} (not a mode of {scheduler}, runs as Auto)",
-                scx_mode_name(mode)
-            ),
+            // short; the row's note says that it runs as Auto with this scheduler
+            format!("{} (not here)", scx_mode_name(mode)),
             Some(mode),
             true,
         ));
@@ -1036,7 +1108,7 @@ mod tests {
                 "Inherit",
                 "scx_bpfland",
                 "scx_lavd",
-                "None (kernel scheduler)",
+                "Kernel scheduler",
                 "Leave alone"
             ]
         );
@@ -1046,18 +1118,51 @@ mod tests {
         assert_eq!(offered[4].value.as_deref(), Some("keep"));
         // a chosen scheduler scx_loader does not offer stays, marked
         let chosen = scheduler_choices("Inherit", Some("scx_cake"), &machine);
-        assert_eq!(chosen[3].label, "scx_cake (not available here)");
+        assert_eq!(chosen[3].label, "scx_cake (not here)");
         assert!(chosen[3].missing && !chosen[1].missing);
+        // one ananicy-cpp would get in the way of: marked, with why
+        let blocked = Machine {
+            ananicy_schedulers: [(
+                "scx_lavd".to_string(),
+                "scx_lavd is not started while ananicy-cpp runs: …".to_string(),
+            )]
+            .into(),
+            ..machine.clone()
+        };
+        let marked = scheduler_choices("Inherit", None, &blocked);
+        assert_eq!(marked[2].label, "scx_lavd (blocked)");
+        assert!(marked[2]
+            .blocked
+            .as_deref()
+            .unwrap()
+            .starts_with("scx_lavd is not started"));
+        assert_eq!(marked[1].blocked, None);
+        // what a scheduler locks, and what none and keep do not
+        assert_eq!(
+            scx_lock("scx_lavd", Field::Nice, None).as_deref(),
+            Some("Not with scx_lavd: it decides this itself")
+        );
+        for field in SCX_LOCKED {
+            assert!(scx_lock("scx_bpfland", field, None).is_some());
+            assert_eq!(scx_lock("none", field, Some("scx_lavd")), None);
+            assert_eq!(scx_lock("keep", field, None), None);
+        }
+        assert_eq!(scx_lock("scx_lavd", Field::IoPriority, None), None);
+        assert_eq!(scx_lock("scx_lavd", Field::X3dMode, None), None);
+        // keep, while a scheduler GameCore did not start runs
+        assert_eq!(
+            scx_lock("keep", Field::Nice, Some("scx_bpfland")).as_deref(),
+            Some("scx_bpfland is running (not started by GameCore) and decides this itself")
+        );
+        assert!(scx_locks_text("scx_lavd")
+            .unwrap()
+            .contains("decides nice, the CPU weight and the cores"));
+        assert_eq!(scx_locks_text("keep"), None);
         // nothing known about the machine: only what is chosen, besides none and keep
         let unknown = scheduler_choices("Inherit", Some("scx_lavd"), &Machine::default());
         assert_eq!(
             labels(&unknown),
-            [
-                "Inherit",
-                "scx_lavd",
-                "None (kernel scheduler)",
-                "Leave alone"
-            ]
+            ["Inherit", "scx_lavd", "Kernel scheduler", "Leave alone"]
         );
         assert!(!unknown[1].missing);
 
@@ -1102,7 +1207,7 @@ mod tests {
         assert_eq!(
             choices[3],
             ModeChoice {
-                label: "Server (not a mode of scx_lavd, runs as Auto)".to_string(),
+                label: "Server (not here)".to_string(),
                 value: Some(ScxMode::Server),
                 stale: true,
             }
@@ -1116,11 +1221,7 @@ mod tests {
         assert_eq!(
             modes("scx_rusty", Some(ScxMode::Gaming)),
             (
-                vec![
-                    "Inherit".into(),
-                    "Auto".into(),
-                    "Gaming (not a mode of scx_rusty, runs as Auto)".into()
-                ],
+                vec!["Inherit".into(), "Auto".into(), "Gaming (not here)".into()],
                 true
             )
         );
@@ -1222,7 +1323,7 @@ mod tests {
             PowerForm::Named,
             &desktop,
         );
-        assert_eq!(chosen[1].label, "Performance (not available here)");
+        assert_eq!(chosen[1].label, "Performance (not here)");
         assert!(chosen[1].missing && !chosen[2].missing);
 
         // a daemon that only knows `performance = true|false`
@@ -1425,7 +1526,7 @@ mod tests {
         assert_eq!(nices.len(), 42);
         assert_eq!(
             nices[1],
-            ("-20 (higher priority)".to_string(), Some(Nice::Value(-20)))
+            ("-20 (higher)".to_string(), Some(Nice::Value(-20)))
         );
         assert_eq!(nices[21].0, "0 (normal)");
         assert_eq!(nices[41], ("Leave alone".to_string(), Some(Nice::Keep)));
@@ -1435,7 +1536,7 @@ mod tests {
         assert_eq!(
             ios[1],
             (
-                "Best effort, level 0".to_string(),
+                "Best effort 0".to_string(),
                 Some("best-effort/0".to_string())
             )
         );
@@ -1452,16 +1553,11 @@ mod tests {
         };
         assert_eq!(
             labels(&cores_choices("Inherit", None, &x3d)),
-            [
-                "Inherit",
-                "Cores with the larger L3 cache (CPUs 0-7,16-23)",
-                "CPU list",
-                "Leave alone"
-            ]
+            ["Inherit", "Cache cores", "Own list", "Leave alone"]
         );
         // P-cores chosen on a machine without them stay, marked; a list is kept for its row
         let chosen = cores_choices("Inherit", Some("p-cores"), &x3d);
-        assert_eq!(chosen[2].label, "P-cores (not available here)");
+        assert_eq!(chosen[2].label, "P-cores (not here)");
         assert!(chosen[2].missing);
         let listed = cores_choices("Inherit", Some("2-5"), &x3d);
         let list = listed.iter().find(|choice| choice.list).unwrap();
@@ -1494,5 +1590,100 @@ mod tests {
         let below = layers_below(&draft, &list, &known).unwrap();
         let origins: Vec<&Origin> = below.iter().map(|(origin, _)| origin).collect();
         assert_eq!(origins, [&Origin::General, &regex("wine-games")]);
+    }
+
+    #[test]
+    fn an_own_list_of_cpus_is_checked_as_it_is_typed() {
+        assert_eq!(cpu_list_problem("0-7,16-23"), None);
+        assert_eq!(cpu_list_problem(" 3 "), None);
+        assert_eq!(cpu_list_problem("0-7, 16-23"), None);
+        assert!(cpu_list_problem("").unwrap().starts_with("Enter the CPUs"));
+        for wrong in ["0-", "a-b", "7-0", "0-7;16", "cache", "1,,2"] {
+            assert!(
+                cpu_list_problem(wrong)
+                    .is_some_and(|problem| problem.starts_with("Not a CPU list")),
+                "{wrong}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_choice_of_a_dropdown_is_too_long_to_be_seen_whole() {
+        use crate::config::{CpuWeight, PowerProfile, ScxMode};
+        // a machine where everything chosen is missing, so that the marked labels show too
+        let machine = Machine {
+            cores: Some([("cache".to_string(), "0-7,16-23".to_string())].into()),
+            power_profiles: Some(vec![PowerProfile::Balanced]),
+            ..Machine::default()
+        };
+        let mut labels: Vec<String> = ["Inherit", "Built-in default", "Not set"]
+            .iter()
+            .chain(X3D_CHOICES.iter())
+            .chain(SPLIT_LOCK_CHOICES.iter())
+            .chain(IDLE_CHOICES.iter())
+            .map(|label| label.to_string())
+            .collect();
+        labels.extend(nice_choices("Inherit").into_iter().map(|(label, _)| label));
+        labels.extend(
+            weight_choices("Inherit", Some(CpuWeight::Value(12345)))
+                .into_iter()
+                .map(|(label, _)| label),
+        );
+        labels.extend(
+            io_choices("Inherit", Some("best-effort/7"))
+                .into_iter()
+                .map(|(label, _)| label),
+        );
+        for chosen in [None, Some(PowerProfile::PowerSaver)] {
+            labels.extend(
+                power_choices("Inherit", chosen, PowerForm::Named, &machine)
+                    .into_iter()
+                    .map(|choice| choice.label),
+            );
+        }
+        labels.extend(
+            scheduler_choices("Inherit", Some("scx_bpfland"), &machine)
+                .into_iter()
+                .map(|choice| choice.label),
+        );
+        labels.extend(
+            mode_choices("Inherit", "scx_lavd", Some(ScxMode::LowLatency), &machine)
+                .0
+                .into_iter()
+                .map(|choice| choice.label),
+        );
+        for chosen in [None, Some("p-cores"), Some("2-5")] {
+            labels.extend(
+                cores_choices("Inherit", chosen, &machine)
+                    .into_iter()
+                    .map(|choice| choice.label),
+            );
+        }
+        for label in &labels {
+            assert!(
+                label.chars().count() <= LONGEST_CHOICE,
+                "{label:?} is {} characters",
+                label.chars().count()
+            );
+        }
+    }
+
+    #[test]
+    fn an_own_list_that_is_none_keeps_the_profile_from_being_saved() {
+        let mut draft = Draft::new(Kind::Game, 3);
+        draft.profile.key = Some("doom.exe".into());
+        draft.profile.pin_cores = Some("0-7,x".into());
+        let remarks = draft.remarks(&list());
+        let cores = remarks.iter().find(|r| r.input == Input::Cores).unwrap();
+        assert!(cores.blocks);
+        assert_eq!(
+            cores.message,
+            "Pin to cores: Not a CPU list; write it as 0-7,16-23"
+        );
+        assert!(!draft.complete(&list()));
+        for fine in ["0-7,16-23", "cache", "keep"] {
+            draft.profile.pin_cores = Some(fine.into());
+            assert!(draft.complete(&list()), "{fine}");
+        }
     }
 }

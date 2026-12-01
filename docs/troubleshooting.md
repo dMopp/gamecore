@@ -202,7 +202,7 @@ in `/etc/gamecore/config.toml` keep applying meanwhile.
 **What you see:** the Profiles page says "Cannot tell" next to "Known non-games (wine
 template)".
 
-**Why:** the window decides by the regex profiles: a profile whose name, pattern, target and
+**Why:** the window decides by the regex profiles (`[[regex]]`): a profile whose name, pattern, target and
 `ignore` are those of a profile of the template comes from the template. A daemon that knows
 the templates marks such profiles itself; otherwise the window compares them with the template
 it was built with. It cannot tell only when it has no list of profiles to compare.
@@ -228,7 +228,7 @@ profile.
 gamecore scan                      # every game candidate and Windows program, and the profile that decided
 ```
 
-Take it out with a game profile that says it is no game – in the window ("New" under Game
+Take it out with a game profile (`[games."KEY"]`) that says it is no game – in the window ("New" under Game
 profiles, "Not a game"), or in the configuration:
 
 ```

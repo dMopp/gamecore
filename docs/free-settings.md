@@ -5,6 +5,32 @@ Some values are worth changing while a game runs and have no setting of their ow
 can name them directly: files below `/sys` in a table `sysfs`, sysctls in a table `sysctl`,
 each with the value it is to have while the game runs.
 
+> **How to set it up**
+>
+> 1. **Try the value by hand first**, for example
+>    `echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled`; GameCore does not
+>    know what a free setting does (*No safety net* below).
+> 2. **Name it in the configuration,** in the general profile (`[default]`) for every game or
+>    in one game's profile (`[games."KEY"]`), as in the example below.
+>
+>    Where to write it depends on how GameCore was installed:
+>
+>    - **Packages (Arch, Fedora, Debian) and built from source:** edit `/etc/gamecore/config.toml`
+>      as root, for example `sudo nano /etc/gamecore/config.toml`. The packages keep the file
+>      across updates.
+>    - **NixOS:** in the configuration of the system, for example
+>      `services.gamecore.settings.default.sysctl."vm.compaction_proactiveness" = 0;`
+>      – the module writes `/etc/gamecore/config.toml` from it.
+>
+> 3. **Reload.** With a package or from source: `sudo gamecore check` (it lists the free
+>    settings and notes those that do not fit the machine), then `sudo systemctl reload
+>    gamecore`. On NixOS `sudo nixos-rebuild switch` checks the file and reloads the daemon.
+> 4. **Check it in the window.** In the editor of every profile each file and sysctl named in
+>    the configuration has a row in the group *Free settings*, with the choices *Inherit* (in
+>    the general profile *Built-in default*: not set), *Leave alone*, and the values the file
+>    gives it somewhere. The window cannot add a new file, sysctl or value
+>    ([Where each setting is set](settings.md)).
+
 ```toml
 [default.sysfs]
 "/sys/kernel/mm/transparent_hugepage/enabled" = "madvise"
@@ -88,7 +114,8 @@ services.gamecore.settings.default = {
   `services.gamecore.settings`) decides. A profile made in the window, through the socket
   (`profiles.set`, `profiles.import`) or kept in the daemon's own file may choose for each free
   setting of the declarative file: inherit it, `"keep"`, or one of the values the declarative
-  file gives that very setting somewhere – in `[default]`, a regex or a game profile. A setting
+  file gives that very setting somewhere – in the general profile (`[default]`), a regex profile (`[[regex]]`) or a
+  game profile (`[games."KEY"]`). A setting
   it does not name, or another value, is refused; whoever may change profiles there could
   otherwise have the daemon write any file below `/sys` and `/proc/sys` as root, or any value
   into one. A profile in the daemon's own file that holds something else – written by hand, or

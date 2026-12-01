@@ -161,6 +161,10 @@ with subtest("The example unit for systems without the NixOS module says the sam
     example = service_lines("/etc/gc-example.service")
     assert module == example, f"only in the module: {sorted(module - example)}, only in the example: {sorted(example - module)}"
     assert len(module) > 30, module
+    # and both put back what a daemon that is gone left changed, before the status goes
+    for file in ["/etc/systemd/system/gamecore.service", "/etc/gc-example.service"]:
+        posts = re.findall(r"^ExecStopPost=(.*)$", machine.succeed(f"cat {file}"), re.M)
+        assert len(posts) == 2 and posts[0].endswith("/gamecore restore-leftovers"), (file, posts)
 
 with subtest("Reload: the running daemon loads a changed configuration"):
     machine.succeed(r"gc-game gc-one 'C:\Game\One.exe'")

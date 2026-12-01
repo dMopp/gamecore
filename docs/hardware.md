@@ -510,7 +510,7 @@ is only enabled "on hybrid processors without SMT"
 (`Documentation/admin-guide/pm/intel_pstate.rst`).
 
 GameCore detects and shows the core types; their only use is `pin_cores = "p-cores"`, a strict
-limit a game profile can ask for. Nothing changes on its own: the kernel already prefers the
+limit a game profile (`[games."KEY"]`) can ask for. Nothing changes on its own: the kernel already prefers the
 performance cores (`intel_pstate.rst`, "Hybrid Processors with SMT"), and without Intel
 hardware the benefit of pinning could not be tested.
 
