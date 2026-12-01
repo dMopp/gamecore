@@ -190,7 +190,30 @@ impl PowerProfileKnob {
     }
 
     fn busctl(&self, args: &[&str]) -> Result<String, String> {
-        busctl(&self.command, args)
+        ask_bus(&self.command, args, "power-profiles-daemon")
+    }
+}
+
+/// How many seconds busctl waits for a service GameCore asks on the system bus.
+const BUS_TIMEOUT: u32 = 5;
+
+/// [`busctl`] for a service that answers at once (power-profiles-daemon, scx_loader): busctl
+/// waits `BUS_TIMEOUT` and not its own 25 seconds, in which the daemon would do nothing else,
+/// and a call that gets no answer is sent once more. Such a service is often idle and started
+/// through the bus by the call, and that call is now and then lost (scx_loader: about one in
+/// 40 in the system test); the second reaches the service it started. Every call that goes
+/// through here may be sent twice: a property is read again, and setting the value that is
+/// there changes nothing. `who`: the service, for the debug line.
+fn ask_bus(command: &[String], args: &[&str], who: &str) -> Result<String, String> {
+    let timeout = format!("--timeout={BUS_TIMEOUT}");
+    let mut all = vec![timeout.as_str()];
+    all.extend_from_slice(args);
+    match busctl(command, &all) {
+        Err(reason) if reason.contains("timed out") => {
+            log::debug(|| format!("{who}: {reason}; asking once more"));
+            busctl(command, &all)
+        }
+        answer => answer,
     }
 }
 
@@ -488,11 +511,15 @@ impl ScxKnob {
     /// A method of scx_loader, or of the properties interface (`interface`). The arguments
     /// come after `--`: a scheduler's own arguments begin with a dash, and busctl would take
     /// them for options of its own.
+    ///
+    /// Through [`ask_bus`]: a few seconds, and once more without an answer. Every call may be
+    /// sent twice: a property is read again, and a switch to the scheduler that already runs,
+    /// or a stop with none running, changes nothing.
     fn call(&self, interface: &str, method: &str, args: &[&str]) -> Result<String, String> {
         let (name, path, _) = SCX_LOADER;
         let mut all = vec!["--json=short", "--", "call", name, path, interface, method];
         all.extend_from_slice(args);
-        busctl(&self.command, &all)
+        ask_bus(&self.command, &all, "scx_loader")
     }
 
     /// Everything scx_loader says about itself, in one call.
@@ -2195,9 +2222,59 @@ mod tests {
         assert_eq!(value(&dir, "mode"), "balanced");
     }
 
-    /// A stand-in for busctl: a shell script that gets the same arguments. `$1` is the verb.
+    /// A stand-in for busctl: a shell script that gets the same arguments, without the
+    /// timeout every call has first. `$1` is the verb.
     fn fake_bus(script: &str) -> PowerProfileKnob {
-        PowerProfileKnob::with_command(&["/bin/sh", "-c", script, "busctl"])
+        let script = format!(
+            r#"case "$1" in --timeout=*) shift ;; esac
+            {script}"#
+        );
+        PowerProfileKnob::with_command(&["/bin/sh", "-c", &script, "busctl"])
+    }
+
+    #[test]
+    fn power_profiles_daemon_is_given_a_few_seconds_and_asked_once_more_without_an_answer() {
+        let dir = TempDir::new("ppd-lost");
+        let calls = dir.path().join("calls");
+        let lose = dir.path().join("lose");
+        let options = dir.path().join("options");
+        // no answer while `lose` holds a number above 0, which goes down by one per call
+        let script = format!(
+            r#"echo "$1" >> '{options}'; shift
+            echo "$1" >> '{calls}'
+            lose=$(cat '{lose}' 2>/dev/null || echo 0)
+            if [ "$lose" -gt 0 ]; then
+              echo $((lose - 1)) > '{lose}'
+              echo "Call failed: Connection timed out" >&2; exit 1
+            fi
+            case "$1" in
+              get-property) echo 's "balanced"' ;;
+              set-property) : ;;
+            esac"#,
+            options = options.display(),
+            calls = calls.display(),
+            lose = lose.display(),
+        );
+        let mut knob = PowerProfileKnob::with_command(&["/bin/sh", "-c", &script, "busctl"]);
+        let lines = |path: &Path| fs::read_to_string(path).unwrap_or_default().lines().count();
+        assert_eq!(knob.read().as_deref(), Some("balanced"));
+        // busctl waits 5 seconds, not its own 25
+        let options = fs::read_to_string(&options).unwrap();
+        assert_eq!(options.lines().next(), Some("--timeout=5"));
+        // the call that wakes it gets no answer: asked once more
+        fs::write(&calls, "").unwrap();
+        fs::write(&lose, "1").unwrap();
+        assert_eq!(knob.read().as_deref(), Some("balanced"));
+        assert_eq!(lines(&calls), 2);
+        fs::write(&lose, "1").unwrap();
+        knob.write("performance").unwrap();
+        // twice no answer: the error says so
+        fs::write(&lose, "2").unwrap();
+        let error = knob.write("performance").unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "power-profiles-daemon: Call failed: Connection timed out"
+        );
     }
 
     #[test]
@@ -2479,9 +2556,12 @@ mod tests {
     /// A stand-in for scx_loader behind busctl, with its state in `dir`: the file `current`
     /// holds the scheduler ("unknown" for none), `mode` its number, `args` one argument per
     /// line, `modes-<scheduler>` the answer to `SchedulerModes` where it differs (all five for
-    /// scx_lavd, auto for the others). Every call is appended to `calls`, one line each. The first two arguments are
-    /// `--json=short` and `--`; after them come verb, bus name, path, interface, method,
-    /// signature and the arguments of the method.
+    /// scx_lavd, auto for the others). Every call is appended to `calls`, one line each, and
+    /// busctl's own options before it to `options`. As long as the file `lose` holds a number
+    /// above 0 a call gets no answer, as when the call that wakes scx_loader is lost, and the
+    /// number goes down by one. The first three arguments are `--timeout=…`, `--json=short`
+    /// and `--`; after them come verb, bus name, path, interface, method, signature and the
+    /// arguments of the method.
     fn fake_scx(dir: &TempDir) -> ScxKnob {
         let sys = dir.path().join("sys");
         fs::create_dir_all(sys.join("kernel/sched_ext")).unwrap();
@@ -2490,8 +2570,14 @@ mod tests {
         fs::write(dir.path().join("args"), "").unwrap();
         let script = format!(
             r#"cd '{}' || exit 9
-            shift 2
+            echo "$1 $2 $3" >> options
+            shift 3
             echo "$*" >> calls
+            lose=$(cat lose 2>/dev/null || echo 0)
+            if [ "$lose" -gt 0 ]; then
+              echo $((lose - 1)) > lose
+              echo "Call failed: Connection timed out" >&2; exit 1
+            fi
             case "$5" in
               GetAll)
                 printf '{{"type":"a{{sv}}","data":[{{"CurrentScheduler":{{"type":"s","data":"%s"}},"SchedulerMode":{{"type":"u","data":%s}},"CurrentSchedulerArgs":{{"type":"as","data":[' "$(cat current)" "$(cat mode)"
@@ -2536,6 +2622,37 @@ mod tests {
                     .to_string()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_call_to_scx_loader_that_gets_no_answer_is_sent_once_more() {
+        let dir = TempDir::new("scx-lost");
+        let mut knob = fake_scx(&dir);
+        // busctl waits a few seconds, not its own 25: the daemon does nothing meanwhile
+        knob.read();
+        let options = fs::read_to_string(dir.path().join("options")).unwrap();
+        assert_eq!(options.lines().next(), Some("--timeout=5 --json=short --"));
+        // the call that wakes scx_loader is lost now and then (seen in about one of 40):
+        // asked again, it answers
+        fs::write(dir.path().join("calls"), "").unwrap();
+        fs::write(dir.path().join("lose"), "1").unwrap();
+        assert_eq!(knob.read().as_deref(), Some("none"));
+        assert_eq!(calls(&dir).len(), 2, "{:?}", calls(&dir));
+        knob.write("scx_lavd/gaming").unwrap();
+        fs::write(dir.path().join("lose"), "1").unwrap();
+        knob.write("none").unwrap();
+        assert_eq!(knob.read().as_deref(), Some("none"));
+        // no answer twice: that is what is said
+        fs::write(dir.path().join("lose"), "2").unwrap();
+        assert_eq!(
+            knob.loader().unwrap_err(),
+            ScxMissing::Loader("Call failed: Connection timed out".to_string())
+        );
+        // any other failure is not asked again
+        fs::write(dir.path().join("calls"), "").unwrap();
+        assert!(knob.write("scx_lavd/turbo").is_err());
+        assert!(knob.call(SCX_LOADER.2, "Nonsense", &[]).is_err());
+        assert_eq!(calls(&dir).len(), 1);
     }
 
     #[test]

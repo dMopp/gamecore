@@ -140,6 +140,20 @@ with subtest("Offered: hardware names the schedulers scx_loader lists"):
     listing = result("bob", "profiles.list")
     assert listing["builtin"]["scx_scheduler"] == "keep" and listing["builtin"]["scx_mode"] == "auto", listing
 
+with subtest("Waking: the call that starts an idle scx_loader through the bus is answered"):
+    # That call is lost now and then (about one in 40 with busctl alone); GameCore asks again
+    # after a few seconds instead of waiting 25 and calling scx_loader missing.
+    for attempt in range(40):
+        machine.succeed("systemctl stop scx_loader.service")
+        begin = time.monotonic()
+        woken = json.loads(machine.succeed("gamecore hardware --json"))["settings"]["sched_ext"]
+        took = time.monotonic() - begin
+        assert woken["state"] == "applicable", f"attempt {attempt}: {woken}"
+        if took > 2:
+            machine.log(f"attempt {attempt}: asked again, {took:.1f} s")
+    # the daemon is not bothered: it still answers
+    assert result("bob", "hardware")["settings"]["sched_ext"]["state"] == "applicable"
+
 with subtest("Each: started for its game, put back the way it was afterwards"):
     # none before: the scheduler is stopped again at the end
     start_game("lavd")

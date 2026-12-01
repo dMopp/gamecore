@@ -16,10 +16,19 @@ What a profile can do while its game runs:
 | [`cpu_weight`](docs/priorities.md) | Has systemd set the CPU weight of the unit the game runs in (`CPUWeight=`, 1 … 10000) – for a Steam game Steam's unit, with all its games | the unit's value before |
 | [`pin_cores`](docs/priorities.md) | In a game's own profile only, off unless set: restricts the game to some cores – `"cache"` (the cores with the larger L3 cache), `"p-cores"` (Intel hybrid) or a list such as `"0-7,16-23"`. Unlike `x3d_mode`, which only ranks the cores, a strict limit | each thread's cores before |
 | [`sysfs`, `sysctl`](docs/free-settings.md) | Writes the files below `/sys` and the sysctls the configuration names, with the value given for the game | the value before the game, unless something else changed it meanwhile |
+| [`units`](docs/quiet.md#a-quieter-background) | Pauses the systemd units the configuration names, such as a file system scrub: `"frozen"` (systemd's freezer; they go on where they were) or `"stopped"` | running again – thawed or started – when the last game that wants it ends, unless you changed the unit by hand meanwhile |
+| [`inhibit_idle`](docs/quiet.md#no-screen-blanking-while-playing) | `true`: holds logind's idle inhibitor, so that the screen does not blank or lock during a game played with a gamepad – where the session's idle service honours it | released when the last game that wants it ends |
 | [`start` / `stop`](docs/service.md#where-start-and-stop-commands-run) | Runs a shell command when the game starts and ends, as the user who plays, outside the GameCore service | – |
 
 A setting a machine does not have (no X3D CPU, no power-profiles-daemon, no scx_loader) is
-skipped, and so is one that would change nothing there.
+skipped, and so is one that would change nothing there. A profile can also say that a program
+is no game (`ignore = true`), and what Steam itself calls a tool or an application – Wallpaper
+Engine, Lossless Scaling, SteamVR – does not count as a game
+([How games are recognised](docs/games.md#steam-apps-that-are-no-games)).
+
+Whether a setting helps a game on your machine, `gamecore measure` finds out: it switches the
+setting back and forth while you play and compares the frame times MangoHud logs
+([Measuring a setting](docs/measuring.md)).
 
 It is for people who play on Linux and want such settings per game instead of per launch
 option – above all on an AMD X3D processor with two CCDs, where the right mode differs from
@@ -71,7 +80,7 @@ binary cache for NixOS and what each package sets up are in
 
 ```nix
 inputs.gamecore = {
-  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.1.0-beta.2.tar.gz";
+  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.1.0-beta.3.tar.gz";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 
@@ -86,23 +95,23 @@ services.gamecore = {
 **Arch-based** (CachyOS, Garuda, EndeavourOS):
 
 ```bash
-sudo pacman -U https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore-0.1.0beta.2-1-x86_64.pkg.tar.zst https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore-ui-0.1.0beta.2-1-x86_64.pkg.tar.zst
+sudo pacman -U https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore-0.1.0beta.3-1-x86_64.pkg.tar.zst https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore-ui-0.1.0beta.3-1-x86_64.pkg.tar.zst
 sudo systemctl enable --now gamecore
 ```
 
 **Fedora-based** (Fedora, Nobara; Bazzite: [layered](docs/installation.md#fedora-based-fedora-nobara-bazzite)):
 
 ```bash
-sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore-0.1.0.beta.2-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore-ui-0.1.0.beta.2-1.fc45.x86_64.rpm
+sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore-0.1.0.beta.3-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore-ui-0.1.0.beta.3-1.fc45.x86_64.rpm
 sudo systemctl enable --now gamecore
 ```
 
 **Debian-based** (Debian 13, Ubuntu 24.04 or newer, PikaOS); the package starts the service:
 
 ```bash
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore_0.1.0.beta.2-1_amd64.deb
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.2/gamecore-ui_0.1.0.beta.2-1_amd64.deb
-sudo apt install ./gamecore_0.1.0.beta.2-1_amd64.deb ./gamecore-ui_0.1.0.beta.2-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore_0.1.0.beta.3-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0-beta.3/gamecore-ui_0.1.0.beta.3-1_amd64.deb
+sudo apt install ./gamecore_0.1.0.beta.3-1_amd64.deb ./gamecore-ui_0.1.0.beta.3-1_amd64.deb
 ```
 
 **From source**, on any distribution with systemd: `cargo build --release` here and in
@@ -150,8 +159,9 @@ power_profile = "balanced"
 ## The window
 
 `gamecore-ui` shows the games that are running and what every setting is at that moment, edits
-the profiles, and says what fits the processor and what else could be set up for games.
-Everyone can look; changing a profile is for root and the administrators' group
+the profiles, and says what fits the processor and what else could be set up for games. Its
+Benchmark page (<kbd>Alt</kbd>+<kbd>5</kbd>) sets up MangoHud's log and runs a measurement for a
+running game. Everyone can look; changing a profile is for root and the administrators' group
 ([docs/window.md](docs/window.md), with pictures).
 
 ## Documentation

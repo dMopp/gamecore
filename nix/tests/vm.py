@@ -181,7 +181,10 @@ def start_game(form: str, value: str, user: str = "alice") -> tuple[str, int]:
     unit = f"gc-game-{game_number}.service"
     machine.succeed(f"gc-start-game {unit} {user} {form} '{value}'")
     pid = int(machine.succeed(f"systemctl show -p MainPID --value {unit}").strip())
-    expected = f"reaper SteamLaunch AppId={value} " if form == "steam" else value
+    expected = {
+        "steam": f"reaper SteamLaunch AppId={value} ",
+        "steam-install": f"reaper SteamLaunch AppId={value} Install=1 ",
+    }.get(form, value)
     wait_for(
         f"sham game {unit} has the expected command line ({expected})",
         lambda: expected in machine.execute(f"tr '\\0' ' ' < /proc/{pid}/cmdline")[1],
@@ -531,6 +534,34 @@ def steam_tool(s: Scenario) -> None:
         wait_restored()
     finally:
         machine.succeed("rm -rf /home/alice/.local/share/Steam/appcache")
+
+@scenario("c4", "Steam's install scripts (reaper with Install=1) are no game; the game started meanwhile is", "docs/games.md: Steam")
+def steam_install_scripts(s: Scenario) -> None:
+    cursor = journal_cursor()
+    # 777 has no entry and gets the default profile: as a game it would change the knobs
+    scripts, _ = start_game("steam-install", "777")
+    s.check(scan_line("games", "777") == "", f"'gamecore scan' lists the install scripts as a game: {scan()}")
+    # the exception 4242 starts afterwards: once it is in the status, the service has polled
+    # since then and has seen the install scripts while doing so
+    witness, _ = start_game("steam", "4242")
+    wait_for("witness '4242' is listed in 'gamecore status'", lambda: "4242" in (games() or {}))
+    time.sleep(1.5)
+    s.check("777" not in (games() or {}), f"status lists the install scripts: {games()}")
+    s.check(knobs() == BASE, f"knobs changed: {knobs()} instead of {BASE}")
+    s.check(traces("start", "777") == [], "a start command ran for the install scripts")
+    s.check(
+        not [line for line in journal_since(cursor) if "game started: Steam app 777" in line],
+        "the journal names the install scripts as a game",
+    )
+    # Steam starts the game while the scripts still run: the game is the game, by its reaper
+    game, pid = start_game("steam", "777")
+    wait_for("game '777' is listed in 'gamecore status'", lambda: "777" in (games() or {}))
+    pids = (games() or {})["777"]["pids"]
+    s.check(pids == [pid], f"the game has the PIDs {pids}, not {pid}")
+    end_game(scripts)
+    end_game(game)
+    end_game(witness)
+    wait_restored()
 
 # --- Restart of the service while a game is running ---------------------------------------------
 

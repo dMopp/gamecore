@@ -81,7 +81,7 @@ One `[[regex]]` table per profile; the order of the tables in the file matters (
 | `target` | What the pattern is matched against: `"name"`, the program name, or `"cmdline"`, the whole command line | `"name"` |
 | `priority` | If several regex profiles match a program, the highest priority wins; on a tie the profile that comes first in the file | `0` |
 | `ignore` | `true`: programs this profile wins for are not games | `false` |
-| `x3d_mode`, `disable_split_lock`, `power_profile`, `scx_scheduler`, `scx_mode`, `sysfs`, `sysctl`, `start`, `stop` | The settings, as in `[default]` | inherited |
+| `x3d_mode`, `disable_split_lock`, `power_profile`, `scx_scheduler`, `scx_mode`, `nice`, `io_priority`, `cpu_weight`, `inhibit_idle`, `sysfs`, `sysctl`, `units`, `start`, `stop` | The settings, as in `[default]` (`pin_cores` is for game profiles only) | inherited |
 
 - **Only one regex profile applies to a program** – the winner. Regex profiles are not laid
   over each other.

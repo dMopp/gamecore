@@ -5,13 +5,14 @@
 //! asked through the worker; this side only awaits answers.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::Duration;
 
 use adw::prelude::*;
 use gamecore_ui::backend::Worker;
 use gamecore_ui::config::X3dMode;
+use gamecore_ui::config::{Effective, Layer};
 use gamecore_ui::config::{ScxMode, Target, SCX_KEEP};
 use gamecore_ui::edit::{
     cores_choices, io_choices, mode_choices, mode_note, nice_choices, power_choices,
@@ -22,7 +23,7 @@ use gamecore_ui::model::State;
 use gamecore_ui::protocol::{
     CallError, Checked, Hello, Kind, PowerForm, ProcessList, ProfileList, RegexTest,
 };
-use gamecore_ui::view::{Field, Machine, PIN_NOTE};
+use gamecore_ui::view::{inherited_text, tidy, Field, Group, Machine, FIELDS, PIN_NOTE};
 use gtk::glib;
 use serde_json::{json, Value};
 
@@ -55,7 +56,8 @@ struct Editor {
     key: Option<adw::EntryRow>,
     /// The box around the pattern's text, marked when the pattern is wrong.
     pattern: Option<gtk::Widget>,
-    settings: adw::PreferencesGroup,
+    /// The groups of settings; hidden for a profile that says its programs are no games.
+    settings: Vec<adw::PreferencesGroup>,
     outcome: adw::PreferencesGroup,
     outcome_rows: RefCell<Vec<adw::ActionRow>>,
     matches: adw::PreferencesGroup,
@@ -152,21 +154,73 @@ fn pattern_input(text: Option<&str>) -> (gtk::ListBoxRow, gtk::ScrolledWindow, g
 }
 
 /// A setting with a fixed set of values, the first of which is "say nothing".
-fn choice_row(field: Field, choices: &[&str], selected: u32, support: &Machine) -> adw::ComboRow {
+/// `inherited`: what the first choice ("Inherit", "Built-in default") comes to, said below the
+/// row while it is chosen.
+fn choice_row(
+    field: Field,
+    choices: &[&str],
+    selected: u32,
+    support: &Machine,
+    inherited: Option<String>,
+) -> adw::ComboRow {
     let row = adw::ComboRow::builder()
         .title(field.title())
         .model(&gtk::StringList::new(choices))
         .selected(selected)
         .build();
-    if let Some((note, reason, usable)) = support_note(field, support) {
-        // the reason in full is on the Hardware page; here it would squeeze the choice
-        row.set_subtitle(note);
-        row.set_tooltip_text(Some(&reason));
+    let machine = support_note(field, support).map(|(note, _, _)| note);
+    let refresh = move |row: &adw::ComboRow| {
+        let inherits = inherited.as_deref().filter(|_| row.selected() == 0);
+        row.set_subtitle(&with_notes(field, &[machine, inherits]));
+    };
+    refresh(&row);
+    row.connect_selected_notify(refresh);
+    // more about the setting, and why the machine has it or not, in the tooltip
+    let reason = support_note(field, support).map(|(_, reason, _)| tidy(&reason));
+    let tooltip: Vec<String> = field
+        .details()
+        .map(str::to_string)
+        .into_iter()
+        .chain(reason)
+        .collect();
+    if !tooltip.is_empty() {
+        row.set_tooltip_text(Some(&tooltip.join("\n")));
+    }
+    if let Some((_, _, usable)) = support_note(field, support) {
         // a setting the machine lacks is not offered; one without effect stays editable,
         // because one configuration serves several machines
         row.set_sensitive(usable || selected != 0);
     }
     row
+}
+
+/// The subtitle of a setting's row: what it does, and below it what is to be said about the
+/// choice (empty: nothing).
+fn with_note(field: Field, note: &str) -> String {
+    with_notes(field, &[Some(note)])
+}
+
+/// The subtitle of a setting's row with several remarks, each on a line of its own.
+fn with_notes(field: Field, notes: &[Option<&str>]) -> String {
+    std::iter::once(field.summary().to_string())
+        .chain(
+            notes
+                .iter()
+                .flatten()
+                .filter(|note| !note.is_empty())
+                .map(|note| tidy(note)),
+        )
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What an inherited value is, and from where: "Built-in default: Leave alone", "Inherited
+/// from the general profile: Cache".
+fn inherited_from(value: &str, origin: &Origin) -> String {
+    match origin {
+        Origin::Builtin => format!("Built-in default: {value}"),
+        origin => format!("Inherited from the {origin}: {value}"),
+    }
 }
 
 fn switch_choice(value: Option<bool>) -> u32 {
@@ -192,12 +246,29 @@ pub fn open(
     list: ProfileList,
     support: &Machine,
     hello: &Hello,
+    below: Option<Vec<(Origin, Layer)>>,
 ) {
     let kind = draft.profile.kind;
     let inherit = if kind == Kind::General {
         "Built-in default"
     } else {
         "Inherit"
+    };
+    // What the profile gets where it says nothing, if that is known: the choice says it, so
+    // that an inherited value is told apart from the same value set here.
+    let inherited: Option<Effective> = below.as_ref().map(|below| {
+        let layers: Vec<(Origin, &Layer)> = below
+            .iter()
+            .map(|(origin, layer)| (origin.clone(), layer))
+            .collect();
+        gamecore_ui::config::resolve(&layers)
+    });
+    // the first choice of every row says only "Inherit": what it comes to is said below it
+    let inherited_line = |field: Field| -> Option<String> {
+        inherited.as_ref().map(|inherited| {
+            let (value, origin) = inherited_text(field, inherited);
+            inherited_from(&value, &origin)
+        })
     };
 
     let save = gtk::Button::builder()
@@ -238,6 +309,22 @@ pub fn open(
             }
         })
         .build();
+    let groups: BTreeMap<Group, adw::PreferencesGroup> = Group::ALL
+        .into_iter()
+        .map(|group| {
+            (
+                group,
+                adw::PreferencesGroup::builder()
+                    .title(group.title())
+                    .build(),
+            )
+        })
+        .collect();
+    // the rows of the settings, put into their groups in the order of FIELDS once all are made
+    let mut placed: Vec<(usize, Group, gtk::Widget)> = Vec::new();
+    let at = |field: Field, sub: usize| {
+        FIELDS.iter().position(|other| *other == field).unwrap_or(0) * 4 + sub
+    };
     let matches = adw::PreferencesGroup::builder()
         .title("Matches right now")
         .visible(kind == Kind::Regex)
@@ -282,7 +369,9 @@ pub fn open(
         pattern: pattern
             .as_ref()
             .map(|(_, frame, _)| frame.clone().upcast::<gtk::Widget>()),
-        settings: settings.clone(),
+        settings: std::iter::once(settings.clone())
+            .chain(groups.values().cloned())
+            .collect(),
         outcome: outcome.clone(),
         outcome_rows: RefCell::default(),
         matches: matches.clone(),
@@ -403,9 +492,10 @@ pub fn open(
         identity.add(&ignore);
     }
 
+    let x3d_inherit = inherit.to_string();
     let x3d = choice_row(
         Field::X3dMode,
-        &[inherit, "Cache", "Frequency", "Leave alone"],
+        &[x3d_inherit.as_str(), "Cache", "Frequency", "Leave alone"],
         match profile.x3d_mode {
             None => 0,
             Some(X3dMode::Cache) => 1,
@@ -413,6 +503,7 @@ pub fn open(
             Some(X3dMode::Keep) => 3,
         },
         support,
+        inherited_line(Field::X3dMode),
     );
     let row = x3d.clone();
     let apply = change(
@@ -427,13 +518,15 @@ pub fn open(
         }),
     );
     x3d.connect_selected_notify(move |_| apply());
-    settings.add(&x3d);
+    placed.push((at(Field::X3dMode, 0), Group::Processor, x3d.upcast()));
 
+    let split_inherit = inherit.to_string();
     let split_lock = choice_row(
         Field::DisableSplitLock,
-        &[inherit, "Off", "Leave alone"],
+        &[split_inherit.as_str(), "Off", "Leave alone"],
         switch_choice(profile.disable_split_lock),
         support,
+        inherited_line(Field::DisableSplitLock),
     );
     let row = split_lock.clone();
     let apply = change(
@@ -441,15 +534,21 @@ pub fn open(
         Box::new(move |draft| draft.profile.disable_split_lock = choice_switch(row.selected())),
     );
     split_lock.connect_selected_notify(move |_| apply());
-    settings.add(&split_lock);
+    placed.push((
+        at(Field::DisableSplitLock, 0),
+        Group::Processor,
+        split_lock.upcast(),
+    ));
 
     // a daemon from before the idle inhibitor does not know its key: no row for it
     if editor.list.knows_idle() {
+        let idle_inherit = inherit.to_string();
         let idle = choice_row(
             Field::InhibitIdle,
-            &[inherit, "Keep the screen on", "Leave alone"],
+            &[idle_inherit.as_str(), "Keep the screen on", "Leave alone"],
             switch_choice(profile.inhibit_idle),
             support,
+            inherited_line(Field::InhibitIdle),
         );
         let row = idle.clone();
         let apply = change(
@@ -457,7 +556,7 @@ pub fn open(
             Box::new(move |draft| draft.profile.inhibit_idle = choice_switch(row.selected())),
         );
         idle.connect_selected_notify(move |_| apply());
-        settings.add(&idle);
+        placed.push((at(Field::InhibitIdle, 0), Group::Quiet, idle.upcast()));
     }
 
     let form = editor.list.power_form();
@@ -471,20 +570,29 @@ pub fn open(
             .position(|choice| choice.value == profile.power_profile)
             .unwrap_or(0) as u32,
         support,
+        inherited_line(Field::PowerProfile),
     );
-    if power.subtitle().is_none_or(|subtitle| subtitle.is_empty()) {
-        // what the hardware detection says comes first; otherwise say what this row is about
+    if support_note(Field::PowerProfile, support).is_none() {
+        // what the hardware detection says comes first; otherwise what there is to the choice
+        let line = inherited_line(Field::PowerProfile);
         let note = move |row: &adw::ComboRow, choices: &[gamecore_ui::edit::PowerChoice]| {
+            let inherits = line.as_deref().filter(|_| row.selected() == 0);
             let missing = choices
                 .get(row.selected() as usize)
                 .is_some_and(|choice| choice.missing);
-            row.set_subtitle(if missing {
-                "This machine does not offer the chosen profile"
-            } else if form == PowerForm::Switch {
-                "Balanced and Power saver need a newer GameCore daemon"
-            } else {
-                ""
-            });
+            row.set_subtitle(&with_notes(
+                Field::PowerProfile,
+                &[
+                    Some(if missing {
+                        "This machine does not offer the chosen profile"
+                    } else if form == PowerForm::Switch {
+                        "Balanced and Power saver need a newer GameCore daemon"
+                    } else {
+                        ""
+                    }),
+                    inherits,
+                ],
+            ));
         };
         note(&power, &choices);
         let choices = choices.clone();
@@ -500,7 +608,7 @@ pub fn open(
         }),
     );
     power.connect_selected_notify(move |_| apply());
-    settings.add(&power);
+    placed.push((at(Field::PowerProfile, 0), Group::Power, power.upcast()));
 
     // a daemon from before the sched_ext scheduler does not know its keys: no rows for it
     if editor.list.knows_scx() {
@@ -529,6 +637,7 @@ pub fn open(
                 .position(|choice| choice.value == profile.scx_scheduler)
                 .unwrap_or(0) as u32,
             support,
+            inherited_line(Field::ScxScheduler),
         );
         // the mode [default] or the built-in value gives, where the profile says nothing
         let inherited = if kind == Kind::General {
@@ -550,8 +659,13 @@ pub fn open(
                     .unwrap_or_else(|| below.clone())
             }
         };
-        let (choices, open) =
-            mode_choices(inherit, &ends_with(&scheduler), profile.scx_mode, support);
+        let mode_inherit = inherit.to_string();
+        let (choices, open) = mode_choices(
+            &mode_inherit,
+            &ends_with(&scheduler),
+            profile.scx_mode,
+            support,
+        );
         let labels: Vec<&str> = choices.iter().map(|choice| choice.label.as_str()).collect();
         let mode = choice_row(
             Field::ScxMode,
@@ -561,13 +675,12 @@ pub fn open(
                 .position(|choice| choice.value == profile.scx_mode)
                 .unwrap_or(0) as u32,
             support,
+            inherited_line(Field::ScxMode),
         );
         // the modes of the scheduler chosen: the list changes with it
         let modes = Rc::new(RefCell::new(choices));
         // what the hardware detection says comes first; otherwise say what the choice means here
-        let own_notes = scheduler
-            .subtitle()
-            .is_none_or(|subtitle| subtitle.is_empty());
+        let own_notes = support_note(Field::ScxScheduler, support).is_none();
         if own_notes {
             mode.set_sensitive(open);
             let note = {
@@ -575,20 +688,38 @@ pub fn open(
                 let modes = modes.clone();
                 let support = support.clone();
                 let ends_with = ends_with.clone();
+                let (scheduler_line, mode_line) = (
+                    inherited_line(Field::ScxScheduler),
+                    inherited_line(Field::ScxMode),
+                );
                 Rc::new(move |scheduler: &adw::ComboRow, mode: &adw::ComboRow| {
                     let chosen = schedulers.get(scheduler.selected() as usize);
-                    scheduler.set_subtitle(if chosen.is_some_and(|choice| choice.missing) {
-                        "scx_loader does not offer the chosen scheduler here"
-                    } else {
-                        ""
-                    });
+                    scheduler.set_subtitle(&with_notes(
+                        Field::ScxScheduler,
+                        &[
+                            Some(if chosen.is_some_and(|choice| choice.missing) {
+                                "scx_loader does not offer the chosen scheduler here"
+                            } else {
+                                ""
+                            }),
+                            scheduler_line
+                                .as_deref()
+                                .filter(|_| scheduler.selected() == 0),
+                        ],
+                    ));
                     let value = modes
                         .borrow()
                         .get(mode.selected() as usize)
                         .and_then(|choice| choice.value);
                     let text = mode_note(&ends_with(scheduler), value, inherited, &support)
                         .unwrap_or_default();
-                    mode.set_subtitle(&text);
+                    mode.set_subtitle(&with_notes(
+                        Field::ScxMode,
+                        &[
+                            Some(&text),
+                            mode_line.as_deref().filter(|_| mode.selected() == 0),
+                        ],
+                    ));
                 })
             };
             note(&scheduler, &mode);
@@ -601,7 +732,8 @@ pub fn open(
                         .borrow()
                         .get(other.selected() as usize)
                         .and_then(|choice| choice.value);
-                    let (choices, open) = mode_choices(inherit, &ends_with(row), value, &support);
+                    let (choices, open) =
+                        mode_choices(&mode_inherit, &ends_with(row), value, &support);
                     let labels: Vec<&str> =
                         choices.iter().map(|choice| choice.label.as_str()).collect();
                     let model = gtk::StringList::new(&labels);
@@ -630,7 +762,11 @@ pub fn open(
             }),
         );
         scheduler.connect_selected_notify(move |_| apply());
-        settings.add(&scheduler);
+        placed.push((
+            at(Field::ScxScheduler, 0),
+            Group::Scheduler,
+            scheduler.upcast(),
+        ));
         let row = mode.clone();
         let apply = change(
             &editor,
@@ -642,7 +778,7 @@ pub fn open(
             }),
         );
         mode.connect_selected_notify(move |_| apply());
-        settings.add(&mode);
+        placed.push((at(Field::ScxMode, 0), Group::Scheduler, mode.upcast()));
     }
 
     // a daemon from before the priorities and cores does not know their keys: no rows for them
@@ -657,12 +793,8 @@ pub fn open(
                 .position(|(_, value)| *value == profile.nice)
                 .unwrap_or(0) as u32,
             support,
+            inherited_line(Field::Nice),
         );
-        if nice.subtitle().is_none_or(|subtitle| subtitle.is_empty()) {
-            nice.set_subtitle(
-                "Of the game's threads and what it starts; lower is a higher priority",
-            );
-        }
         let row = nice.clone();
         let apply = change(
             &editor,
@@ -671,7 +803,7 @@ pub fn open(
             }),
         );
         nice.connect_selected_notify(move |_| apply());
-        settings.add(&nice);
+        placed.push((at(Field::Nice, 0), Group::Priorities, nice.upcast()));
 
         if editor.list.knows_weight() {
             let weights = weight_choices(inherit, profile.cpu_weight);
@@ -684,12 +816,8 @@ pub fn open(
                     .position(|(_, value)| *value == profile.cpu_weight)
                     .unwrap_or(0) as u32,
                 support,
+                inherited_line(Field::CpuWeight),
             );
-            if weight.subtitle().is_none_or(|subtitle| subtitle.is_empty()) {
-                weight.set_subtitle(
-                    "Set on the systemd unit the game runs in - for a Steam game Steam's, with all its games",
-                );
-            }
             let row = weight.clone();
             let apply = change(
                 &editor,
@@ -699,7 +827,7 @@ pub fn open(
                 }),
             );
             weight.connect_selected_notify(move |_| apply());
-            settings.add(&weight);
+            placed.push((at(Field::CpuWeight, 0), Group::Priorities, weight.upcast()));
         }
 
         let ios = io_choices(inherit, profile.io_priority.as_deref());
@@ -711,12 +839,8 @@ pub fn open(
                 .position(|(_, value)| *value == profile.io_priority)
                 .unwrap_or(0) as u32,
             support,
+            inherited_line(Field::IoPriority),
         );
-        if io.subtitle().is_none_or(|subtitle| subtitle.is_empty()) {
-            io.set_subtitle(
-                "Level 0 is the highest; realtime can hold up every other program's disk access",
-            );
-        }
         let row = io.clone();
         let apply = change(
             &editor,
@@ -727,7 +851,7 @@ pub fn open(
             }),
         );
         io.connect_selected_notify(move |_| apply());
-        settings.add(&io);
+        placed.push((at(Field::IoPriority, 0), Group::Priorities, io.upcast()));
 
         // pinning is for one game at a time: the daemon refuses it in [default] and regex
         // profiles (docs/priorities.md, "per game only")
@@ -744,7 +868,13 @@ pub fn open(
                             }))
                 })
                 .unwrap_or(0);
-            let cores = choice_row(Field::PinCores, &labels, chosen as u32, support);
+            let cores = choice_row(
+                Field::PinCores,
+                &labels,
+                chosen as u32,
+                support,
+                inherited_line(Field::PinCores),
+            );
             let list = adw::EntryRow::builder()
                 .title("CPUs, as in 0-7,16-23")
                 .text(
@@ -758,20 +888,27 @@ pub fn open(
                 .build();
             let note = {
                 let choices = choices.clone();
+                let line = inherited_line(Field::PinCores);
                 move |row: &adw::ComboRow| {
                     let choice = choices.get(row.selected() as usize);
-                    row.set_subtitle(match choice {
-                        Some(choice) if choice.missing => {
-                            "This machine does not have the chosen cores; the game is not pinned here"
-                        }
-                        Some(choice) if choice.value.as_deref().is_some_and(|v| v != "keep") => {
-                            PIN_NOTE
-                        }
-                        _ => "Off unless set: only after a measurement showed a gain over the X3D cache mode",
-                    });
+                    let inherits = line.as_deref().filter(|_| row.selected() == 0);
+                    row.set_subtitle(&with_notes(
+                        Field::PinCores,
+                        &[Some(match choice {
+                            Some(choice) if choice.missing => {
+                                "This machine does not have the chosen cores; the game is not pinned here"
+                            }
+                            Some(choice)
+                                if choice.value.as_deref().is_some_and(|v| v != "keep") =>
+                            {
+                                PIN_NOTE
+                            }
+                            _ => "Off unless a measurement showed a gain",
+                        }), inherits],
+                    ));
                 }
             };
-            if cores.subtitle().is_none_or(|subtitle| subtitle.is_empty()) {
+            if support_note(Field::PinCores, support).is_none() {
                 note(&cores);
                 cores.connect_selected_notify(note);
             }
@@ -793,21 +930,37 @@ pub fn open(
             let on_list = apply.clone();
             cores.connect_selected_notify(move |_| apply());
             list.connect_changed(move |_| on_list());
-            settings.add(&cores);
-            settings.add(&list);
+            placed.push((at(Field::PinCores, 0), Group::Priorities, cores.upcast()));
+            placed.push((at(Field::PinCores, 1), Group::Priorities, list.upcast()));
+        } else {
+            // said, not left out: the row is where it would be in a game profile
+            let cores = adw::ActionRow::builder()
+                .title(Field::PinCores.title())
+                .subtitle(with_note(
+                    Field::PinCores,
+                    "Only in a game profile: pinning is for one game at a time",
+                ))
+                .sensitive(false)
+                .build();
+            placed.push((at(Field::PinCores, 0), Group::Priorities, cores.upcast()));
         }
     }
 
     for (field, value) in [(Field::Start, &profile.start), (Field::Stop, &profile.stop)] {
         // Off: the command is inherited. On with an empty line: no command, whatever the
         // profiles below say.
+        // switched off, the command is inherited: say which, where it is known
+        let off_note = inherited_line(field);
+        let subtitle = {
+            let off_note = off_note.clone();
+            move |on: bool| match (&off_note, on) {
+                (Some(note), false) => with_note(field, note),
+                _ => field.summary().to_string(),
+            }
+        };
         let command = adw::ExpanderRow::builder()
             .title(field.title())
-            .subtitle(if field == Field::Start {
-                "Shell command when the game starts, run as the playing user"
-            } else {
-                "Shell command when the game ends, run as the playing user"
-            })
+            .subtitle(subtitle(value.is_some()))
             .show_enable_switch(true)
             .enable_expansion(value.is_some())
             .expanded(value.is_some())
@@ -831,9 +984,12 @@ pub fn open(
             }),
         ));
         let on_switch = apply.clone();
-        command.connect_enable_expansion_notify(move |_| on_switch());
+        command.connect_enable_expansion_notify(move |row| {
+            row.set_subtitle(&subtitle(row.enables_expansion()));
+            on_switch()
+        });
         line.connect_changed(move |_| apply());
-        settings.add(&command);
+        placed.push((at(field, 0), Group::Commands, command.upcast()));
     }
     // free settings: a choice among what the declarative file offers, nothing else
     for (name, info) in &editor.list.free {
@@ -848,6 +1004,11 @@ pub fn open(
         } else {
             inherit
         };
+        // what the first choice comes to, said below the row while it is chosen
+        let inherits = inherited
+            .as_ref()
+            .and_then(|inherited| inherited.free.get(name))
+            .map(|decided| inherited_from(&decided.value, &decided.origin));
         let (labels, selected) =
             gamecore_ui::free::choices(info, unset, current.map(String::as_str));
         let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
@@ -858,19 +1019,29 @@ pub fn open(
             .subtitle_lines(4)
             .build();
         // what the service cannot use here is said before anyone chooses it
-        let subtitle: Vec<String> = [info.unavailable_text(), info.short()]
+        let about: Vec<String> = [info.unavailable_text(), info.short()]
             .into_iter()
             .flatten()
             .collect();
-        if !subtitle.is_empty() {
-            row.set_subtitle(&subtitle.join("\n"));
-        }
+        let refresh = move |row: &adw::ComboRow| {
+            let mut lines = about.clone();
+            lines.extend(inherits.clone().filter(|_| row.selected() == 0));
+            row.set_subtitle(&tidy(&lines.join("\n")));
+        };
+        refresh(&row);
+        row.connect_selected_notify(refresh);
         if let Some(summary) = info.summary() {
             row.set_tooltip_text(Some(&summary));
         }
         if let Some(link) = info.link() {
             row.add_suffix(&crate::window::link_icon(link));
         }
+        // the units to pause belong to the quiet ones, the other free settings to their own
+        let group = if info.kind == "units" {
+            Group::Quiet
+        } else {
+            Group::Free
+        };
         let (combo, info, name) = (row.clone(), info.clone(), name.clone());
         let apply = change(
             &editor,
@@ -883,7 +1054,35 @@ pub fn open(
             }),
         );
         row.connect_selected_notify(move |_| apply());
-        settings.add(&row);
+        placed.push((FIELDS.len() * 4 + placed.len(), group, row.upcast()));
+    }
+    // a list with nothing in it is said, not left out
+    let named = |units: bool| {
+        editor
+            .list
+            .free
+            .values()
+            .any(|info| (info.kind == "units") == units)
+    };
+    if !named(true) {
+        let row = adw::ActionRow::builder()
+            .title("No units to pause")
+            .subtitle("The configuration names none; they are named in [default.units] of the declarative file")
+            .sensitive(false)
+            .build();
+        placed.push((usize::MAX - 1, Group::Quiet, row.upcast()));
+    }
+    if !named(false) {
+        let row = adw::ActionRow::builder()
+            .title("No free settings")
+            .subtitle("The configuration names none; they are named in [default.sysfs] or [default.sysctl] of the declarative file")
+            .sensitive(false)
+            .build();
+        placed.push((usize::MAX, Group::Free, row.upcast()));
+    }
+    placed.sort_by_key(|(order, _, _)| *order);
+    for (_, group, widget) in &placed {
+        groups[group].add(widget);
     }
 
     page.add(&identity);
@@ -894,6 +1093,9 @@ pub fn open(
     }
     page.add(&matches);
     page.add(&settings);
+    for group in groups.values() {
+        page.add(group);
+    }
     page.add(&outcome);
     identity.set_visible(kind != Kind::General);
 
@@ -986,8 +1188,10 @@ impl Editor {
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
         *self.verdict.borrow_mut() = Verdict::Pending;
-        self.settings
-            .set_visible(!self.draft.borrow().profile.ignored());
+        let shown = !self.draft.borrow().profile.ignored();
+        for group in &self.settings {
+            group.set_visible(shown);
+        }
         self.render();
         glib::timeout_add_local_once(
             SETTLE,

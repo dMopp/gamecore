@@ -2,6 +2,7 @@
 #
 #   offered      `gamecore hardware` and the socket name the profiles power-profiles-daemon
 #                offers, read from the real daemon
+#   waking       power-profiles-daemon stopped and started by GameCore's call, 40 times
 #   each         each of the three profiles is set for its game and put back afterwards;
 #                "keep" changes nothing; `performance = true` is still read
 #   several      with several games at once the strongest profile wins

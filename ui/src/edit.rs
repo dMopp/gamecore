@@ -512,6 +512,39 @@ pub fn cores_choices(inherit: &str, current: Option<&str>, machine: &Machine) ->
     choices
 }
 
+/// The profiles a draft lies over, weakest first, as far as they are known: what its fields
+/// come to where it says nothing. [default] lies over GameCore's built-in values only, a regex
+/// profile over [default], a game profile over [default] and the regex profile that matches the
+/// game. None for a game profile whose regex profile is not known (a key nobody asked the
+/// daemon about yet): what it inherits is not shown then rather than guessed.
+pub fn layers_below(
+    draft: &Draft,
+    list: &ProfileList,
+    effective: &std::collections::BTreeMap<String, crate::protocol::Effective>,
+) -> Option<Vec<(Origin, crate::config::Layer)>> {
+    let general = || {
+        list.in_effect(&Origin::General)
+            .map(|general| (Origin::General, general.layer()))
+    };
+    match draft.profile.kind {
+        Kind::General => Some(Vec::new()),
+        Kind::Regex => Some(general().into_iter().collect()),
+        Kind::Game => {
+            let key = draft.reference();
+            let Origin::Game { key } = key else {
+                return None;
+            };
+            let known = effective.get(&key)?;
+            let regex = known.regex.as_ref().and_then(|name| {
+                let reference = Origin::Regex { name: name.clone() };
+                list.in_effect(&reference)
+                    .map(|profile| (reference, profile.layer()))
+            });
+            Some(general().into_iter().chain(regex).collect())
+        }
+    }
+}
+
 /// One choice of the row that sets the power profile.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PowerChoice {
@@ -1435,5 +1468,31 @@ mod tests {
         assert_eq!(list.value.as_deref(), Some("2-5"));
         // nothing known about the machine: the named choices are offered
         assert_eq!(cores_choices("Inherit", None, &Machine::default()).len(), 5);
+    }
+
+    #[test]
+    fn a_draft_inherits_from_the_profiles_below_it_where_they_are_known() {
+        let list = list();
+        let none = std::collections::BTreeMap::new();
+        // [default] over the built-in values, a regex profile over [default]
+        assert_eq!(
+            layers_below(&Draft::new(Kind::General, 3), &list, &none),
+            Some(vec![])
+        );
+        let below = layers_below(&Draft::new(Kind::Regex, 3), &list, &none).unwrap();
+        assert_eq!(below.len(), 1);
+        assert_eq!(below[0].0, Origin::General);
+        // a game: [default] and the regex profile the daemon says matches it
+        let mut draft = Draft::new(Kind::Game, 3);
+        draft.profile.key = Some("WoW.exe".into());
+        assert_eq!(layers_below(&draft, &list, &none), None, "not asked yet");
+        let effective: crate::protocol::Effective = serde_json::from_value(json!({
+            "key": "wow.exe", "regex": "wine-games", "profile": {}, "why": {"layers": [], "fields": {}}
+        }))
+        .unwrap();
+        let known = [("wow.exe".to_string(), effective)].into();
+        let below = layers_below(&draft, &list, &known).unwrap();
+        let origins: Vec<&Origin> = below.iter().map(|(origin, _)| origin).collect();
+        assert_eq!(origins, [&Origin::General, &regex("wine-games")]);
     }
 }

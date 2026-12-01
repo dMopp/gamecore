@@ -305,6 +305,38 @@ pub fn open(app: &adw::Application, source: Source, trace: bool) {
     ));
     window.add_action(&page);
 
+    // Open a profile in the editor by its reference: "general", "regex:NAME" or "game:KEY" -
+    // for scripts, the pictures of the window and its tests; the buttons do the same.
+    let edit = gio::SimpleAction::new("edit", Some(glib::VariantTy::STRING));
+    edit.connect_activate(glib::clone!(
+        #[weak]
+        ui,
+        move |_, reference| {
+            let Some(reference) = reference.and_then(|reference| reference.str()) else {
+                return;
+            };
+            let reference = match reference.split_once(':') {
+                None if reference == "general" => gamecore_ui::model::Origin::General,
+                Some(("regex", name)) => gamecore_ui::model::Origin::Regex { name: name.into() },
+                Some(("game", key)) => gamecore_ui::model::Origin::Game { key: key.into() },
+                _ => return,
+            };
+            let source = ui.snapshot.borrow().as_ref().and_then(|snapshot| {
+                let list = snapshot.profiles.as_ref().ok()?;
+                list.in_effect(&reference).map(|profile| profile.source)
+            });
+            match source {
+                Some(source) => ui.edit(&ProfileRef {
+                    reference,
+                    source,
+                    overrides: false,
+                }),
+                None => ui.toast("There is no such profile."),
+            }
+        }
+    ));
+    window.add_action(&edit);
+
     let actions: [(&str, WindowAction); 4] = [
         ("new-game", |ui| ui.create(Kind::Game)),
         ("new-regex", |ui| ui.create(Kind::Regex)),
@@ -674,10 +706,11 @@ impl Ui {
             row.set_subtitle_lines(1);
             let link = gtk::Button::builder()
                 .icon_name("adw-external-link-symbolic")
-                .tooltip_text(url.as_str())
+                .tooltip_text(format!("Read more: {url}"))
                 .valign(gtk::Align::Center)
                 .css_classes(["flat"])
                 .build();
+            name_icon_button(&link, "Read more");
             let url = url.clone();
             link.connect_clicked(glib::clone!(
                 #[weak(rename_to = ui)]
@@ -1106,10 +1139,11 @@ impl Ui {
                 .build();
             let copy = gtk::Button::builder()
                 .icon_name("edit-copy-symbolic")
-                .tooltip_text("Copy the command")
+                .tooltip_text("Copy to the clipboard")
                 .valign(gtk::Align::Center)
                 .css_classes(["flat"])
                 .build();
+            name_icon_button(&copy, "Copy to the clipboard");
             let (line, toasts) = (command.line.clone(), self.shared.toasts.clone());
             copy.connect_clicked(move |button| {
                 button.clipboard().set_text(&line);
@@ -1168,6 +1202,12 @@ impl Ui {
             return;
         };
         self.stack.set_visible_child_name("profiles");
+        // what the profile would inherit, from what the daemon said about its game
+        let below = self
+            .snapshot
+            .borrow()
+            .as_ref()
+            .and_then(|snapshot| edit::layers_below(&draft, &list, &snapshot.effective));
         editor::open(
             &self.window,
             self.shared.clone(),
@@ -1175,6 +1215,7 @@ impl Ui {
             list,
             &support,
             &hello,
+            below,
         );
     }
 
@@ -1271,7 +1312,7 @@ impl Ui {
         let dialog = adw::AlertDialog::new(
             Some("Export profiles"),
             Some(
-                "Your own profiles, or everything that is in effect - your profiles together \
+                "Your own profiles, or everything that is in effect \u{2013} your profiles together \
                  with the declarative ones they do not replace?",
             ),
         );
@@ -1536,9 +1577,14 @@ fn button_row(buttons: &gtk::Box) -> gtk::ListBoxRow {
 fn plain_row(title: &str, subtitle: &str) -> adw::ActionRow {
     adw::ActionRow::builder()
         .title(title)
-        .subtitle(subtitle)
+        .subtitle(view::tidy(subtitle))
         .use_markup(false)
         .build()
+}
+
+/// Give a button that shows only an icon the name a screen reader says, besides its tooltip.
+pub fn name_icon_button(button: &impl IsA<gtk::Accessible>, name: &str) {
+    button.update_property(&[gtk::accessible::Property::Label(name)]);
 }
 
 /// The row that stands in for a list with nothing in it.
@@ -1578,18 +1624,24 @@ fn row_widget(row: &Row) -> adw::ActionRow {
     if let Some(help) = row.help {
         widget.add_suffix(&help_icon(help, "What this means, and what to do"));
     }
+    if let Some(tooltip) = &row.tooltip {
+        widget.set_tooltip_text(Some(tooltip));
+    }
     widget
 }
 
 /// A small icon that opens a page of documentation in the browser.
 pub fn link_icon(link: &str) -> gtk::LinkButton {
-    gtk::LinkButton::builder()
+    let button = gtk::LinkButton::builder()
         .uri(link)
-        .icon_name("web-browser-symbolic")
+        // the arrow out of a box that marks a link to a page outside the program
+        .icon_name("adw-external-link-symbolic")
         .tooltip_text(format!("Read more: {link}"))
         .valign(gtk::Align::Center)
         .css_classes(["flat"])
-        .build()
+        .build();
+    name_icon_button(&button, "Read more");
+    button
 }
 
 /// "Troubleshooting": opens the section of the troubleshooting page about something, in the
@@ -1606,13 +1658,15 @@ fn help_button(section: &str) -> gtk::LinkButton {
 
 /// The same as a small icon, for a row that is not about a problem as such.
 fn help_icon(section: &str, tooltip: &str) -> gtk::LinkButton {
-    gtk::LinkButton::builder()
+    let button = gtk::LinkButton::builder()
         .uri(view::troubleshooting(section))
         .icon_name("help-about-symbolic")
         .tooltip_text(tooltip)
         .valign(gtk::Align::Center)
         .css_classes(["flat"])
-        .build()
+        .build();
+    name_icon_button(&button, tooltip);
+    button
 }
 
 fn pill_widget(pill: &Pill) -> gtk::Label {

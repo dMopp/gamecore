@@ -3,6 +3,8 @@
 #
 #   offered      `gamecore hardware` and the socket name the schedulers scx_loader lists, and
 #                per scheduler the modes it has arguments of its own for
+#   waking       the call that starts an idle scx_loader through the bus is now and then lost;
+#                GameCore asks again and gets the answer
 #   each         a scheduler is started for its game and stopped after it when none ran before;
 #                one that ran before comes back with its mode, or with its own arguments;
 #                "none" stops a running one for the game; "keep" changes nothing

@@ -213,10 +213,11 @@ impl Ui {
     fn copy_button(&self, line: &str) -> gtk::Button {
         let copy = gtk::Button::builder()
             .icon_name("edit-copy-symbolic")
-            .tooltip_text("Copy it")
+            .tooltip_text("Copy to the clipboard")
             .valign(gtk::Align::Center)
             .css_classes(["flat"])
             .build();
+        crate::window::name_icon_button(&copy, "Copy to the clipboard");
         let (line, toasts) = (line.to_string(), self.shared.toasts.clone());
         copy.connect_clicked(move |button| {
             button.clipboard().set_text(&line);

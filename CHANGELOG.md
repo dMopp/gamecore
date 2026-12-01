@@ -10,6 +10,43 @@ change behaviour, the configuration format (`version` in the file) and the socke
 
 Pull requests add their entry here.
 
+## [0.1.0-beta.3] - 2026-12-01
+
+Fixes: a game's profile no longer switches on while Steam runs the game's install scripts, and
+GameCore no longer waits 25 seconds for scx_loader or power-profiles-daemon when they are
+started on demand. The window shows the settings of a profile the same way everywhere.
+
+### Changed
+
+- **The window, made consistent.** The settings of a profile stand in the same groups and order
+  everywhere – processor, power, scheduler, priorities and cores, quiet while playing,
+  commands, free settings: in the editor, on the Profiles page, in "Settings right now" and on
+  the Hardware page, under the same names ("Screen blanking", not "Idle inhibitor"). In the
+  editor every row says in a few words what it does, and what "Inherit" comes to and from
+  where ("Inherited from the general profile: Cache"), so an inherited value is told apart
+  from the same value set here. A setting only a game profile can have and an empty list of
+  units or free settings are said, not left out. Remarks of the hardware detection are one
+  line; the reason in full is in the tooltip and on the Hardware page. Subtitles use a dash
+  where a dash belongs and end without a full stop; buttons that show only an icon have a
+  tooltip and a name for screen readers.
+
+### Fixed
+
+- **Updating a game in Steam switched its profile on for a few seconds.** After an update, and
+  before the first start, Steam runs the game's install scripts below a reaper of their own,
+  `reaper SteamLaunch AppId=<id> Install=1 -- …`, which GameCore took for the game. Such a
+  reaper is no game now, and nothing below it is; the game itself counts as before, also
+  while the scripts still run.
+- **sched_ext: the call that wakes scx_loader.** scx_loader is usually started through the bus
+  by the first call, and that call now and then got no answer (about one in 40). GameCore then
+  waited busctl's 25 seconds, doing nothing else, and took scx_loader for missing: at start-up
+  the setting showed as not applicable, at a game's start the scheduler was not set. Calls to
+  scx_loader now wait 5 seconds and are sent once more when unanswered. This was also why the
+  system test `sched-ext` failed now and then.
+- Calls to power-profiles-daemon wait 5 seconds too and are sent once more when unanswered.
+  It lost none of 80 calls that started it through the bus, but one that hung kept GameCore
+  from scanning and from answering the window for 25 seconds.
+
 ## [0.1.0-beta.2] - 2026-11-30
 
 Second beta. The A/B measurement, held back from 0.1.0-beta.1, is in: from the command line and
@@ -341,7 +378,8 @@ Ryzen 9 9950X3D; the README says what was tested where.
 - **NixOS module and flake** (`services.gamecore`), a plain unit file for other distributions
   (`data/gamecore.service`), and packages for Arch-, Fedora- and Debian-based systems.
 
-[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.1.0-beta.2...HEAD
+[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.1.0-beta.3...HEAD
+[0.1.0-beta.3]: https://github.com/dMopp/gamecore/compare/v0.1.0-beta.2...v0.1.0-beta.3
 [0.1.0-beta.2]: https://github.com/dMopp/gamecore/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/dMopp/gamecore/compare/v0.1.0-alpha.2...v0.1.0-beta.1
 [0.1.0-alpha.2]: https://github.com/dMopp/gamecore/compare/v0.1.0-alpha.1...v0.1.0-alpha.2

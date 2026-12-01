@@ -119,6 +119,19 @@ with subtest("Offered: hardware names the profiles of power-profiles-daemon"):
     assert 'power_profile = "performance"' in result("bob", "profiles.export", {"source": "config"})["text"]
     assert profile() == "balanced"
 
+with subtest("Waking: the call that starts a stopped power-profiles-daemon through the bus"):
+    # GameCore gives it a few seconds and asks once more without an answer (as scx_loader,
+    # whose waking call is lost now and then; power-profiles-daemon lost none of 80)
+    for attempt in range(40):
+        machine.succeed("systemctl stop power-profiles-daemon.service")
+        begin = time.monotonic()
+        woken = json.loads(machine.succeed("gamecore hardware --json"))["settings"]["power_profile"]
+        took = time.monotonic() - begin
+        assert woken["state"] == "applicable" and woken.get("values") == ALL, f"attempt {attempt}: {woken}"
+        if took > 2:
+            machine.log(f"attempt {attempt}: asked again, {took:.1f} s")
+    assert profile() == "balanced"
+
 with subtest("Each profile is set for its game and put back afterwards"):
     # (game, profile before the game, profile during the game); legacy.exe says performance = true
     for game, before, expected in [

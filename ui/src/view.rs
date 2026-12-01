@@ -57,6 +57,8 @@ pub struct Row {
     pub help: Option<&'static str>,
     /// A page to read more on (the kernel documentation of a free setting).
     pub link: Option<String>,
+    /// More than the row says: the reason behind a remark, in full.
+    pub tooltip: Option<String>,
 }
 
 impl Row {
@@ -229,20 +231,58 @@ pub enum Field {
     Stop,
 }
 
+/// In the order every page and the editor show them, group by group.
 pub const FIELDS: [Field; 12] = [
     Field::X3dMode,
     Field::DisableSplitLock,
     Field::PowerProfile,
     Field::ScxScheduler,
     Field::ScxMode,
-    Field::InhibitIdle,
     Field::Nice,
-    Field::CpuWeight,
     Field::IoPriority,
+    Field::CpuWeight,
     Field::PinCores,
+    Field::InhibitIdle,
     Field::Start,
     Field::Stop,
 ];
+
+/// The groups the settings of a profile are shown in, in this order. The free settings come
+/// last, in a group of their own; the units to pause belong to "Quiet while playing".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Group {
+    Processor,
+    Power,
+    Scheduler,
+    Priorities,
+    Quiet,
+    Commands,
+    Free,
+}
+
+impl Group {
+    pub const ALL: [Group; 7] = [
+        Group::Processor,
+        Group::Power,
+        Group::Scheduler,
+        Group::Priorities,
+        Group::Quiet,
+        Group::Commands,
+        Group::Free,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Group::Processor => "Processor",
+            Group::Power => "Power",
+            Group::Scheduler => "Scheduler",
+            Group::Priorities => "Priorities and cores",
+            Group::Quiet => "Quiet while playing",
+            Group::Commands => "Commands",
+            Group::Free => "Free settings",
+        }
+    }
+}
 
 impl Field {
     /// The key in a profile.
@@ -282,6 +322,77 @@ impl Field {
 
     fn is_command(self) -> bool {
         matches!(self, Field::Start | Field::Stop)
+    }
+
+    pub fn group(self) -> Group {
+        match self {
+            Field::X3dMode | Field::DisableSplitLock => Group::Processor,
+            Field::PowerProfile => Group::Power,
+            Field::ScxScheduler | Field::ScxMode => Group::Scheduler,
+            Field::Nice | Field::IoPriority | Field::CpuWeight | Field::PinCores => {
+                Group::Priorities
+            }
+            Field::InhibitIdle => Group::Quiet,
+            Field::Start | Field::Stop => Group::Commands,
+        }
+    }
+
+    /// What the setting does, in a few words for the row that edits it.
+    pub fn summary(self) -> &'static str {
+        match self {
+            Field::X3dMode => "Which cores the system prefers",
+            Field::DisableSplitLock => "The kernel\u{2019}s brake on split locks",
+            Field::PowerProfile => "The profile of power-profiles-daemon",
+            Field::ScxScheduler => "A scheduler that scx_loader starts",
+            Field::ScxMode => "The mode scx_loader starts it in",
+            Field::Nice => "Of the game\u{2019}s threads; lower is higher",
+            Field::IoPriority => "Of the game\u{2019}s disk access",
+            Field::CpuWeight => "Of the systemd unit the game runs in",
+            Field::PinCores => "The cores the game\u{2019}s threads may use",
+            Field::InhibitIdle => "No blanking or locking while playing",
+            Field::Start => "Shell command as the playing user",
+            Field::Stop => "Shell command as the playing user",
+        }
+    }
+
+    /// What there is more to say about the setting, for the tooltip of its row.
+    pub fn details(self) -> Option<&'static str> {
+        Some(match self {
+            Field::X3dMode => {
+                "Cache: the cores with the large L3 cache; frequency: the fast ones. Only on \
+                 X3D processors with two CCDs"
+            }
+            Field::DisableSplitLock => {
+                "Off: the kernel no longer slows down a program that takes split locks, as some \
+                 games do"
+            }
+            Field::Nice => {
+                "The nice value of every thread of the game and of what it starts, from -20 \
+                 (highest) to 19; each thread gets its own value back afterwards"
+            }
+            Field::IoPriority => {
+                "Level 0 is the highest; realtime can hold up every other program\u{2019}s disk \
+                 access. Only bfq and mq-deadline honour it"
+            }
+            Field::CpuWeight => {
+                "CPUWeight= of the unit the game runs in \u{2013} for a Steam game Steam\u{2019}s, \
+                 with all its games"
+            }
+            Field::PinCores => {
+                "Off unless set: only after a measurement showed a gain over the X3D cache mode"
+            }
+            Field::InhibitIdle => {
+                "For games played with a gamepad: GameCore holds logind\u{2019}s idle inhibitor"
+            }
+            Field::Start => "Runs when the game starts",
+            Field::Stop => "Runs when the game ends",
+            Field::PowerProfile | Field::ScxScheduler | Field::ScxMode => return None,
+        })
+    }
+
+    /// Only a game profile can set it (the daemon refuses it in [default] and regex profiles).
+    pub fn per_game_only(self) -> bool {
+        self == Field::PinCores
     }
 
     /// What the layer sets for this field, in words; None: it says nothing.
@@ -464,7 +575,8 @@ pub fn setting_title(name: &str) -> String {
         "split_lock_mitigate" => "Split-lock mitigation".to_string(),
         "power_profile" => "Power profile".to_string(),
         "sched_ext" => "sched_ext scheduler".to_string(),
-        "idle_inhibitor" => "Idle inhibitor".to_string(),
+        // what the inhibitor is for, as the profiles call it
+        "idle_inhibitor" => Field::InhibitIdle.title().to_string(),
         "units" => "Pausing systemd units".to_string(),
         "nice" => "CPU priority (nice)".to_string(),
         "cpu_weight" => "CPU weight of its unit".to_string(),
@@ -538,8 +650,8 @@ fn state_text(name: &str, value: &str) -> String {
         ("power_profile", "power-saver") => "Power saver".to_string(),
         ("x3d_mode" | "power_profile", word) => capitalized(word),
         ("sched_ext", value) => sched_ext_text(value),
-        ("idle_inhibitor", "on") => "Held: no screen blanking".to_string(),
-        ("idle_inhibitor", "off") => "Not held".to_string(),
+        ("idle_inhibitor", "on") => "Screen kept on".to_string(),
+        ("idle_inhibitor", "off") => "Blanking allowed".to_string(),
         (unit, state) if config::is_unit(unit) => capitalized(state),
         (_, other) => other.to_string(),
     }
@@ -877,22 +989,19 @@ fn mark_support(row: &mut Row, field: Field, value: Option<Shown>, machine: &Mac
         (State::NoEffect, true) => {
             row.pill = pill("Forced", Tone::Warning);
             row.help = Some(help::SETTING);
+            // the reason in full is in the tooltip and on the Hardware page
             append(
                 &mut row.subtitle,
-                &format!(
-                    "No effect on this machine, written anyway (force_settings): {}",
-                    support.explain()
-                ),
+                "No effect on this machine, written anyway (force_settings)",
             );
+            row.tooltip = Some(capitalized(&support.explain()));
         }
         (State::NoEffect, false) => {
             row.pill = pill("No effect here", Tone::Neutral);
             row.help = Some(help::SETTING);
             row.dimmed = true;
-            append(
-                &mut row.subtitle,
-                &format!("Not written: {}", support.explain()),
-            );
+            append(&mut row.subtitle, "Not written: no effect on this machine");
+            row.tooltip = Some(capitalized(&support.explain()));
         }
         (State::NotApplicable, _) => {
             row.pill = pill("Not available here", Tone::Neutral);
@@ -900,8 +1009,9 @@ fn mark_support(row: &mut Row, field: Field, value: Option<Shown>, machine: &Mac
             row.dimmed = true;
             append(
                 &mut row.subtitle,
-                &format!("Not written: {}", support.explain()),
+                "Not written: not available on this machine",
             );
+            row.tooltip = Some(capitalized(&support.explain()));
         }
     }
 }
@@ -913,7 +1023,58 @@ fn append(text: &mut String, more: &str) {
     text.push_str(more);
 }
 
+/// A line below the title of a row, written the same way everywhere: a dash between two
+/// thoughts is "–", not "-", and no line ends with a full stop. The text comes from the window,
+/// from the daemon and from the configuration's descriptions alike.
+pub fn tidy(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let line = line.replace(" - ", " \u{2013} ");
+            let line = line.trim_end();
+            match line.strip_suffix('.') {
+                Some(rest) if !rest.ends_with('.') => rest.to_string(),
+                _ => line.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn tidy_rows(rows: &mut [Row]) {
+    for row in rows {
+        row.subtitle = tidy(&row.subtitle);
+    }
+}
+
+fn tidy_cards(cards: &mut [Card]) {
+    for card in cards {
+        card.subtitle = tidy(&card.subtitle);
+        tidy_rows(&mut card.rows);
+    }
+}
+
 pub fn pages(snapshot: &Snapshot, now: u64) -> Pages {
+    let mut pages = untidy_pages(snapshot, now);
+    tidy_rows(&mut pages.overview.settings);
+    tidy_cards(&mut pages.overview.games);
+    if let Some(matches) = pages
+        .overview
+        .template
+        .as_mut()
+        .and_then(|note| note.matches.as_mut())
+    {
+        tidy_rows(matches);
+    }
+    tidy_rows(&mut pages.profiles.general);
+    tidy_cards(&mut pages.profiles.regex);
+    tidy_cards(&mut pages.profiles.games);
+    tidy_rows(&mut pages.profiles.options);
+    tidy_rows(&mut pages.hardware.processor);
+    tidy_rows(&mut pages.hardware.settings);
+    pages
+}
+
+fn untidy_pages(snapshot: &Snapshot, now: u64) -> Pages {
     let support = machine(snapshot);
     let list = snapshot.profiles.as_ref().ok();
     let problem = problem(&snapshot.daemon);
@@ -1139,12 +1300,44 @@ fn overview(
             .iter()
             .map(|game| game_card(game, list, support, editing, now))
             .collect(),
-        settings: status
-            .settings
-            .iter()
-            .map(|(name, setting)| setting_row(name, setting, support))
-            .collect(),
+        settings: {
+            let mut settings: Vec<(&String, &SettingStatus)> = status.settings.iter().collect();
+            settings.sort_by_key(|(name, _)| setting_order(name));
+            settings
+                .into_iter()
+                .map(|(name, setting)| setting_row(name, setting, support))
+                .collect()
+        },
     }
+}
+
+/// Where a setting the daemon reports stands among the others: in the order of the profiles'
+/// fields, the units with the quiet ones, the free settings last.
+fn setting_order(name: &str) -> (usize, String) {
+    let field = match name {
+        "x3d_mode" => Some(Field::X3dMode),
+        "split_lock_mitigate" => Some(Field::DisableSplitLock),
+        "power_profile" => Some(Field::PowerProfile),
+        "sched_ext" => Some(Field::ScxScheduler),
+        "nice" => Some(Field::Nice),
+        "io_priority" => Some(Field::IoPriority),
+        "cpu_weight" => Some(Field::CpuWeight),
+        "pin_cores" => Some(Field::PinCores),
+        "idle_inhibitor" => Some(Field::InhibitIdle),
+        _ => None,
+    };
+    let place = match field {
+        Some(field) => FIELDS.iter().position(|other| *other == field).unwrap_or(0),
+        None if name == "units" || config::is_unit(name) => {
+            FIELDS
+                .iter()
+                .position(|f| *f == Field::InhibitIdle)
+                .unwrap_or(0)
+                + 1
+        }
+        None => FIELDS.len() + 1,
+    };
+    (place, name.to_string())
 }
 
 fn notice(gamemode: &GameMode, now: u64) -> Notice {
@@ -1500,10 +1693,7 @@ fn setting_row(name: &str, setting: &SettingStatus, support_of: &Machine) -> Row
         if support.forced {
             append(
                 &mut row.subtitle,
-                &format!(
-                    "No effect on this machine, written anyway (force_settings): {}",
-                    support.explain()
-                ),
+                "No effect on this machine, written anyway (force_settings)",
             );
         } else {
             row.dimmed = setting.set.is_none();
@@ -1511,9 +1701,10 @@ fn setting_row(name: &str, setting: &SettingStatus, support_of: &Machine) -> Row
             row.help = Some(help::SETTING);
             append(
                 &mut row.subtitle,
-                &format!("GameCore leaves it alone: {}.", support.explain()),
+                "GameCore leaves it alone: no effect on this machine",
             );
         }
+        row.tooltip = Some(capitalized(&support.explain()));
     }
     if free {
         if let Some(why) = free_unavailable(name, support_of) {
@@ -1630,9 +1821,11 @@ fn hardware_page(hardware: &Result<Hardware, String>) -> HardwarePage {
         ));
     }
 
-    let settings = hardware
-        .settings
-        .iter()
+    // in the order of the profiles' fields, as everywhere
+    let mut sorted: Vec<_> = hardware.settings.iter().collect();
+    sorted.sort_by_key(|(name, _)| setting_order(name));
+    let settings = sorted
+        .into_iter()
         .map(|(name, support)| {
             let mut row = Row::new(&setting_title(name), "", capitalized(&support.reason));
             if let Some(hint) = &support.hint {
@@ -1667,6 +1860,75 @@ fn hardware_page(hardware: &Result<Hardware, String>) -> HardwarePage {
 
 /// The rows of one profile table: what it sets, and for what it leaves open where the value
 /// comes from instead (`below`: the layers under it, weakest first).
+/// What a field comes to from the layers below a profile, in words, and the layer that decides.
+pub fn inherited_text(field: Field, inherited: &config::Effective) -> (String, Origin) {
+    let (value, origin) = match field {
+        Field::X3dMode => (
+            x3d_text(inherited.x3d_mode.value),
+            &inherited.x3d_mode.origin,
+        ),
+        Field::DisableSplitLock => (
+            split_lock_text(inherited.disable_split_lock.value),
+            &inherited.disable_split_lock.origin,
+        ),
+        Field::PowerProfile => (
+            power_text(inherited.power_profile.value),
+            &inherited.power_profile.origin,
+        ),
+        Field::ScxScheduler => (
+            scheduler_text(&inherited.scx_scheduler.value),
+            &inherited.scx_scheduler.origin,
+        ),
+        Field::ScxMode => (
+            scx_mode_text(inherited.scx_mode.value),
+            &inherited.scx_mode.origin,
+        ),
+        Field::InhibitIdle => (
+            idle_text(inherited.inhibit_idle.value),
+            &inherited.inhibit_idle.origin,
+        ),
+        Field::Nice => (nice_text(inherited.nice.value), &inherited.nice.origin),
+        Field::CpuWeight => (
+            weight_text(inherited.cpu_weight.value),
+            &inherited.cpu_weight.origin,
+        ),
+        Field::IoPriority => (
+            io_text(&inherited.io_priority.value),
+            &inherited.io_priority.origin,
+        ),
+        Field::PinCores => (
+            cores_text(&inherited.pin_cores.value),
+            &inherited.pin_cores.origin,
+        ),
+        Field::Start => (
+            command_text(&inherited.start.value),
+            &inherited.start.origin,
+        ),
+        Field::Stop => (command_text(&inherited.stop.value), &inherited.stop.origin),
+    };
+    (value, origin.clone())
+}
+
+/// The rows of a profile of `kind`: a setting only a game profile can have is left out of the
+/// others.
+fn profile_rows(
+    kind: Kind,
+    layer: &Layer,
+    below: &[(Origin, &Layer)],
+    support: &Machine,
+) -> Vec<Row> {
+    let mut rows = layer_rows(layer, below, support);
+    if kind != Kind::Game {
+        rows.retain(|row| {
+            FIELDS
+                .iter()
+                .find(|field| field.title() == row.title)
+                .is_none_or(|field| !field.per_game_only())
+        });
+    }
+    rows
+}
+
 fn layer_rows(layer: &Layer, below: &[(Origin, &Layer)], support: &Machine) -> Vec<Row> {
     let inherited = config::resolve(below);
     FIELDS
@@ -1675,52 +1937,7 @@ fn layer_rows(layer: &Layer, below: &[(Origin, &Layer)], support: &Machine) -> V
             let mut row = match field.written_in(layer) {
                 Some(value) => Row::new(field.title(), value, "Set here"),
                 None => {
-                    let (value, origin) = match field {
-                        Field::X3dMode => (
-                            x3d_text(inherited.x3d_mode.value),
-                            &inherited.x3d_mode.origin,
-                        ),
-                        Field::DisableSplitLock => (
-                            split_lock_text(inherited.disable_split_lock.value),
-                            &inherited.disable_split_lock.origin,
-                        ),
-                        Field::PowerProfile => (
-                            power_text(inherited.power_profile.value),
-                            &inherited.power_profile.origin,
-                        ),
-                        Field::ScxScheduler => (
-                            scheduler_text(&inherited.scx_scheduler.value),
-                            &inherited.scx_scheduler.origin,
-                        ),
-                        Field::ScxMode => (
-                            scx_mode_text(inherited.scx_mode.value),
-                            &inherited.scx_mode.origin,
-                        ),
-                        Field::InhibitIdle => (
-                            idle_text(inherited.inhibit_idle.value),
-                            &inherited.inhibit_idle.origin,
-                        ),
-                        Field::Nice => (nice_text(inherited.nice.value), &inherited.nice.origin),
-                        Field::CpuWeight => (
-                            weight_text(inherited.cpu_weight.value),
-                            &inherited.cpu_weight.origin,
-                        ),
-                        Field::IoPriority => (
-                            io_text(&inherited.io_priority.value),
-                            &inherited.io_priority.origin,
-                        ),
-                        Field::PinCores => (
-                            cores_text(&inherited.pin_cores.value),
-                            &inherited.pin_cores.origin,
-                        ),
-                        Field::Start => (
-                            command_text(&inherited.start.value),
-                            &inherited.start.origin,
-                        ),
-                        Field::Stop => {
-                            (command_text(&inherited.stop.value), &inherited.stop.origin)
-                        }
-                    };
+                    let (value, origin) = inherited_text(field, &inherited);
                     let mut row = Row::new(
                         field.title(),
                         value,
@@ -1970,7 +2187,12 @@ fn profiles(snapshot: &Snapshot, support: &Machine) -> Profiles {
             if profile.ignored() {
                 rows.push(Row::new("Matching programs", "Not games", "ignore = true"));
             } else {
-                rows.extend(layer_rows(&profile.layer(), &general, support));
+                rows.extend(profile_rows(
+                    Kind::Regex,
+                    &profile.layer(),
+                    &general,
+                    support,
+                ));
             }
             Some(Card {
                 id: format!("regex:{name}"),
@@ -2018,7 +2240,7 @@ fn profiles(snapshot: &Snapshot, support: &Machine) -> Profiles {
             } else if let Some(effective) = snapshot.effective.get(&key) {
                 effective_rows(effective, &reference.reference, support)
             } else {
-                layer_rows(&layer, &general, support)
+                profile_rows(Kind::Game, &layer, &general, support)
             };
             Card {
                 id: format!("game:{key}"),
@@ -2056,7 +2278,7 @@ fn profiles(snapshot: &Snapshot, support: &Machine) -> Profiles {
         notes,
         editing,
         general_profile: general_profile.map(|profile| profile_ref(profile, list)),
-        general: layer_rows(&general_layer, &[], support),
+        general: profile_rows(Kind::General, &general_layer, &[], support),
         regex,
         games,
         options,
@@ -2787,7 +3009,7 @@ mod tests {
         assert!(pages.overview.games.is_empty());
         let x3d = row(&pages.overview.settings, "X3D mode");
         assert_eq!(x3d.value, "Frequency");
-        assert_eq!(x3d.subtitle, "Not changed by GameCore.");
+        assert_eq!(x3d.subtitle, "Not changed by GameCore");
         assert_eq!(x3d.pill, None);
     }
 
@@ -2896,7 +3118,7 @@ mod tests {
             "not available here: needs CAP_SYS_ADMIN, which the service does not have".to_string(),
         );
         let pages = pages(&snapshot, 1795951026);
-        let said = "Not available here: needs CAP_SYS_ADMIN, which the service does not have.";
+        let said = "Not available here: needs CAP_SYS_ADMIN, which the service does not have";
         // in the profile ...
         let general = row(&pages.profiles.general, "vm.compaction_proactiveness");
         assert_eq!(general.pill, pill("Not available here", Tone::Warning));
@@ -2956,7 +3178,7 @@ mod tests {
         assert_eq!(missing.value, "Not available");
         assert_eq!(
             missing.subtitle,
-            "Not available here: there is no such file."
+            "Not available here: there is no such file"
         );
 
         // the running game: its free settings after the built-in ones
@@ -3153,7 +3375,7 @@ mod tests {
         assert_eq!(
             power.subtitle,
             "A running game wants \u{201c}Power saver\u{201d}, which is not set here: \
-             power-profiles-daemon does not offer this profile here."
+             power-profiles-daemon does not offer this profile here"
         );
     }
 
@@ -3164,15 +3386,20 @@ mod tests {
         assert_eq!(split.value, "Off");
         assert!(split.dimmed);
         assert_eq!(split.pill.as_ref().unwrap().text, "No effect here");
+        // a short remark; the reason in full is in the tooltip
         assert!(split
             .subtitle
-            .contains("Not written: this processor reports bus-lock detection only"));
+            .contains("Not written: no effect on this machine"));
+        assert!(split
+            .tooltip
+            .as_deref()
+            .is_some_and(|tip| tip.starts_with("This processor reports bus-lock detection only")));
         // and the system-wide row says GameCore leaves it alone
         let setting = row(&pages.overview.settings, "Split-lock mitigation");
         assert_eq!(setting.pill.as_ref().unwrap().text, "No effect here");
         assert!(setting
             .subtitle
-            .starts_with("Not changed by GameCore.\nGameCore leaves it alone"));
+            .starts_with("Not changed by GameCore\nGameCore leaves it alone"));
     }
 
     #[test]
@@ -3183,7 +3410,7 @@ mod tests {
         assert_eq!(x3d.pill.as_ref().unwrap().text, "Set by GameCore");
         assert_eq!(
             x3d.subtitle,
-            "Returns to Frequency when the last game that wants it ends."
+            "Returns to Frequency when the last game that wants it ends"
         );
     }
 
@@ -3219,9 +3446,9 @@ mod tests {
         assert_eq!(sched.pill, pill("Set by GameCore", Tone::Active));
         assert_eq!(
             sched.subtitle,
-            "Returns to None (kernel scheduler) when the last game that wants it ends.\n\
+            "Returns to None (kernel scheduler) when the last game that wants it ends\n\
              Waiting: Other game (bpf.exe) wants scx_bpfland (Auto), set once the game that \
-             started first ends."
+             started first ends"
         );
 
         // the machine knows the schedulers and, per scheduler, the modes with arguments
@@ -4620,6 +4847,120 @@ mod tests {
         assert_eq!(
             weight_text(CpuWeight::Value(100)),
             "100 (systemd's default)"
+        );
+    }
+
+    /// Every row subtitle of `pages`, with where it is.
+    fn subtitles(pages: &Pages) -> Vec<(String, String)> {
+        let rows = |place: &str, rows: &[Row]| -> Vec<(String, String)> {
+            rows.iter()
+                .map(|row| (format!("{place}: {}", row.title), row.subtitle.clone()))
+                .collect()
+        };
+        let mut all = Vec::new();
+        all.extend(rows("settings right now", &pages.overview.settings));
+        all.extend(rows("general profile", &pages.profiles.general));
+        all.extend(rows("detection", &pages.profiles.options));
+        all.extend(rows("processor", &pages.hardware.processor));
+        all.extend(rows("hardware settings", &pages.hardware.settings));
+        for card in pages
+            .overview
+            .games
+            .iter()
+            .chain(&pages.profiles.regex)
+            .chain(&pages.profiles.games)
+        {
+            all.push((format!("card {}", card.title), card.subtitle.clone()));
+            all.extend(rows(&card.title, &card.rows));
+        }
+        all
+    }
+
+    #[test]
+    fn subtitles_end_without_a_full_stop_and_take_a_dash_not_a_hyphen() {
+        for snapshot in [
+            snapshot(STATUS_WITH_GAME, CONFIG),
+            snapshot(STATUS_IDLE, FREE_CONFIG),
+            socket_snapshot(true),
+        ] {
+            for (place, subtitle) in subtitles(&pages(&snapshot, 1795951026)) {
+                for line in subtitle.lines() {
+                    assert!(
+                        !line.ends_with('.') || line.ends_with("..."),
+                        "{place}: {line:?}"
+                    );
+                    assert!(!line.contains(" - "), "{place}: {line:?}");
+                }
+            }
+        }
+        assert_eq!(
+            tidy("Set on the unit - for a game.\nNot changed by GameCore."),
+            "Set on the unit \u{2013} for a game\nNot changed by GameCore"
+        );
+        assert_eq!(tidy("and so on..."), "and so on...");
+    }
+
+    #[test]
+    fn the_settings_stand_group_by_group_in_one_order_everywhere() {
+        // each group in one piece, the groups in their order
+        let groups: Vec<Group> = FIELDS.iter().map(|field| field.group()).collect();
+        let mut sorted = groups.clone();
+        sorted.sort();
+        assert_eq!(groups, sorted);
+        // the priorities side by side, pinning last among them
+        let position = |field| FIELDS.iter().position(|other| *other == field).unwrap();
+        assert_eq!(position(Field::IoPriority), position(Field::Nice) + 1);
+        assert_eq!(position(Field::PinCores), position(Field::CpuWeight) + 1);
+        // every field says what it does, in one line without a full stop
+        for field in FIELDS {
+            assert!(!field.summary().is_empty() && !field.summary().ends_with('.'));
+            assert!(!field.summary().contains('\n'));
+        }
+        // the settings right now in the same order, under the same names
+        let pages = pages(&snapshot(STATUS_WITH_GAME, CONFIG), 0);
+        let titles: Vec<&str> = pages
+            .overview
+            .settings
+            .iter()
+            .map(|row| row.title.as_str())
+            .collect();
+        let known: Vec<usize> = titles
+            .iter()
+            .filter_map(|title| FIELDS.iter().position(|field| field.title() == *title))
+            .collect();
+        let mut in_order = known.clone();
+        in_order.sort();
+        assert_eq!(known, in_order, "{titles:?}");
+        assert_eq!(setting_title("idle_inhibitor"), "Screen blanking");
+    }
+
+    #[test]
+    fn a_profile_that_cannot_pin_does_not_show_pinning() {
+        let pages = pages(&snapshot(STATUS_IDLE, CONFIG), 0);
+        assert!(!pages
+            .profiles
+            .general
+            .iter()
+            .any(|row| row.title == "Pin to cores"));
+        for card in &pages.profiles.regex {
+            assert!(!card.rows.iter().any(|row| row.title == "Pin to cores"));
+        }
+    }
+
+    #[test]
+    fn what_a_field_inherits_is_said_with_its_layer() {
+        let general = Layer {
+            x3d_mode: Some(config::X3dMode::Frequency),
+            ..Layer::default()
+        };
+        let inherited = config::resolve(&[(Origin::General, &general)]);
+        assert_eq!(
+            inherited_text(Field::X3dMode, &inherited),
+            ("Frequency".to_string(), Origin::General)
+        );
+        assert_eq!(
+            inherited_text(Field::PowerProfile, &inherited),
+            ("Performance".to_string(), Origin::Builtin)
         );
     }
 }

@@ -25,6 +25,7 @@ let
 
   # gc-start-game UNIT USER exe ARGV0   - a program whose argv[0] is ARGV0
   # gc-start-game UNIT USER steam APPID - Steam's `reaper SteamLaunch AppId=APPID -- game`
+  # gc-start-game UNIT USER steam-install APPID - the reaper of its install scripts (`Install=1`)
   # Runs as a transient system service of USER; `systemctl stop UNIT` ends the game.
   startGame = pkgs.writeShellScriptBin "gc-start-game" ''
     set -eu
@@ -37,6 +38,11 @@ let
       steam)
         set -- ${pkgs.bash}/bin/bash -c \
           'exec -a "$HOME/.local/share/Steam/ubuntu12_32/reaper" ${shamGame}/bin/shamgame SteamLaunch "AppId=$1" -- /games/game' \
+          _ "$value"
+        ;;
+      steam-install)
+        set -- ${pkgs.bash}/bin/bash -c \
+          'exec -a "$HOME/.local/share/Steam/ubuntu12_32/steamrt64/reaper" ${shamGame}/bin/shamgame SteamLaunch "AppId=$1" Install=1 -- /legacycompat/iscriptevaluator.exe' \
           _ "$value"
         ;;
       *)

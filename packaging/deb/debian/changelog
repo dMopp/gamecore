@@ -1,3 +1,10 @@
+gamecore (0.1.0~beta.3-1) unstable; urgency=medium
+
+  * Fix: calls that wake scx_loader or power-profiles-daemon get a
+    second try.
+
+ -- Daniel Quolke <5166587+dMopp@users.noreply.github.com>  Tue, 01 Dec 2026 12:00:00 +0100
+
 gamecore (0.1.0~beta.2-1) unstable; urgency=medium
 
   * Second beta: A/B measurement and the Benchmark page, Steam apps that

@@ -44,6 +44,15 @@ their own AppId: they run inside the launch line of the game, below the game's A
 were never taken for games of their own. Wallpaper Engine and SteamVR were: they get no
 settings now, and no start or stop command.
 
+**Install scripts:** after an update, and before the first start, Steam runs the install
+scripts of a game (its redistributables, through `iscriptevaluator.exe` and Proton) below a
+reaper of their own with the game's AppId and `Install=1`:
+`reaper SteamLaunch AppId=<id> Install=1 -- …`. That is no game, and nothing below it is – the
+game's profile does not switch on for the seconds the scripts run. The game itself is started
+without `Install=1` and counts as always, also while the scripts still run. In the logs of a
+machine with some 800 Steam starts, `Install=1` was the only word Steam put between the AppId
+and the `--`.
+
 - **`gamecore scan`** lists such apps under *Not games, by Steam*, with their type and title;
   the window says it on the Overview, and the socket in `processes.list` (`steam_type`).
 - **An app that is a game for you anyway:** an empty game profile for its AppId is enough;

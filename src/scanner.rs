@@ -4,6 +4,9 @@
 //!
 //! * Steam starts every game, native or Proton, below `reaper SteamLaunch AppId=<id> -- …`.
 //!   That one process identifies the game exactly and lives as long as the game's process tree.
+//!   A reaper with `Install=1` after the AppId runs the install scripts of a game (its
+//!   redistributables, through `iscriptevaluator.exe`) after an update or before the first
+//!   start; it is no game, and nothing below it is.
 //! * Anything else is recognised by program name (under Wine the name of the `.exe`), and only
 //!   if the configuration knows it: the name has a game profile, or a regex profile matches
 //!   the name or the command line.
@@ -162,6 +165,17 @@ pub fn steam_appid(argv: &[String]) -> Option<&str> {
     None
 }
 
+/// Is this the reaper Steam runs the install scripts of a game under
+/// (`reaper SteamLaunch AppId=<id> Install=1 -- …`)? Steam puts the key between the AppId and
+/// the `--` that starts the command; the game itself is started without it.
+pub fn steam_install(argv: &[String]) -> bool {
+    argv.get(1).is_some_and(|arg| arg == "SteamLaunch")
+        && argv[2..].iter().take_while(|arg| *arg != "--").any(|arg| {
+            arg.strip_prefix("Install=")
+                .is_some_and(|value| value != "0")
+        })
+}
+
 /// Decide whether a process belongs to a game, and to which.
 ///
 /// A Steam game is keyed by its AppId, anything else by its program name. Regex profiles are
@@ -183,6 +197,10 @@ pub fn classify(
     config: &Config,
     steam: &SteamApps,
 ) -> Option<Hit> {
+    // the install scripts of a Steam game: no game, whatever a profile matches
+    if steam_install(&proc.argv) {
+        return None;
+    }
     let name = process_name(&proc.argv);
     let regex = config.regex.winner(&name, &proc.argv);
     let appid = steam_appid(&proc.argv);
@@ -522,6 +540,119 @@ mod tests {
         // also with the Wine template, which counts every other Windows program as a game
         let found = games(&procs, include_str!("templates/wine.toml"));
         assert_eq!(found.keys().collect::<Vec<_>>(), ["3400960"]);
+    }
+
+    /// The processes of the install scripts Steam runs for a Proton game after an update or
+    /// before its first start, as compat_log.txt records the launch line (Super Fantasy
+    /// Kingdom, Proton-CachyOS, Steam Linux Runtime 4): a reaper of its own with `Install=1`.
+    fn install_scripts(appid: &str, first_pid: u32) -> Vec<Proc> {
+        let steam = "/home/u/.local/share/Steam";
+        let runtime = format!("{steam}/steamapps/common/SteamLinuxRuntime_4");
+        let proton = format!("{steam}/compatibilitytools.d/Proton-CachyOS Latest-x86_64_v3");
+        let evaluator = format!("{steam}/legacycompat/iscriptevaluator.exe");
+        let script = format!(r"legacycompat\evaluatorscript_{appid}.vdf");
+        let reaper = vec![
+            format!("{steam}/ubuntu12_32/steamrt64/reaper"),
+            "SteamLaunch".to_string(),
+            format!("AppId={appid}"),
+            "Install=1".to_string(),
+            "--".to_string(),
+            format!("{runtime}/_v2-entry-point"),
+            "--verb=run".to_string(),
+            "--".to_string(),
+            format!("{proton}/proton"),
+            "run".to_string(),
+            evaluator.clone(),
+            script.clone(),
+        ];
+        let line: Vec<&str> = reaper.iter().map(String::as_str).collect();
+        let wrapper = format!("{steam}/ubuntu12_32/steamrt64/steam-launch-wrapper");
+        let python = format!("{proton}/proton");
+        [
+            vec![wrapper.as_str(), "--", &reaper.join(" ")],
+            line,
+            vec!["python3", &python, "run", &evaluator, &script],
+            vec![r"Z:\home\u\.local\share\Steam\legacycompat\iscriptevaluator.exe", &script],
+            // what the script runs: the redistributables of the game
+            vec![
+                r"C:\Program Files (x86)\Steam\steamapps\common\Steamworks Shared\_CommonRedist\vcredist\2022\VC_redist.x64.exe",
+                "/install",
+                "/quiet",
+            ],
+            vec![r"C:\windows\system32\msiexec.exe", "/V"],
+        ]
+        .iter()
+        .enumerate()
+        .map(|(index, argv)| proc(first_pid + index as u32, argv))
+        .collect()
+    }
+
+    #[test]
+    fn the_install_scripts_of_a_steam_game_are_no_game() {
+        let procs = install_scripts("2289750", 110110);
+        assert!(steam_install(&procs[1].argv));
+        assert_eq!(steam_appid(&procs[1].argv), Some("2289750"));
+        assert!(games(&procs, "").is_empty(), "{:?}", games(&procs, ""));
+        // not through the Wine template either (iscriptevaluator, the redistributables), nor
+        // because the AppId has a game profile
+        for toml in [
+            include_str!("templates/wine.toml"),
+            "[games.2289750]\nname = \"Super Fantasy Kingdom\"",
+        ] {
+            let found = games(&procs, toml);
+            assert!(found.is_empty(), "{toml}: {found:?}");
+        }
+        // only Install=1 makes it one; Install=0 and other words after the AppId do not
+        let launch = |extra: &str| {
+            argv(&[
+                "reaper",
+                "SteamLaunch",
+                "AppId=1",
+                extra,
+                "--",
+                "game",
+                "Install=1",
+            ])
+        };
+        assert!(!steam_install(&launch("Install=0")));
+        assert!(!steam_install(&launch("Foo=1")));
+        assert!(!steam_install(&argv(&["reaper", "SteamLaunch"])));
+        assert!(!steam_install(&argv(&["Install=1"])));
+    }
+
+    #[test]
+    fn the_install_scripts_before_the_first_start_then_the_game() {
+        let steam = "/home/u/.local/share/Steam";
+        let game = |pid| {
+            proc(
+                pid,
+                &[
+                    &format!("{steam}/ubuntu12_32/steamrt64/reaper"),
+                    "SteamLaunch",
+                    "AppId=2289750",
+                    "--",
+                    &format!("{steam}/steamapps/common/SteamLinuxRuntime_4/_v2-entry-point"),
+                    "--verb=waitforexitandrun",
+                    "--",
+                    "proton",
+                    "waitforexitandrun",
+                    &format!(r"{steam}/steamapps/common/Super Fantasy Kingdom/SFK.exe"),
+                ],
+            )
+        };
+        let wine = include_str!("templates/wine.toml");
+        // first the scripts alone: nothing
+        let scripts = install_scripts("2289750", 200);
+        assert!(games(&scripts, wine).is_empty());
+        // Steam starts the game while the scripts are still there: the game, by its own reaper
+        let mut both = scripts.clone();
+        both.push(game(300));
+        let found = games(&both, wine);
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["2289750"]);
+        assert_eq!(found["2289750"].pids, [300]);
+        // and once the scripts are done, the game goes on
+        let found = games(&[game(300)], wine);
+        assert_eq!(found["2289750"].pids, [300]);
     }
 
     #[test]

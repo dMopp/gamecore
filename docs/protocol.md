@@ -157,7 +157,7 @@ No parameters. Who the daemon is and what this connection may do.
 {"jsonrpc":"2.0","id":1,"method":"hello"}
 {"jsonrpc":"2.0","id":1,"result":{
   "protocol": 2,
-  "version": "0.1.0-beta.2",
+  "version": "0.1.0-beta.3",
   "pid": 1234,
   "started": 1764412800,
   "dry_run": false,

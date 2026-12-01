@@ -250,6 +250,13 @@ a remark, never an error (`gamecore check`, the log, `skipped` in the status). T
 power-profiles-daemon again at the moment a game wants the value, so the list of
 `gamecore hardware` is the view of that moment, not a promise.
 
+Every call waits 5 seconds for the answer, not busctl's 25, and one that gets none is sent once
+more, as for scx_loader (below). power-profiles-daemon lost none of 80 calls that started it
+through the bus in the system test; the short wait still keeps a daemon that hangs from
+holding GameCore up for 25 seconds, in which it would neither scan nor answer the window.
+Sending a call twice does no harm: a property is read again, and setting the profile that is
+active changes nothing.
+
 ## sched_ext scheduler
 
 - **applicable** when the kernel has sched_ext – the directory `/sys/kernel/sched_ext` exists
@@ -301,6 +308,12 @@ scheduler started with arguments) and `StopScheduler`. scx_loader answers at onc
 the program afterwards; whether the kernel took it shows in `/sys/kernel/sched_ext/state`
 (`enabled`). scx_loader asks polkit whether the caller may do this
 (`org.scx.loader.manage-schedulers`); root may.
+
+Every call waits 5 seconds for the answer, not busctl's 25, and one that gets none is sent once
+more. scx_loader is usually idle and started through the bus by the first call, and that call
+now and then gets no answer (about one in 40 in the system test); the second reaches the
+scx_loader it started. Sending a call twice does no harm: a property is read again, and
+switching to the scheduler that runs or stopping none changes nothing.
 
 ## Idle inhibitor
 
