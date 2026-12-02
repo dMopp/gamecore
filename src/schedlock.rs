@@ -25,7 +25,8 @@
 //! The other way round, a scheduler is not started while ananicy-cpp runs and its rules set what
 //! that scheduler reads (`blocked_by`): ananicy-cpp sets them again whenever a process starts.
 //!
-//! The table follows the schedulers' sources (sched-ext/scx at 14797b1, `scheds/rust`); a
+//! The table follows the schedulers' sources (sched-ext/scx at 14797b1, `scheds/rust` and
+//! `scheds/experimental`); a
 //! scheduler that is not in it is taken to read everything: in doubt, locked.
 
 use std::collections::BTreeMap;
@@ -49,13 +50,15 @@ pub struct Reads {
 /// The last five were removed from sched-ext/scx in November 2026 and are still offered by
 /// scx_loader where they are installed; their sources are those of the commit before their
 /// removal (scx_flash 2f26953f^, scx_beerland 488d8758^, scx_tickless 8e80d0ca^, scx_rustland
-/// 0e63ecb1^, scx_forge 5c6d12c6^). scx_flow and scx_mlfq (`scheds/experimental`) show no
-/// weight in their own files: not in the table, locked in doubt.
-pub const SCHEDULERS: [(&str, Reads); 16] = [
+/// 0e63ecb1^, scx_forge 5c6d12c6^). The last six are the experimental ones scx_loader 1.1.5
+/// offers (`scheds/experimental`, also at 14797b1): scx_flow and scx_mlfq in C, the other four
+/// written in Rust on scx_rustsched, where a task's weight is its nice weight
+/// (`rust/scx_rustsched/src/task.rs:181`, `weight()`, and `scale_inverse` at 338).
+pub const SCHEDULERS: [(&str, Reads); 22] = [
     (
         "scx_bpfland",
         Reads {
-            weight: "src/bpf/main.bpf.c:479 (task_weight)",
+            weight: "src/bpf/main.bpf.c:479 (task_weight, by static priority; SCHED_IDLE at 483)",
             cgroup: None,
             ranking: Some("src/main.rs:595"),
         },
@@ -180,6 +183,57 @@ pub const SCHEDULERS: [(&str, Reads); 16] = [
             weight: "src/bpf/main.bpf.c:667 (scale_by_task_weight_inverse)",
             cgroup: Some("src/bpf/main.bpf.c:1872 (cgroup_init)"),
             ranking: Some("src/main.rs:418"),
+        },
+    ),
+    (
+        "scx_flow",
+        Reads {
+            weight: "src/bpf/fair.bpf.h:37 (flow_task_weight, p->scx.weight)",
+            cgroup: None,
+            ranking: None,
+        },
+    ),
+    (
+        "scx_mlfq",
+        Reads {
+            weight: "src/bpf/fair.bpf.h:44 (mlfq_task_weight, p->scx.weight)",
+            cgroup: None,
+            ranking: None,
+        },
+    ),
+    (
+        "scx_rburst",
+        Reads {
+            weight: "bpf/src/main.rs:943 (task.weight())",
+            cgroup: None,
+            ranking: Some("bpf/src/main.rs:236 (packing by the kernel's priority of the CPUs)"),
+        },
+    ),
+    (
+        "scx_reevdf",
+        Reads {
+            weight: "bpf/src/main.rs:171 (effective_weight: the nice weight, or its cgroup share)",
+            cgroup: Some(
+                "bpf/src/main.rs:1188 (cgroup_init, cgroup_move, cgroup_set_weight, \
+                 cgroup_set_bandwidth)",
+            ),
+            ranking: Some("src/main.rs:230 (the kernel's cpu_capacity, bpf/src/idle.rs:775)"),
+        },
+    ),
+    (
+        "scx_rlocal",
+        Reads {
+            weight: "bpf/src/main.rs:175 (task.scale_inverse)",
+            cgroup: None,
+            ranking: None,
+        },
+    ),
+    (
+        "scx_rvtime",
+        Reads {
+            weight: "bpf/src/main.rs:90 (task.scale_inverse)",
+            cgroup: None,
+            ranking: None,
         },
     ),
 ];
@@ -398,6 +452,11 @@ mod tests {
         assert_eq!(of_ops("lavd\n"), "scx_lavd");
         assert_eq!(of_ops("bpfland_1.0.9"), "scx_bpfland");
         assert_eq!(of_ops("simple"), "scx_simple");
+        // the experimental ones of scx 1.1.5, Rust (`#[scx::scheduler(name = …)]`) and C
+        assert_eq!(of_ops("rvtime"), "scx_rvtime");
+        assert_eq!(of_ops("reevdf"), "scx_reevdf");
+        assert_eq!(of_ops("flow"), "scx_flow");
+        assert!(reads("scx_reevdf").unwrap().cgroup.is_some());
     }
 
     #[test]

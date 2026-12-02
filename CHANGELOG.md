@@ -10,6 +10,110 @@ change behaviour, the configuration format (`version` in the file) and the socke
 
 Pull requests add their entry here.
 
+## [0.2.0] - 2026-12-02
+
+The end of a game is noticed at once and watching the processes costs less; a detected game
+can be ignored; GameCore steps aside where scx.service manages the sched_ext schedulers; and
+the window is calmer, its cards tidy. The configuration format (version 1) and the socket
+protocol (version 2) of 0.1.0 stay as they are; there are only additions.
+
+### Added
+
+- **Ignore a detected game:** *Ignore* in the menu of a game under the window's *Detected
+  games* writes a game profile with only `ignore = true` – the key that exists, no new one –
+  so GameCore leaves the program alone and it leaves the list. A new part *Ignored* on the
+  Profiles page lists every game profile that ignores its game (no longer among the cards of
+  the games); *Stop ignoring* deletes such a profile when it holds nothing but `ignore`, and
+  otherwise only switches `ignore` off, so that settings of the user's own are never lost.
+  `games.seen` says `ignored` for each game (protocol version 2, only added to) and
+  `gamecore seen` marks those games.
+- **scx.service is named, and never switched against.** scx 1.1.5 manages schedulers also
+  through its own unit `scx.service`, with `scxcli` and `scxtui`. GameCore switches schedulers
+  only through scx_loader; while scx.service runs it switches nothing – forced or not – and
+  does not wake scx_loader, and `gamecore hardware`, `gamecore status` and the window say
+  "schedulers are managed by scx.service (scxcli), GameCore switches them only through
+  scx_loader". scx_loader installed as well is named as a conflict, and a new tip of
+  `gamecore advice` (`scx-service`) points it out once both run. A scheduler someone started
+  by hand, outside scx_loader, is not switched against either, and what a scheduler decides
+  itself is then locked for the one that runs. GameCore never starts, stops or configures
+  scx.service ([docs/sched-ext.md](docs/sched-ext.md#scxservice-and-scxcli)). Protocol and
+  configuration unchanged.
+
+### Changed
+
+- **What a sched_ext scheduler decides itself, for the experimental ones of scx 1.1.5 too.**
+  scx_flow, scx_mlfq, scx_rburst, scx_reevdf, scx_rlocal and scx_rvtime are in the table with
+  the places in their sources (sched-ext/scx 14797b1); scx_reevdf has cgroup callbacks, so a
+  running ananicy-cpp with cgroup rules keeps it from starting. The locks themselves are the
+  same as before ("locked in doubt" for a scheduler not in the table).
+- **"scx_loader is available (started through D-Bus when needed)"** instead of "scx_loader is
+  running" where scx_loader slept until GameCore asked: whether it ran is read from systemd
+  before the question on the bus, which would start it.
+- The system tests run against scx 1.1.5 and scx_loader 1.2.0 (nixpkgs in `flake.lock` moved on).
+  There scx_bpfland fails when it starts right after another scheduler – in the test's virtual
+  machine on Linux 6.18, not on Linux 7.3.6 on real hardware – so the test uses scx_cosmos in
+  its place ([sched-ext/scx#4027](https://github.com/sched-ext/scx/issues/4027)).
+- **The end of a game is noticed at once, and looking at the processes costs less.** The
+  daemon waits on a pidfd for each process of a running game and notices its end the moment it
+  happens, instead of with the next scan up to `poll_interval` later; the game then ends once
+  `grace` is over. A scan reads in full only new processes and those of running games; of the
+  others it reads only the name the kernel keeps for them (`comm`), and a process again in full
+  only when that name changes (a new program, or Wine taking the name of the Windows program).
+  Every 9 seconds a scan reads every command line, so a program that rewrites only that is
+  recognised within 9 seconds instead of within `poll_interval`. The same games are recognised
+  as before, the service needs no new rights, and where the kernel has no pidfds the next scan
+  notices the end, as before ([When a start and an end are
+  noticed](docs/games.md#when-a-start-and-an-end-are-noticed)).
+- **A calmer window.** Every page opens with what matters at a glance, the rest on demand:
+  - The longer words of a part now sit behind an *i* beside its heading, instead of above
+    it, and headings are small spaced capitals. Hints on the Advice page start closed, and the
+    hardware table explains *why* in its tooltip and details rather than in a column of its
+    own.
+  - Panels with soft corners and a fine edge stand on a slightly shaded page, in light and in
+    dark. All colours come from the theme: the user's accent, the window's colours, and
+    libadwaita's colours for success and warning.
+  - The overview shows how many settings GameCore changed for the running game and each
+    changed value beside the figure; the advice beside it.
+  - The hardware page lists the processor in a few lines, with the rarer facts under *Other
+    processor info*, draws the CPUs as a map by L3 cache or by kind of core, and counts how
+    many settings work here.
+  - The Benchmark page shows the newest result at the top, with the frame times of both
+    values as bars, and draws them in each result as well.
+  - A game without a picture shows its initials on a soft gradient of the accent colour; a
+    detected game without one is a compact line instead of a poster's card. Under a card's
+    name, at most two lines long, stand two short lines that wrap between words and are never
+    cut short.
+  - Values in the lists wrap rather than being cut, such as a long processor name; the values
+    GameCore changed stand in two columns on a wide window.
+  - On a narrow window, panels stand one below the other.
+
+### Fixed
+
+- **Every game card has one size.** With a large font, the *Add profile* button made the cards
+  of detected games wider than the others, and their picture grew with them. The picture of a
+  card now has the size of a poster whatever is below it, and the button's words wrap
+  instead, so the cards of *Games* and *Detected games* match, large and small, with and
+  without a picture.
+- **Small cards stay tidy.** Their lines under the name no longer wrap onto three or four
+  lines: a small card has one short line ("6 settings", "31 d · 2 starts"), at the same height
+  in every card of a row, with all of it in its tooltip, and *Add profile* is an icon button
+  with its name in the tooltip.
+- **The words under a card stand centred.** The name, at most two lines, and the lines below
+  it are centred under the picture, on large and small cards; the menu sits on the corner of
+  the picture, so nothing stands beside the name, and *Add profile* stands in the middle.
+- **A game's name is never split inside a word.** On a card it takes at most two lines,
+  broken only between words; where a word does not fit, the name ends with "…", all of it in
+  the tooltip. Small cards had split names such as "Megabo-nk".
+- **The jumps of the Profiles page show with small cards too.** They showed only while the
+  page was taller than the window, so with small cards, whose page often fits, they were gone.
+  Now they are there whenever the page has two parts or more to jump to.
+- **The window chooses no line on its own.** The tables of the overview, the hardware and the
+  profiles page no longer start with their first line highlighted while no details are shown.
+  A click chooses a line and opens its details; closing them – the close button, Escape or a
+  click beside them – lets go of the line again, and of a chosen game card. The advice table,
+  which has no details, chooses nothing. Pinned details with nothing chosen say so instead of
+  standing empty.
+
 ## [0.1.0] - 2026-12-02
 
 The first stable version. Since 0.1.0-beta.3: a new window, the games GameCore has seen start,
@@ -467,7 +571,8 @@ Ryzen 9 9950X3D; the README says what was tested where.
 - **NixOS module and flake** (`services.gamecore`), a plain unit file for other distributions
   (`data/gamecore.service`), and packages for Arch-, Fedora- and Debian-based systems.
 
-[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/dMopp/gamecore/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/dMopp/gamecore/compare/v0.1.0-beta.3...v0.1.0
 [0.1.0-beta.3]: https://github.com/dMopp/gamecore/compare/v0.1.0-beta.2...v0.1.0-beta.3
 [0.1.0-beta.2]: https://github.com/dMopp/gamecore/compare/v0.1.0-beta.1...v0.1.0-beta.2

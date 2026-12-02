@@ -756,6 +756,18 @@ pub struct ResultCard {
     pub winner: Option<String>,
     /// The game's profile has that value already, as the running daemon has it.
     pub in_profile: bool,
+    /// The frame times of the two values side by side, one pair per measure: drawn as bars.
+    pub bars: Vec<Bars>,
+}
+
+/// One measure of a result, A and B: what it is, and each value's label and frame time in ms.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bars {
+    pub title: String,
+    pub a: (String, f64),
+    pub b: (String, f64),
+    /// The side the measure found better beyond the noise; None: no difference worth a word.
+    pub better: Option<Side>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1163,6 +1175,19 @@ pub fn result_card(record: &Record, snapshot: &Snapshot) -> ResultCard {
         rows,
         winner: winner.map(|w| w.label.clone()),
         in_profile: winner.is_some_and(|w| profile_has(snapshot, &record.game, &w.settings)),
+        bars: record
+            .comparisons
+            .iter()
+            .map(|comparison| Bars {
+                title: measure_title(&comparison.measure).to_string(),
+                a: (record.a.label.clone(), comparison.a_mean),
+                b: (record.b.label.clone(), comparison.b_mean),
+                better: match comparison.verdict {
+                    Verdict::Better(side) | Verdict::Slightly(side) => Some(side),
+                    _ => None,
+                },
+            })
+            .collect(),
     }
 }
 

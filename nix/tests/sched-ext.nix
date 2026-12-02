@@ -26,6 +26,11 @@
 #   missing      a scheduler scx_loader does not list, or lists but whose program is not
 #                installed, is passed over with a remark - unless forced; without scx_loader
 #                the setting is not applicable, with the reason
+#   scx.service  scx.service (a stand-in for scx's own unit, which scxcli manages) runs a real
+#                scheduler: GameCore names it in `gamecore hardware`, the socket and the advice,
+#                does not wake scx_loader, and switches nothing against it, forced or not; what
+#                is locked is locked for the scheduler that runs. Once it stops, GameCore
+#                switches again. A scheduler started by hand is not switched against either
 { self }:
 
 { pkgs, lib, ... }:
@@ -56,12 +61,16 @@ let
 
   # Three of the schedulers, so that scx_loader lists others whose program is not installed.
   # scx_pandemonium has no modes in scx_loader but auto. The module wants the names in
-  # passthru.schedulers.
+  # passthru.schedulers. scx_cosmos is the second scheduler beside scx_lavd, not scx_bpfland:
+  # in this VM (Linux 6.18) scx_bpfland 1.1.5 fails when it starts right after another
+  # scheduler ("EDQ remove failed: -22", lib/edq.bpf.c:545, and stalls; scx_loader starts it
+  # again and again). Not seen on Linux 7.3.6 on real hardware. sched-ext/scx's, not GameCore's:
+  # https://github.com/sched-ext/scx/issues/4027
   someSchedulers = pkgs.runCommand "scx-some-schedulers"
-    { passthru.schedulers = [ "scx_bpfland" "scx_lavd" "scx_pandemonium" ]; }
+    { passthru.schedulers = [ "scx_cosmos" "scx_lavd" "scx_pandemonium" ]; }
     ''
       mkdir -p $out/bin
-      for name in scx_bpfland scx_lavd scx_pandemonium; do
+      for name in scx_cosmos scx_lavd scx_pandemonium; do
         ln -s ${pkgs.scx.rustscheds}/bin/$name $out/bin/
       done
     '';
@@ -103,11 +112,28 @@ in
     boot.kernelModules = [ "bfq" ];
 
     # ananicy-cpp, not started at boot, with a rule for some program that is no game (a line of
-    # our own, in the form of CachyOS's rules): its nice reaches every scheduler as the weight
+    # our own, in the form of CachyOS's rules): its nice reaches every scheduler as the weight.
+    # Type=exec: "systemctl start" returns once the process is ananicy-cpp, not right after the
+    # fork, so the test never looks for it too early
     systemd.services.ananicy-cpp.serviceConfig.ExecStart = "${fakeAnanicy}/bin/ananicy-cpp";
+    systemd.services.ananicy-cpp.serviceConfig.Type = "exec";
     environment.etc."ananicy.d/10-tools/helper.rules".text = ''
       {"name": "helper", "nice": 10}
     '';
+
+    # A stand-in for scx.service, the unit of sched-ext/scx (services/scx.service) that scxcli
+    # and scxtui manage: the same name and kind of start, a real scheduler (scx_cosmos, the one
+    # /etc/default/scx names upstream), not started at boot. The real one runs
+    # `bash -c 'exec $SCX_SCHEDULER $SCX_FLAGS'` from /etc/default/scx; its main process is the
+    # scheduler all the same. Type=exec as for ananicy-cpp above.
+    systemd.services.scx = {
+      description = "Start scx_scheduler (stand-in for sched-ext/scx's scx.service)";
+      unitConfig.ConditionPathIsDirectory = "/sys/kernel/sched_ext";
+      serviceConfig = {
+        Type = "exec";
+        ExecStart = "${pkgs.scx.rustscheds}/bin/scx_cosmos";
+      };
+    };
 
     services.gamecore = {
       enable = true;
@@ -133,7 +159,7 @@ in
             scx_scheduler = "scx_lavd";
             scx_mode = "gaming";
           };
-          "bpf.exe".scx_scheduler = "scx_bpfland";
+          "cosmos.exe".scx_scheduler = "scx_cosmos";
           "none.exe".scx_scheduler = "none";
           "keep.exe".scx_scheduler = "keep";
           # no mode of scx_pandemonium; a declarative file may name it (one file, many machines)

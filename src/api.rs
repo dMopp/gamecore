@@ -809,8 +809,8 @@ impl Service {
         (visible, read.elapsed().as_millis())
     }
 
-    /// `games.seen`: the games seen starting, newest first, and whether a game profile is in
-    /// effect for each.
+    /// `games.seen`: the games seen starting, newest first, whether a game profile is in
+    /// effect for each, and whether that profile ignores the game.
     fn seen(&self, cx: &Context) -> Value {
         let config = cx.daemon.config();
         let mut users: BTreeMap<u32, String> = BTreeMap::new();
@@ -838,6 +838,7 @@ impl Service {
                     "uid": game.uid,
                     "user": user,
                     "has_profile": config.games.contains_key(&game.key),
+                    "ignored": config.games.get(&game.key).is_some_and(|profile| profile.ignore),
                     "running": cx.daemon.active(&game.key).is_some(),
                 })
             })
@@ -2369,7 +2370,7 @@ mod tests {
         let now = Rc::new(RefCell::new(offer(&["auto"])));
         let look = {
             let now = now.clone();
-            Box::new(move || Some(now.borrow().clone()))
+            Box::new(move || Some(now.borrow().clone()).into())
         };
         let roots = Roots {
             sys,
@@ -2422,7 +2423,7 @@ mod tests {
             .unwrap();
         let mut nobody = |_: &Peer, _: &str, _: Map<String, Value>| Ok(Value::Null);
         for _ in 0..5 {
-            server.serve(Duration::from_millis(5), &mut nobody);
+            server.serve(Duration::from_millis(5), &[], &mut nobody);
         }
         let settings_told = |client: &std::os::unix::net::UnixStream| -> Vec<Value> {
             let mut found = Vec::new();
@@ -3244,6 +3245,28 @@ mod tests {
         assert_eq!(
             (&factorio["kind"], &factorio["by"], &factorio["name"]),
             (&json!("steam"), &json!("steam"), &json!("Factorio"))
+        );
+        assert_eq!(
+            (&wow["ignored"], &hots["ignored"], &factorio["ignored"]),
+            (&json!(false), &json!(false), &json!(false))
+        );
+        // "Ignore" in the window: a game profile with ignore = true. The game stays on the
+        // list, has a profile now and says that it is ignored
+        f.ok(
+            &admin,
+            "profiles.set",
+            json!({"profile": {"kind": "game", "key": "hots.exe", "ignore": true}}),
+        );
+        let seen = f.ok(&user, "games.seen", json!({}));
+        let hots = seen["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|game| game["key"] == "hots.exe")
+            .unwrap();
+        assert_eq!(
+            (&hots["has_profile"], &hots["ignored"]),
+            (&json!(true), &json!(true))
         );
         // forgetting takes the privilege, and a request that makes sense
         for bad in [
@@ -4242,7 +4265,7 @@ mod tests {
             .unwrap();
         let mut nobody = |_: &Peer, _: &str, _: Map<String, Value>| Ok(Value::Null);
         for _ in 0..5 {
-            server.serve(Duration::from_millis(5), &mut nobody);
+            server.serve(Duration::from_millis(5), &[], &mut nobody);
         }
         let events = |client: &std::os::unix::net::UnixStream| -> Vec<(String, Value)> {
             let mut found = Vec::new();

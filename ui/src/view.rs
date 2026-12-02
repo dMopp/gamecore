@@ -500,6 +500,38 @@ pub struct HardwarePage {
     pub error: Option<String>,
     pub processor: Vec<Row>,
     pub settings: Vec<Row>,
+    /// How many logical CPUs the machine has.
+    pub cpus: usize,
+    /// The CPUs by what sets them apart: the L3 cache they share, or the kind of core of a
+    /// hybrid processor. Empty where there is nothing to tell apart.
+    pub cores: Vec<CoreGroup>,
+}
+
+/// CPUs that belong together: those of one L3 cache, or of one kind of core.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CoreGroup {
+    /// "L3 cache 1", "Performance cores".
+    pub title: String,
+    /// "96 MiB"; empty where there is nothing more to say.
+    pub detail: String,
+    pub cpus: Vec<u32>,
+}
+
+/// The CPUs of a list as the kernel writes it (`0-7,16-23`); what is no CPU is left out.
+pub fn cpu_list(text: &str) -> Vec<u32> {
+    let mut cpus = Vec::new();
+    for part in text.split(',').map(str::trim) {
+        match part.split_once('-') {
+            Some((from, to)) => {
+                if let (Ok(from), Ok(to)) = (from.trim().parse::<u32>(), to.trim().parse::<u32>()) {
+                    // a list of a machine, not of a billion CPUs
+                    cpus.extend(from..=to.min(from.saturating_add(4096)));
+                }
+            }
+            None => cpus.extend(part.parse::<u32>().ok()),
+        }
+    }
+    cpus
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -528,6 +560,20 @@ pub struct Profiles {
     /// Games GameCore recognised once by a real start that have no profile of their own,
     /// the last played first.
     pub detected: Vec<DetectedLine>,
+    /// Games whose game profile in effect ignores them, by name. They are not among the cards
+    /// of the games: GameCore leaves them alone.
+    pub ignored: Vec<IgnoredLine>,
+}
+
+/// A game GameCore leaves alone because its game profile says `ignore = true`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IgnoredLine {
+    pub profile: ProfileRef,
+    pub name: String,
+    /// What it is and whose profile ignores it: "Steam AppId 431960 \u{00b7} Custom".
+    pub subtitle: String,
+    /// What "Stop ignoring" does with the profile, for its tooltip.
+    pub stop: String,
 }
 
 /// A game seen once that has no profile of its own yet.
@@ -539,10 +585,26 @@ pub struct DetectedLine {
     pub how: String,
     /// When it was played last: "2 h ago", "3 days ago".
     pub last: String,
+    /// The same, short, for a small card: "2 h", "3 d", "now".
+    pub last_short: String,
     /// "14 starts".
     pub starts: String,
     /// When it was played last (Unix time), to sort by.
     pub last_seen: u64,
+}
+
+/// `text` with each number kept to the word after it, and a "·" to the word before it: a
+/// line that wraps breaks between "14 h ago" and "5 starts", never inside them.
+pub fn keep_numbers(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    let mut before = ' ';
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let glued = c == ' ' && (before.is_ascii_digit() || chars.peek() == Some(&'\u{00b7}'));
+        kept.push(if glued { '\u{00a0}' } else { c });
+        before = c;
+    }
+    kept
 }
 
 /// How long ago, roughly, in a few words.
@@ -553,6 +615,16 @@ pub fn ago_text(seconds: u64) -> String {
         (hours, 0) => format!("{hours} h ago"),
         (_, 1) => "yesterday".to_string(),
         (_, days) => format!("{days} days ago"),
+    }
+}
+
+/// How long ago, as short as a small card needs it: "now" within the hour, "14 h", "31 d".
+pub fn ago_short(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    match (hours, hours / 24) {
+        (0, _) => "now".to_string(),
+        (hours, 0) => format!("{hours} h"),
+        (_, days) => format!("{days} d"),
     }
 }
 
@@ -590,6 +662,11 @@ fn detected(seen: &[protocol::SeenGame], list: &ProfileList, now: u64) -> Vec<De
             } else {
                 ago_text(now.saturating_sub(game.last_seen))
             },
+            last_short: if game.running {
+                "now".to_string()
+            } else {
+                ago_short(now.saturating_sub(game.last_seen))
+            },
             last_seen: game.last_seen,
             starts: match game.starts {
                 1 => "1 start".to_string(),
@@ -619,6 +696,8 @@ pub struct ProfileLine {
     pub own: String,
     /// When its game was started last, as GameCore saw it (Unix time); 0: never seen.
     pub last_played: u64,
+    /// The profile says `ignore = true`: what it matches is no game.
+    pub ignored: bool,
 }
 
 fn profile_table(list: &ProfileList) -> Vec<ProfileLine> {
@@ -674,6 +753,7 @@ fn profile_table(list: &ProfileList) -> Vec<ProfileLine> {
             makes: makes.to_string(),
             own,
             last_played: 0,
+            ignored: profile.ignored(),
         }
     };
     let mut lines: Vec<ProfileLine> = list
@@ -2295,7 +2375,8 @@ fn game_card(
 /// Who has a setting a profile asks for but that is not applied, from the daemon's reason:
 /// "Decided by scx_lavd" (what a sched_ext scheduler decides itself, also one GameCore did
 /// not start), "Decided by ananicy-cpp" (a rule of it), "Blocked by ananicy-cpp" (a scheduler
-/// it would get in the way of). None: none of these, the machine lacks it.
+/// it would get in the way of), "Managed by scx.service" (the scheduler is scx.service's,
+/// which GameCore never switches against). None: none of these, the machine lacks it.
 pub fn held_label(name: &str, reason: &str) -> Option<String> {
     let scheduler = reason
         .strip_prefix("not with ")
@@ -2312,6 +2393,9 @@ pub fn held_label(name: &str, reason: &str) -> Option<String> {
     }
     if name == "sched_ext" && reason.contains("ananicy") {
         return Some("Blocked by ananicy-cpp".to_string());
+    }
+    if name == "sched_ext" && reason.contains("scx.service") {
+        return Some("Managed by scx.service".to_string());
     }
     reason
         .contains("ananicy")
@@ -2670,10 +2754,41 @@ fn hardware_page(hardware: &Result<Hardware, String>) -> HardwarePage {
             row
         })
         .collect();
+    // a hybrid processor by its kinds of core; else by its L3 caches, where there are several
+    let cores = match &cpu.hybrid {
+        Some(hybrid) => [
+            ("Performance cores", Some(&hybrid.performance_cpus)),
+            ("Efficiency cores", Some(&hybrid.efficiency_cpus)),
+            ("Low-power cores", hybrid.low_power_cpus.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(title, cpus)| {
+            Some(CoreGroup {
+                title: title.to_string(),
+                detail: String::new(),
+                cpus: cpu_list(cpus?),
+            })
+        })
+        .filter(|group| !group.cpus.is_empty())
+        .collect(),
+        None if cpu.l3_caches.len() > 1 => cpu
+            .l3_caches
+            .iter()
+            .enumerate()
+            .map(|(index, cache)| CoreGroup {
+                title: format!("L3 cache {}", index + 1),
+                detail: size_text(cache.size_kb),
+                cpus: cpu_list(&cache.cpus),
+            })
+            .collect(),
+        None => Vec::new(),
+    };
     HardwarePage {
         error: None,
         processor,
         settings,
+        cpus: cpu.logical_cpus,
+        cores,
     }
 }
 
@@ -3142,7 +3257,51 @@ fn profiles(snapshot: &Snapshot, support: &Machine, now: u64) -> Profiles {
             table
         },
         detected: detected(&snapshot.seen, list, now),
+        ignored: ignored(list),
     }
+}
+
+/// The game profiles in effect that ignore their game, by name.
+fn ignored(list: &ProfileList) -> Vec<IgnoredLine> {
+    let mut lines: Vec<IgnoredLine> = list
+        .profiles
+        .iter()
+        .filter(|profile| profile.kind == Kind::Game && !profile.shadowed && profile.ignored())
+        .map(|profile| {
+            let key = profile.key.clone().unwrap_or_default();
+            let reference = profile_ref(profile, list);
+            let kind = if is_appid(&key) {
+                format!("Steam AppId {key}")
+            } else {
+                format!("Program {key}")
+            };
+            let source = source_pill(reference.source, reference.overrides)
+                .map(|pill| pill.text)
+                .unwrap_or_default();
+            let own = set_here(&profile.layer()).len();
+            let stop = match (crate::edit::stop_ignoring(profile, list), profile.source) {
+                (crate::edit::StopIgnoring::Delete(_), _) => {
+                    "Deletes this profile: the game gets the general profile again".to_string()
+                }
+                (_, protocol::Source::Config) => "Adds a version of yours without ignore; the \
+                     declarative profile stays as it is"
+                    .to_string(),
+                _ if own == 0 => "Switches ignore off and keeps the profile".to_string(),
+                _ => format!(
+                    "Switches ignore off and keeps the profile with its {own} own setting{}",
+                    if own == 1 { "" } else { "s" }
+                ),
+            };
+            IgnoredLine {
+                name: profile.name.clone().unwrap_or_else(|| key.clone()),
+                subtitle: format!("{kind} \u{00b7} {source}"),
+                stop,
+                profile: reference,
+            }
+        })
+        .collect();
+    lines.sort_by_key(|line| line.name.to_lowercase());
+    lines
 }
 
 /// A regex pattern made short enough for one line.
@@ -3793,6 +3952,29 @@ fn detection_rows(config: &Config) -> Vec<Row> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn how_long_ago_is_short_enough_for_a_small_card() {
+        assert_eq!(super::ago_short(600), "now");
+        assert_eq!(super::ago_short(14 * 3600), "14 h");
+        assert_eq!(super::ago_short(31 * 86400 + 5), "31 d");
+    }
+
+    #[test]
+    fn a_number_stays_with_its_word_and_a_dot_with_the_word_before() {
+        assert_eq!(
+            super::keep_numbers("14 h ago · 5 starts"),
+            "14\u{a0}h ago\u{a0}· 5\u{a0}starts"
+        );
+        assert_eq!(super::keep_numbers("By Steam"), "By Steam");
+    }
+
+    #[test]
+    fn a_list_of_cpus_is_read_as_the_kernel_writes_it() {
+        assert_eq!(super::cpu_list("0-3,8,10-11"), vec![0, 1, 2, 3, 8, 10, 11]);
+        assert_eq!(super::cpu_list(""), Vec::<u32>::new());
+        assert_eq!(super::cpu_list("x,2"), vec![2]);
+    }
+
     use super::*;
     use std::path::PathBuf;
 
@@ -4037,6 +4219,96 @@ mod tests {
             ]
         );
         assert_eq!(detected[0].starts, "1 start");
+    }
+
+    #[test]
+    fn an_ignored_game_leaves_the_detected_games_and_the_cards_for_a_part_of_its_own() {
+        let mut snapshot = socket_snapshot(true);
+        let now = 1_800_000_000;
+        let seen = |key: &str, name: &str| protocol::SeenGame {
+            key: key.to_string(),
+            name: name.to_string(),
+            by: "steam".to_string(),
+            last_seen: now,
+            starts: 1,
+            ..protocol::SeenGame::default()
+        };
+        snapshot.seen = vec![seen("1942280", "Brotato"), seen("1366540", "Dyson Sphere")];
+        let game = |key: &str, source: protocol::Source, value: serde_json::Value| {
+            let mut profile: protocol::Profile = serde_json::from_value(value).unwrap();
+            profile.kind = Kind::Game;
+            profile.key = Some(key.to_string());
+            profile.source = source;
+            profile
+        };
+        let list = snapshot.profiles.as_mut().unwrap();
+        // what "Ignore" on Brotato wrote; one the user filled in; one of the declarative file
+        list.profiles.extend([
+            game(
+                "1942280",
+                protocol::Source::State,
+                serde_json::json!({"name": "Brotato", "ignore": true}),
+            ),
+            game(
+                "launcher.exe",
+                protocol::Source::State,
+                serde_json::json!({"ignore": true, "nice": -5, "x3d_mode": "cache"}),
+            ),
+            game(
+                "431960",
+                protocol::Source::Config,
+                serde_json::json!({"name": "Wallpaper Engine", "ignore": true}),
+            ),
+        ]);
+        let profiles = pages(&snapshot, now).profiles;
+        // Brotato has a profile now: no longer detected
+        assert_eq!(
+            profiles
+                .detected
+                .iter()
+                .map(|line| line.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Dyson Sphere"]
+        );
+        assert_eq!(
+            profiles
+                .ignored
+                .iter()
+                .map(|line| (
+                    line.name.as_str(),
+                    line.subtitle.as_str(),
+                    line.stop.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "Brotato",
+                    "Steam AppId 1942280 \u{00b7} Custom",
+                    "Deletes this profile: the game gets the general profile again"
+                ),
+                (
+                    "launcher.exe",
+                    "Program launcher.exe \u{00b7} Custom",
+                    "Switches ignore off and keeps the profile with its 2 own settings"
+                ),
+                (
+                    "Wallpaper Engine",
+                    "Steam AppId 431960 \u{00b7} Declarative",
+                    "Adds a version of yours without ignore; the declarative profile stays as \
+                     it is"
+                ),
+            ]
+        );
+        // the table of all profiles still has them, marked; the games are not
+        let marked: Vec<(&str, bool)> = profiles
+            .table
+            .iter()
+            .filter(|line| matches!(line.profile.reference, Origin::Game { .. }))
+            .map(|line| (line.matches.as_str(), line.ignored))
+            .collect();
+        assert!(marked.contains(&("1942280", true)));
+        assert!(marked.contains(&("427520", false)));
+        assert!(marked.contains(&("wow.exe", false)));
     }
 
     #[test]
@@ -6233,6 +6505,18 @@ mod tests {
                 "sched_ext",
                 "scx_lavd is not started while ananicy-cpp runs: …",
                 "blocked by ananicy-cpp",
+            ),
+            (
+                "sched_ext",
+                "schedulers are managed by scx.service (scxcli), GameCore switches them only \
+                 through scx_loader",
+                "managed by scx.service",
+            ),
+            (
+                "sched_ext",
+                "scx_cosmos is running (not started by GameCore), and not through scx_loader \
+                 either (by hand, or by another tool): GameCore does not switch against it",
+                "decided by scx_cosmos",
             ),
         ] {
             assert_eq!(

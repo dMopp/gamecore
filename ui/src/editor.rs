@@ -466,6 +466,7 @@ pub fn open(
         .title("Matches right now")
         .visible(kind == Kind::Regex)
         .build();
+    crate::window::look::section(&matches);
     // what saving does, said only where it is not plain from the button
     let outcome = adw::PreferencesGroup::new();
 
@@ -1857,6 +1858,7 @@ fn running_games(editor: &Rc<Editor>, key_row: &adw::EntryRow) -> gtk::Box {
         .description("Games GameCore recognised when they started. Choose one to fill it in.")
         .visible(false)
         .build();
+    crate::window::look::section(&detected);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
@@ -1896,6 +1898,7 @@ fn running_games(editor: &Rc<Editor>, key_row: &adw::EntryRow) -> gtk::Box {
         .description("Choose one to fill in its key.")
         .visible(false)
         .build();
+    crate::window::look::section(&group);
     both.append(&group);
     both.append(&detected);
     let answer = editor
@@ -2100,6 +2103,7 @@ impl Editor {
             }
             card.append(&words);
             let group = adw::PreferencesGroup::builder().title("The game").build();
+            crate::window::look::section(&group);
             group.add(&card);
             self.aside.append(&group);
         }
@@ -2117,6 +2121,7 @@ impl Editor {
                 "Everything else is inherited"
             })
             .build();
+        crate::window::look::section(&so_far);
         for (_, title, value) in &set {
             let row = adw::ActionRow::builder()
                 .title(title)

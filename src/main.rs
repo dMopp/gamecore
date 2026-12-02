@@ -32,6 +32,7 @@ mod template_tests;
 mod testutil;
 mod units;
 mod user;
+mod watch;
 mod weight;
 
 use std::collections::BTreeMap;
@@ -357,10 +358,20 @@ fn seen_report(answer: &serde_json::Value, now: u64) -> String {
         .iter()
         .filter(|game| game["has_profile"] == serde_json::json!(false))
         .count();
+    // a daemon from before the key says nothing: not ignored
+    let ignored = games
+        .iter()
+        .filter(|game| game["ignored"] == serde_json::json!(true))
+        .count();
     let mut out = format!(
-        "Games seen starting, last started first ({} of at most {}; {without} without a profile):\n",
+        "Games seen starting, last started first ({} of at most {}; {without} without a profile{}):\n",
         games.len(),
-        answer["limit"]
+        answer["limit"],
+        if ignored > 0 {
+            format!(", {ignored} ignored")
+        } else {
+            String::new()
+        }
     );
     for game in &games {
         let text = |key: &str| game[key].as_str().unwrap_or_default().to_string();
@@ -387,7 +398,9 @@ fn seen_report(answer: &serde_json::Value, now: u64) -> String {
         if game["running"] == serde_json::json!(true) {
             facts.push("running".to_string());
         }
-        let profile = if game["has_profile"] == serde_json::json!(true) {
+        let profile = if game["ignored"] == serde_json::json!(true) {
+            "ignored: its game profile says ignore = true".to_string()
+        } else if game["has_profile"] == serde_json::json!(true) {
             "has a profile".to_string()
         } else if game["kind"] == "steam" {
             format!("no profile: [games.{key}]")
@@ -632,7 +645,9 @@ fn run(args: &[String]) -> Result<(), String> {
             service.after_scan(&mut daemon, server);
         }
 
-        let wake = Instant::now() + daemon.config().poll_interval;
+        // the next scan: after poll_interval, or at once when a game's process ends
+        let now = Instant::now();
+        let wake = daemon.next_scan(now, now + daemon.config().poll_interval);
         loop {
             // from here and not once per scan: the scan interval may be longer than the
             // interval systemd expects to hear from us in
@@ -645,8 +660,11 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             // Where the daemon used to sleep it now serves its socket: a tenth of a second
             // at most, less when a client wants something. `serve` never blocks on a client.
+            let exits = daemon.exit_fds();
             let Some(server) = &mut server else {
-                std::thread::sleep(Duration::from_millis(100));
+                if watch::wait(&exits, Duration::from_millis(100)) {
+                    break;
+                }
                 continue;
             };
             let mut context = api::Context {
@@ -655,14 +673,20 @@ fn run(args: &[String]) -> Result<(), String> {
                 hardware: &mut hardware,
                 scx: &mut scx,
             };
-            server.serve(Duration::from_millis(100), &mut |peer, method, params| {
-                service.handle(&mut context, peer, method, params)
-            });
+            let ended = server.serve(
+                Duration::from_millis(100),
+                &exits,
+                &mut |peer, method, params| service.handle(&mut context, peer, method, params),
+            );
             // what a connection held ends with it (a temporary override)
             #[cfg(feature = "measure")]
             service.closed(&mut context, server.take_closed());
             // a request changed the profiles: scan now, so the settings follow at once
             if service.take_rescan() {
+                break;
+            }
+            // a game's process ended: scan now, so that the game ends at once
+            if ended {
                 break;
             }
         }
@@ -2452,6 +2476,15 @@ Settings:
             seen_report(&serde_json::json!({"limit": 500, "games": []}), 0)
                 .starts_with("No game seen starting yet.")
         );
+        // an ignored game says so, and the head counts it
+        let mut ignored = answer.clone();
+        ignored["games"][1]["ignored"] = serde_json::json!(true);
+        let report = seen_report(&ignored, 7200 + 3 * 86_400);
+        assert!(report.starts_with(
+            "Games seen starting, last started first (2 of at most 500; 1 without a profile, \
+             1 ignored):\n"
+        ));
+        assert!(report.ends_with("alice; ignored: its game profile says ignore = true\n"));
         assert_eq!(ago(100, 100), "just now");
         assert_eq!(ago(4000, 100), "1 h ago");
         assert_eq!(ago(100_000, 0), "1 day ago");

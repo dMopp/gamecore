@@ -19,10 +19,16 @@
 //!                                                      running ananicy-cpp with a rule for wow.exe
 //!                                                      (and the schedulers it keeps from starting);
 //!                                                      the shown game's own profile with scx_lavd,
-//!                                                      nice not applied under it
+//!                                                      nice not applied under it;
+//!                                                      with scx-service too, scx.service runs
+//!                                                      scx_cosmos: the scheduler is not started
+//!                                                      and nice is decided by scx_cosmos
 //!   GAMECORE_MOCK_STATUS=FILE                          the status to report, as JSON, instead of asking
 //!                                                      `gamecore status --json`; a game's `since` of 0
 //!                                                      or less counts as seconds before now
+//!   GAMECORE_MOCK_HARDWARE=FILE                        the hardware to report, as JSON, instead of
+//!                                                      asking `gamecore hardware --json` (which a
+//!                                                      sandbox without systemd answers otherwise)
 //!   GAMECORE_MOCK_CUSTOM=daemon                        the user's own profiles from the running daemon;
 //!                                                      no process is started, nothing is set
 //!                                                      (default: all three)
@@ -217,8 +223,8 @@ fn main() {
             state.seen = Some(vec![
                 json!({"key": "1942280", "name": "Brotato", "by": "steam", "kind": "steam", "has_profile": false, "running": false, "user": "player",
                        "first_seen": now - 20 * day, "last_seen": now - 2 * 60 * 60, "starts": 14}),
-                json!({"key": "heroesofthestorm_x64.exe", "name": "Heroes of the Storm",
-                       "by": "regex", "kind": "program", "has_profile": false, "running": false, "user": "player", "regex": "wine-games",
+                // no profile of the example configuration matches these: they get the general one
+                json!({"key": "1794680", "name": "Vampire Survivors", "by": "steam", "kind": "steam", "has_profile": false, "running": false, "user": "player",
                        "first_seen": now - 9 * day, "last_seen": now - 3 * day, "starts": 5}),
                 json!({"key": "1366540", "name": "Dyson Sphere Program", "by": "steam", "kind": "steam", "has_profile": false, "running": false, "user": "player",
                        "first_seen": now - 40 * day, "last_seen": now - 31 * day, "starts": 2}),
@@ -254,6 +260,7 @@ fn main() {
         .collect();
     let ananicy = held.iter().any(|part| part == "ananicy");
     let scx = held.iter().any(|part| part == "scx");
+    let scx_service = held.iter().any(|part| part == "scx-service");
     if let (true, Some((key, name))) = (scx, &shown_game) {
         // the shown game's own profile: a scheduler, and nice, which it decides itself
         daemon.with(|state| {
@@ -275,6 +282,9 @@ fn main() {
             );
         });
     }
+    const SCX_SERVICE: &str = "two programs start sched_ext schedulers here: scx.service runs \
+                               one, and scx_loader is installed too; GameCore switches them only \
+                               through scx_loader and never against scx.service";
     const RULE: &str = "ananicy-cpp sets this for Wow.exe (rule in \
                         /etc/ananicy.d/00-default/Games/wow.rules, type Game)";
     let mut games = Value::Null;
@@ -340,13 +350,26 @@ fn main() {
             };
             // what is set in the profile but not applied, as the daemon says it
             let mut kept = serde_json::Map::new();
-            if scx {
+            if scx && scx_service {
+                kept.insert(
+                    "nice".into(),
+                    json!({"skipped": {"value": "-5", "reason":
+                    "scx_cosmos is running (not started by GameCore) and decides this itself \
+                     (it reads the nice value as a task's weight)"}}),
+                );
+                kept.insert(
+                    "sched_ext".into(),
+                    json!({"skipped": {"value": "scx_lavd/auto", "reason": SCX_SERVICE}}),
+                );
+            } else if scx {
                 kept.insert(
                     "nice".into(),
                     json!({"skipped": {"value": "-5", "reason":
                     "not with scx_lavd: it decides this itself (it reads the nice value as a \
                      task's weight)"}}),
                 );
+            }
+            if scx {
                 kept.insert(
                     "io_priority".into(),
                     json!({"set": "best-effort/0", "threads": 38,
@@ -384,7 +407,22 @@ fn main() {
                 }
             }
         }
-        let mut hardware = ask(&["hardware", "--json"]);
+        let mut hardware = match std::env::var_os("GAMECORE_MOCK_HARDWARE") {
+            Some(file) => std::fs::read(file)
+                .ok()
+                .and_then(|text| serde_json::from_slice::<Value>(&text).ok()),
+            None => ask(&["hardware", "--json"]),
+        };
+        if let (true, Some(hardware)) = (scx_service, hardware.as_mut()) {
+            // scx.service runs, and scx_loader is installed too (what `gamecore hardware` says)
+            hardware["settings"]["sched_ext"] = json!({
+                "state": "not_applicable", "reason": SCX_SERVICE,
+                "hint": "use one of the two: to let GameCore switch per game, stop and disable \
+                         scx.service (scxcli start default does both); to keep scx.service, \
+                         leave scx_scheduler out of the profiles",
+                "profile_key": "scx_scheduler", "forced": false, "values": []
+            });
+        }
         if let (true, Some(hardware)) = (ananicy, hardware.as_mut()) {
             // a running ananicy-cpp with CachyOS-like rules: nice for every game of type Game
             let offered: Vec<String> = hardware["settings"]["sched_ext"]["values"]

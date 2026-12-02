@@ -17,17 +17,22 @@
 # GAMECORE_SHOT_WIDTH and GAMECORE_SHOT_HEIGHT set the size of the screen (default 1600x1000).
 #
 # The pictures in docs/window.md come from runs at 1920x1080 (GAMECORE_SHOT_WIDTH=1920
-# GAMECORE_SHOT_HEIGHT=1080): one with GAMECORE_SHOT_GAME=1 GAMECORE_SHOT_HARDWARE=628 for
-# profiles and hardware, one with
-# GAMECORE_SHOT_MOCK for editor, assistant and detected, and the overview from a run with
-# GAMECORE_SHOT_MOCK, GAMECORE_SHOT_CONFIG=scripts/screenshots/overview.toml,
-# GAMECORE_SHOT_STATUS=scripts/screenshots/overview.json and GAMECORE_SHOT_OVERVIEW=770; then
-# `oxipng -o 4 --strip safe`.
+# GAMECORE_SHOT_HEIGHT=1080): profiles from one with the dry run alone; hardware, editor,
+# assistant and detected from one with GAMECORE_SHOT_MOCK
+# and GAMECORE_SHOT_HARDWARE_JSON (the machine's `gamecore hardware --json`); the overview from
+# one with GAMECORE_SHOT_MOCK, GAMECORE_SHOT_HARDWARE_JSON,
+# GAMECORE_SHOT_CONFIG=scripts/screenshots/overview.toml and
+# GAMECORE_SHOT_STATUS=scripts/screenshots/overview.json. Overview cut to 980 pixels, hardware
+# to 750; then `oxipng -o 4 --strip safe`.
 #
 # GAMECORE_SHOT_CONFIG=FILE puts another configuration than config.example.toml in place, and
 # GAMECORE_SHOT_STATUS=FILE has the stand-in report that status (GAMECORE_MOCK_STATUS) instead
 # of a game of its own; scripts/screenshots/overview.toml and overview.json make the overview
 # in docs/images/overview.png.
+#
+# GAMECORE_SHOT_HARDWARE_JSON=FILE has the stand-in report that hardware (GAMECORE_MOCK_HARDWARE),
+# made outside the sandbox with `gamecore hardware --json`: inside it systemd is not process 1,
+# and the CPU weight and the units would show as not available.
 #
 # GAMECORE_SHOT_MOCK=PATH takes the window's stand-in daemon (ui/examples/mock-daemon.rs, built
 # with `cargo build --example mock-daemon` in ui/) instead of a dry run: it shows Factorio of the
@@ -69,6 +74,7 @@ if [ "${1:-}" != --inside ]; then
     mkdir -m 700 "$work/xdg"
     cp "${GAMECORE_SHOT_CONFIG:-$repository/config.example.toml}" "$work/etc/config.toml"
     [ -z "${GAMECORE_SHOT_STATUS:-}" ] || cp "$GAMECORE_SHOT_STATUS" "$work/status.json"
+    [ -z "${GAMECORE_SHOT_HARDWARE_JSON:-}" ] || cp "$GAMECORE_SHOT_HARDWARE_JSON" "$work/hardware.json"
 
     bwrap --dev-bind / / \
         --bind "$work/etc" /etc/gamecore \
@@ -102,6 +108,9 @@ wait_for "$socket" "$work/daemon.log"
 window_socket=$socket
 if [ -n "$mock" ]; then
     window_socket=/run/gamecore/mock.sock
+    if [ -f "$work/hardware.json" ]; then
+        export GAMECORE_MOCK_HARDWARE=$work/hardware.json
+    fi
     if [ -f "$work/status.json" ]; then
         export GAMECORE_MOCK_STATUS=$work/status.json
     else
@@ -112,15 +121,11 @@ if [ -n "$mock" ]; then
     wait_for "$window_socket" "$work/mock.log"
 fi
 
-# GAMECORE_SHOT_GAME=1 adds what Wine makes of a Windows game: a process named after its .exe,
-# for which the example configuration has a game profile. (bash, because it does not mind what
-# it is called; the trailing ":" keeps it from turning into the sleep.) Off by default: a dry
-# run writes nothing, so next to a game the overview compares what the daemon would have set
-# with whatever the machine happens to be at, and reads "changed by something else".
-if [ -n "${GAMECORE_SHOT_GAME:-}" ]; then
-    (exec -a 'C:\Program Files (x86)\World of Warcraft\_retail_\Wow.exe' bash -c 'sleep 600; :') &
-    sleep 5 # longer than poll_interval: the daemon has seen it
-fi
+# No process with the name of a game is started here, not even in the sandbox: its own process
+# namespace hides the host's processes from the sandbox, not the sandbox's from the host, and a
+# GameCore service running on the host would take such a process for the game and switch its
+# settings. A running game in the pictures comes from the stand-in daemon's status
+# (GAMECORE_SHOT_STATUS), which no real process stands behind.
 
 # A runtime directory and a session bus of their own, so that the headless compositor is not
 # mistaken for the desktop's and a GameCore window open on the desktop (the program runs once

@@ -16,9 +16,12 @@ use gamecore_ui::protocol::{
 };
 use gamecore_ui::view::{self, Card, Editing, Pages, Pill, ProfileRef, Row, Tone};
 use gtk::{gdk, gio, glib};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::editor::{self, parse, Shared};
+
+/// Panels, section labels, figures and the small drawings of the pages.
+pub(crate) mod look;
 
 /// The Benchmark page (build feature `measure`).
 #[cfg(feature = "measure")]
@@ -28,112 +31,30 @@ mod benchmark;
 /// asks at once.
 const REFRESH: Duration = Duration::from_secs(2);
 
-const CSS: &str = "
-.gc-pill {
-  padding: 1px 9px;
-  border-radius: 999px;
-  font-size: 0.85em;
-  font-weight: 700;
-}
-.gc-pill.active  { color: var(--accent-color);  background: color-mix(in srgb, var(--accent-bg-color) 18%, transparent); }
-.gc-pill.good    { color: var(--success-color); background: color-mix(in srgb, var(--success-bg-color) 16%, transparent); }
-.gc-pill.warning { color: var(--warning-color); background: color-mix(in srgb, var(--warning-bg-color) 20%, transparent); }
-.gc-pill.neutral { background: color-mix(in srgb, currentColor 10%, transparent); }
-.gc-cover {
-  border-radius: 12px;
-  color: var(--accent-fg-color);
-  background: linear-gradient(160deg,
-    color-mix(in srgb, var(--accent-bg-color) 90%, black),
-    color-mix(in srgb, var(--accent-bg-color) 30%, var(--window-bg-color)));
-}
-.gc-cover .gc-initials { font-size: 2.4em; font-weight: 800; }
-.gc-cover .gc-name { font-weight: 700; }
-";
-
 /// The box the details beside a table are shown in.
 fn details_box() -> gtk::Box {
     gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
+        .spacing(16)
         .margin_top(12)
-        .margin_bottom(12)
-        .margin_start(12)
-        .margin_end(12)
+        .margin_bottom(20)
+        .margin_start(20)
+        .margin_end(20)
         .build()
-}
-
-/// Figures side by side, each a small tile: what it is, the figure large, a line below.
-fn stat_tiles(stats: &[(String, String, String)]) -> gtk::FlowBox {
-    let tiles = gtk::FlowBox::builder()
-        .homogeneous(true)
-        .min_children_per_line(1)
-        .max_children_per_line(8)
-        .selection_mode(gtk::SelectionMode::None)
-        .column_spacing(12)
-        .row_spacing(12)
-        .build();
-    for (title, value, note) in stats {
-        let content = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(2)
-            .margin_top(12)
-            .margin_bottom(12)
-            .margin_start(14)
-            .margin_end(14)
-            .build();
-        content.append(
-            &gtk::Label::builder()
-                .label(title)
-                .xalign(0.0)
-                .css_classes(["dim-label", "caption-heading"])
-                .build(),
-        );
-        content.append(
-            &gtk::Label::builder()
-                .label(value)
-                .xalign(0.0)
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                // a long name is cut, all of it in the tooltip: it sets the width of every tile
-                .max_width_chars(20)
-                .tooltip_text(value)
-                .css_classes(["title-3"])
-                .build(),
-        );
-        if !note.is_empty() {
-            let note = caption(note);
-            // a long remark wraps rather than widening every tile
-            note.set_max_width_chars(30);
-            content.append(&note);
-        }
-        tiles.append(
-            &gtk::FlowBoxChild::builder()
-                .child(&content)
-                .css_classes(["card"])
-                .focusable(false)
-                .build(),
-        );
-    }
-    tiles
 }
 
 /// What the details beside a table say about one of its lines: its state and all of its
 /// remark, with its links.
 fn row_details(details: &gtk::Box, row: &view::Row) {
-    while let Some(child) = details.first_child() {
-        details.remove(&child);
-    }
-    let group = adw::PreferencesGroup::builder().title(&row.title).build();
-    if let Some(pill) = &row.pill {
-        let state = adw::ActionRow::builder().title("Here").build();
-        state.add_suffix(&pill_widget(pill));
-        group.add(&state);
-    }
+    clear(details);
+    details.append(&sheet_title(&row.title, row.pill.as_ref()));
     if !row.value.is_empty() {
-        let value = adw::ActionRow::builder().title("Value").build();
-        value.add_suffix(&gtk::Label::new(Some(&row.value)));
-        group.add(&value);
+        details.append(&look::pairs(&[(
+            "Value".to_string(),
+            row.value.clone(),
+            String::new(),
+        )]));
     }
-    details.append(&group);
     let text = [Some(row.subtitle.clone()), row.tooltip.clone()]
         .into_iter()
         .flatten()
@@ -141,38 +62,155 @@ fn row_details(details: &gtk::Box, row: &view::Row) {
         .collect::<Vec<_>>()
         .join("\n\n");
     if !text.is_empty() {
-        details.append(
+        details.append(&sheet_text(&text));
+    }
+    details.append(&sheet_links(row.link.as_deref(), row.help));
+}
+
+/// Empty `details` for what they show next.
+fn clear(details: &gtk::Box) {
+    while let Some(child) = details.first_child() {
+        details.remove(&child);
+    }
+}
+
+/// The head of a sheet: what it is about, large, and its state beside.
+fn sheet_title(title: &str, pill: Option<&Pill>) -> gtk::Box {
+    let head = gtk::Box::builder().spacing(10).build();
+    head.append(
+        &gtk::Label::builder()
+            .label(title)
+            .xalign(0.0)
+            .wrap(true)
+            .hexpand(true)
+            .css_classes(["title-3"])
+            .build(),
+    );
+    if let Some(pill) = pill {
+        head.append(&pill_widget(pill));
+    }
+    head
+}
+
+/// The words of a sheet: smaller, to be read when wanted.
+fn sheet_text(text: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(text)
+        .wrap(true)
+        .xalign(0.0)
+        .selectable(true)
+        .css_classes(["gc-note"])
+        .build()
+}
+
+/// The links at the foot of a sheet: read more, troubleshooting.
+fn sheet_links(link: Option<&str>, help: Option<&str>) -> gtk::Box {
+    let links = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    if let Some(link) = link {
+        links.append(&link_icon(link));
+    }
+    if let Some(help) = help {
+        links.append(&help_button(help));
+    }
+    links
+}
+
+/// The picture of a game's card at exactly the size of a poster: Steam's picture, the user's
+/// own, or the initials. It never grows with what is below it on the card, and the cards of
+/// every part of the page have one size.
+fn card_picture(key: &str, name: &str, poster: (i32, i32)) -> gtk::Widget {
+    let picture: gtk::Widget =
+        game_picture(key, name, gamecore_ui::art::Art::Poster, poster.0, poster.1)
+            .map(|picture| picture.upcast())
+            .unwrap_or_else(|| initials_picture(name, poster.0, poster.1));
+    adw::Clamp::builder()
+        .maximum_size(poster.0)
+        .tightening_threshold(poster.0)
+        .halign(gtk::Align::Start)
+        .hexpand(false)
+        .child(&picture)
+        .build()
+        .upcast()
+}
+
+/// A card's name: at most two lines, broken only between words, else cut with "…" at its
+/// end; all of it in the tooltip. `room` is the width the name has on the card.
+fn card_name(name: &str, room: i32) -> gtk::Label {
+    let label = gtk::Label::builder()
+        .label(name)
+        .xalign(0.5)
+        .justify(gtk::Justification::Center)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::Word)
+        .lines(2)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .css_classes(["heading"])
+        .tooltip_text(name)
+        .build();
+    // A word too wide for the line is broken inside, and only on the first line can that
+    // happen: a later one starts the last line, which is cut with "…". So a first word too
+    // wide makes the name one line, cut at its end. Measured once the label has its font.
+    let first = name
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    label.connect_realize(move |label| {
+        let (width, _) = label.create_pango_layout(Some(&first)).pixel_size();
+        if width > room {
+            label.set_wrap(false);
+            label.set_lines(1);
+        }
+    });
+    label
+}
+
+/// A card's picture with its menu on its corner, so that the name below has the whole
+/// width of the card and stands centred under it.
+fn menu_on_picture(picture: &gtk::Widget, menu: &gtk::MenuButton) -> gtk::Overlay {
+    menu.set_halign(gtk::Align::End);
+    menu.set_valign(gtk::Align::Start);
+    menu.set_margin_top(4);
+    menu.set_margin_end(4);
+    menu.add_css_class("osd");
+    menu.add_css_class("circular");
+    let overlay = gtk::Overlay::builder()
+        .child(picture)
+        .halign(gtk::Align::Center)
+        .build();
+    overlay.add_overlay(menu);
+    overlay
+}
+
+/// The one dimmed line under the name on a small card: short, the whole of it in `tip`; in
+/// the rare case it still does not fit (a very large font), cut at its end.
+fn card_line_short(text: &str, tip: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(view::keep_numbers(text))
+        .xalign(0.5)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .tooltip_text(tip)
+        .css_classes(["dim-label", "caption"])
+        .build()
+}
+
+/// The small dimmed lines under a card's name, one each: they wrap between words where the
+/// card is narrow or the font large, and are never cut short.
+fn card_lines(lines: &[String]) -> gtk::Box {
+    let lines_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    for line in lines {
+        lines_box.append(
             &gtk::Label::builder()
-                .label(&text)
+                .label(view::keep_numbers(line))
+                .xalign(0.5)
+                .justify(gtk::Justification::Center)
                 .wrap(true)
-                .xalign(0.0)
-                .selectable(true)
-                .css_classes(["dim-label"])
+                .wrap_mode(gtk::pango::WrapMode::Word)
+                .css_classes(["dim-label", "caption"])
                 .build(),
         );
     }
-    let links = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    if let Some(link) = &row.link {
-        links.append(&link_icon(link));
-    }
-    if let Some(help) = row.help {
-        links.append(&help_button(help));
-    }
-    details.append(&links);
-}
-
-/// A small dimmed line below a card's title, on two lines rather than cut short.
-fn caption(text: &str) -> gtk::Label {
-    gtk::Label::builder()
-        .label(text)
-        .xalign(0.0)
-        .wrap(true)
-        .wrap_mode(gtk::pango::WrapMode::WordChar)
-        .lines(2)
-        .ellipsize(gtk::pango::EllipsizeMode::End)
-        .tooltip_text(text)
-        .css_classes(["dim-label", "caption"])
-        .build()
+    lines_box
 }
 
 /// A running game's name without the key the daemon adds to it ("Name (Steam 123)",
@@ -261,15 +299,16 @@ impl Page {
     fn new() -> Page {
         let column = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .spacing(18)
-            .margin_top(12)
-            .margin_bottom(18)
-            .margin_start(18)
-            .margin_end(18)
+            .spacing(28)
+            .margin_top(18)
+            .margin_bottom(28)
+            .margin_start(24)
+            .margin_end(24)
             .build();
         Page {
             root: gtk::ScrolledWindow::builder()
                 .child(&column)
+                .css_classes(["gc-page"])
                 // what does not fit a narrow window scrolls rather than being cut off
                 .hscrollbar_policy(gtk::PolicyType::Automatic)
                 .vexpand(true)
@@ -284,6 +323,8 @@ impl Page {
             self.column.remove(group);
         }
         for group in &groups {
+            // calm at first sight: section labels, the longer words behind an "i"
+            look::quiet(group);
             self.column.append(group);
         }
         *self.groups.borrow_mut() = groups;
@@ -295,7 +336,7 @@ fn idle_hero() -> gtk::Widget {
     let card = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(6)
-        .css_classes(["card"])
+        .css_classes(["gc-panel", "gc-tight"])
         .build();
     let inner = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -330,18 +371,11 @@ fn idle_hero() -> gtk::Widget {
     card.upcast()
 }
 
-/// A picture of a game from what this machine has of it (see `art`), filling
-/// `width`×`height`; None without one.
-pub(crate) fn game_picture(
-    key: &str,
-    name: &str,
-    art: gamecore_ui::art::Art,
-    width: i32,
-    height: i32,
-) -> Option<gtk::Picture> {
-    // where the picture is, looked up once: the sources are files that do not change while
-    // the window is open, and a page of a hundred games would read them a hundred times
-    let found = PICTURES.with(|known| {
+/// Where the picture of a game is on this machine, if anywhere, looked up once: the sources
+/// are files that do not change while the window is open, and a page of a hundred games would
+/// read them a hundred times.
+fn picture_path(key: &str, name: &str, art: gamecore_ui::art::Art) -> Option<std::path::PathBuf> {
+    PICTURES.with(|known| {
         known
             .borrow_mut()
             .entry((
@@ -351,7 +385,19 @@ pub(crate) fn game_picture(
             ))
             .or_insert_with(|| gamecore_ui::art::picture_here(key, name, art))
             .clone()
-    })?;
+    })
+}
+
+/// A picture of a game from what this machine has of it (see `art`), filling
+/// `width`×`height`; None without one.
+pub(crate) fn game_picture(
+    key: &str,
+    name: &str,
+    art: gamecore_ui::art::Art,
+    width: i32,
+    height: i32,
+) -> Option<gtk::Picture> {
+    let found = picture_path(key, name, art)?;
     // made before: at once; else the card is there now and its picture follows, so that a page
     // of a hundred games opens without waiting for a hundred pictures
     let known = TEXTURES.with(|made| made.borrow().get(&(found.clone(), width, height)).cloned());
@@ -475,15 +521,21 @@ fn jump_button(label: &str) -> gtk::Button {
                 .label(label)
                 .build(),
         )
-        .css_classes(["flat"])
+        .css_classes(["flat", "gc-jump"])
         .tooltip_text(format!("Go to {label}"))
         .build()
 }
 
-/// Whether what the page holds is taller than the window shows of it.
-fn scrolls(root: &gtk::ScrolledWindow) -> bool {
-    let adjustment = root.vadjustment();
-    adjustment.upper() > adjustment.page_size() + 1.0
+/// The jumps to the parts of a page are shown while two or more of them are: one alone
+/// leads nowhere.
+fn show_jumps(jumps: &gtk::Box) {
+    let mut shown = 0;
+    let mut child = jumps.first_child();
+    while let Some(button) = child {
+        shown += usize::from(button.is_visible());
+        child = button.next_sibling();
+    }
+    jumps.set_visible(shown >= 2);
 }
 
 /// What the user chose about the window, kept for the next start.
@@ -663,17 +715,9 @@ pub(crate) fn initials_picture(name: &str, width: i32, height: i32) -> gtk::Widg
             .css_classes(["gc-initials"])
             .build(),
     );
-    content.append(
-        &gtk::Label::builder()
-            .label(name)
-            .wrap(true)
-            .justify(gtk::Justification::Center)
-            .lines(3)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .css_classes(["gc-name"])
-            .build(),
-    );
+    // the name stands beside or below the card everywhere: here it is only the tooltip
     let card = gtk::Box::builder()
+        .tooltip_text(name)
         .css_classes(["gc-cover"])
         .width_request(width)
         .height_request(height)
@@ -685,58 +729,35 @@ pub(crate) fn initials_picture(name: &str, width: i32, height: i32) -> gtk::Widg
 
 /// What the details beside the table say about one setting right now.
 fn setting_details(details: &gtk::Box, line: &view::SettingLine) {
-    while let Some(child) = details.first_child() {
-        details.remove(&child);
-    }
-    let group = adw::PreferencesGroup::builder().title(&line.title).build();
-    for (title, value) in [
-        ("Now", &line.now),
-        ("Normal", &line.normal),
-        ("Set by", &line.by),
-    ] {
-        let row = adw::ActionRow::builder().title(title).build();
-        row.add_suffix(&gtk::Label::new(Some(value)));
-        group.add(&row);
-    }
-    if let Some(pill) = &line.pill {
-        let row = adw::ActionRow::builder().title("Note").build();
-        row.add_suffix(&pill_widget(pill));
-        group.add(&row);
-    }
-    details.append(&group);
+    clear(details);
+    details.append(&sheet_title(&line.title, line.pill.as_ref()));
+    details.append(&look::pairs(&[
+        ("Now".to_string(), line.now.clone(), String::new()),
+        ("Normal".to_string(), line.normal.clone(), String::new()),
+        ("Set by".to_string(), line.by.clone(), String::new()),
+    ]));
     if !line.chain.is_empty() {
-        let chain = adw::PreferencesGroup::builder()
-            .title("Where it comes from")
+        let chain = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .margin_top(6)
             .build();
+        chain.append(&look::label("Where it comes from"));
         for step in &line.chain {
-            chain.add(
-                &adw::ActionRow::builder()
-                    .title(step)
-                    .use_markup(false)
-                    .title_lines(3)
+            chain.append(
+                &gtk::Label::builder()
+                    .label(step)
+                    .xalign(0.0)
+                    .wrap(true)
                     .build(),
             );
         }
         details.append(&chain);
     }
     if !line.details.is_empty() {
-        let about = gtk::Label::builder()
-            .label(line.details.join("\n"))
-            .wrap(true)
-            .xalign(0.0)
-            .selectable(true)
-            .css_classes(["dim-label"])
-            .build();
-        details.append(&about);
+        details.append(&sheet_text(&line.details.join("\n")));
     }
-    let links = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    if let Some(link) = &line.link {
-        links.append(&link_icon(link));
-    }
-    if let Some(help) = line.help {
-        links.append(&help_button(help));
-    }
-    details.append(&links);
+    details.append(&sheet_links(line.link.as_deref(), line.help));
 }
 
 /// How one line of a table looks.
@@ -752,6 +773,63 @@ struct LineStyle {
     accent: Option<usize>,
     /// A column shown dimmed: it says something of little weight.
     faint: Option<usize>,
+    /// A column in the colour of success: the setting works.
+    good: Option<usize>,
+}
+
+/// A table or a set of cards whose chosen one has its details in a sheet.
+enum Chooser {
+    Lines(glib::WeakRef<gtk::SingleSelection>),
+    Cards(glib::WeakRef<gtk::FlowBox>),
+}
+
+impl Chooser {
+    /// How many are chosen in it.
+    fn chosen(&self) -> usize {
+        match self {
+            Chooser::Lines(lines) => lines.upgrade().map_or(0, |lines| {
+                usize::from(lines.selected() != gtk::INVALID_LIST_POSITION)
+            }),
+            Chooser::Cards(cards) => cards
+                .upgrade()
+                .map_or(0, |cards| cards.selected_children().len()),
+        }
+    }
+
+    fn unchoose(&self) {
+        match self {
+            Chooser::Lines(lines) => {
+                if let Some(lines) = lines.upgrade() {
+                    lines.set_selected(gtk::INVALID_LIST_POSITION);
+                }
+            }
+            Chooser::Cards(cards) => {
+                if let Some(cards) = cards.upgrade() {
+                    cards.unselect_all();
+                }
+            }
+        }
+    }
+}
+
+/// What a sheet says while nothing is chosen; pinned beside the content, it is open anyway.
+fn nothing_chosen(text: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(text)
+        .wrap(true)
+        .margin_top(24)
+        .margin_start(12)
+        .margin_end(12)
+        .css_classes(["dim-label"])
+        .build()
+}
+
+/// The details in `details` give way to the words for nothing chosen.
+fn show_nothing_chosen(details: &gtk::Box) {
+    while let Some(child) = details.first_child() {
+        details.remove(&child);
+    }
+    details.append(&nothing_chosen("Choose a line to see its details here."));
 }
 
 /// A table of single-line rows with a header, in the style of the platform: `columns` are
@@ -766,24 +844,26 @@ fn table(
     let styles = Rc::new(styles.to_vec());
     let indices: Vec<String> = (0..rows.len()).map(|index| index.to_string()).collect();
     let model = gtk::StringList::new(&indices.iter().map(String::as_str).collect::<Vec<_>>());
-    let selection = gtk::SingleSelection::new(Some(model));
+    // nothing chosen until a line is clicked: a chosen line is one whose details are open
+    let selection = gtk::SingleSelection::builder()
+        .model(&model)
+        .autoselect(false)
+        .can_unselect(true)
+        .build();
+    selection.set_selected(gtk::INVALID_LIST_POSITION);
     let view = gtk::ColumnView::builder()
         .model(&selection)
         .show_row_separators(true)
         .reorderable(false)
-        .css_classes(["data-table", "card"])
+        .css_classes(["data-table", "card", "gc-table"])
         .build();
     for (column, (title, width)) in columns.iter().enumerate() {
         let factory = gtk::SignalListItemFactory::new();
-        // the column that explains wraps to two lines rather than being cut at once
-        let explains = matches!(*title, "Why" | "What it found");
+        // one line each, all of it in the tooltip and the details: a calm table
         factory.connect_setup(move |_, item| {
             let label = gtk::Label::builder()
                 .xalign(0.0)
                 .ellipsize(gtk::pango::EllipsizeMode::End)
-                .wrap(explains)
-                .wrap_mode(gtk::pango::WrapMode::WordChar)
-                .lines(if explains { 2 } else { 1 })
                 .build();
             item.downcast_ref::<gtk::ListItem>()
                 .expect("a list item")
@@ -812,9 +892,11 @@ fn table(
                 };
                 label.set_tooltip_text((!tip.is_empty()).then_some(tip));
                 for (class, on) in [
-                    ("heading", style.heading),
+                    ("gc-label", style.heading),
+                    ("gc-group", style.heading),
                     ("dim-label", style.dim || style.faint == Some(column)),
                     ("accent", style.accent == Some(column)),
+                    ("success", style.good == Some(column)),
                 ] {
                     if on {
                         label.add_css_class(class);
@@ -825,7 +907,7 @@ fn table(
             }
         });
         let column_view = gtk::ColumnViewColumn::builder()
-            .title(*title)
+            .title(title.to_uppercase())
             .factory(&factory)
             .expand(*width < 0)
             .resizable(true)
@@ -867,7 +949,7 @@ fn settings_table(
             continue;
         }
         rows.push(vec![
-            group.title().to_string(),
+            group.title().to_uppercase(),
             String::new(),
             String::new(),
             String::new(),
@@ -881,7 +963,7 @@ fn settings_table(
         for index in members {
             let line = &lines[index];
             rows.push(vec![
-                format!("    {}", line.title),
+                line.title.clone(),
                 line.now.clone(),
                 line.normal.clone(),
                 line.by.clone(),
@@ -898,6 +980,7 @@ fn settings_table(
                 accent: line.changed.then_some(1),
                 // a profile asked for what the setting was anyway, or acts only in a game
                 faint: ((line.by_gamecore && !line.changed) || line.upcoming).then_some(3),
+                good: None,
             });
             shown.push(Some(index));
         }
@@ -919,6 +1002,12 @@ fn settings_table(
 struct Ui {
     /// The pages with details beside them, by name: narrow, the details slide in.
     splits: RefCell<Vec<(&'static str, adw::OverlaySplitView)>>,
+    /// What can be chosen on the pages with a sheet, by page: while the sheet is closed,
+    /// nothing in it is chosen.
+    choosers: RefCell<Vec<(&'static str, Chooser)>>,
+    /// The line last chosen on a page with a sheet, by its title: chosen again when the page
+    /// is made anew while the sheet is open.
+    chosen_lines: RefCell<Vec<(&'static str, String)>>,
     /// Shows the details of the page shown while they slide in.
     details_button: gtk::ToggleButton,
     window: adw::ApplicationWindow,
@@ -989,7 +1078,7 @@ pub fn open(app: &adw::Application, source: Source, trace: bool) {
         gtk::IconTheme::for_display(&display)
             .add_search_path(concat!(env!("CARGO_MANIFEST_DIR"), "/../data/icons"));
         let provider = gtk::CssProvider::new();
-        provider.load_from_string(CSS);
+        provider.load_from_string(look::CSS);
         gtk::style_context_add_provider_for_display(
             &display,
             &provider,
@@ -1053,6 +1142,8 @@ pub fn open(app: &adw::Application, source: Source, trace: bool) {
         games_shown: Cell::new(0),
         keep_shown: RefCell::new(Vec::new()),
         splits: RefCell::new(Vec::new()),
+        choosers: RefCell::new(Vec::new()),
+        chosen_lines: RefCell::new(Vec::new()),
         details_button: gtk::ToggleButton::builder()
             .icon_name("sidebar-show-right-symbolic")
             .tooltip_text("Details")
@@ -1092,6 +1183,9 @@ pub fn open(app: &adw::Application, source: Source, trace: bool) {
         .add_named(&overview_split, Some("content"));
     // a profile is edited in a wider sheet
     ui.beside.set_vexpand(true);
+    ui.beside.set_child(Some(&nothing_chosen(
+        "Choose a profile to see and change it here.",
+    )));
     let profiles_split = sheet_split(&ui, &ui.profiles.root, &ui.beside, (600.0, 1100.0, 0.5));
 
     ui.stack.add_titled_with_icon(
@@ -1307,6 +1401,19 @@ pub fn open(app: &adw::Application, source: Source, trace: bool) {
         ("profiles", profiles_split.clone()),
         ("hardware", hardware_split.clone()),
     ];
+    // a sheet closed - by Escape, its button or a click beside it -: nothing stays chosen
+    for (page, split) in ui.splits.borrow().iter() {
+        let page = *page;
+        split.connect_show_sidebar_notify(glib::clone!(
+            #[weak]
+            ui,
+            move |split| {
+                if !split.shows_sidebar() {
+                    ui.sheet_closed(page);
+                }
+            }
+        ));
+    }
     for breakpoint in [&folded, &phone] {
         breakpoint.add_setter(&ui.split, "collapsed", Some(&true.to_value()));
     }
@@ -1470,6 +1577,19 @@ pub fn open(app: &adw::Application, source: Source, trace: bool) {
     ));
     window.add_action(&show_details);
 
+    // Close them, as their close button does.
+    let hide_details = gio::SimpleAction::new("hide-details", None);
+    hide_details.connect_activate(glib::clone!(
+        #[weak]
+        ui,
+        move |_, _| {
+            if let Some(split) = ui.shown_split() {
+                split.set_show_sidebar(false);
+            }
+        }
+    ));
+    window.add_action(&hide_details);
+
     // Measure every page: is what it holds wider than the room it has? For the tests and the
     // pictures of the window; it prints one line per page.
     let check_widths = gio::SimpleAction::new("check-widths", None);
@@ -1549,22 +1669,6 @@ pub fn open(app: &adw::Application, source: Source, trace: bool) {
     ));
     window.add_action(&check_widths);
 
-    // the jumps of the profiles page are there while the page is taller than the window
-    let adjustment = ui.profiles.root.vadjustment();
-    for property in ["upper", "page-size"] {
-        adjustment.connect_notify_local(
-            Some(property),
-            glib::clone!(
-                #[weak]
-                ui,
-                move |_, _| {
-                    if let Some(jumps) = ui.profiles_jumps.borrow().as_ref() {
-                        jumps.set_visible(scrolls(&ui.profiles.root));
-                    }
-                }
-            ),
-        );
-    }
     // Jump to a part of the profiles page by a word of its jump ("games", "detected"), as
     // its button does: for scripts and tests.
     let profiles_jump = gio::SimpleAction::new("profiles-jump", Some(glib::VariantTy::STRING));
@@ -1783,7 +1887,7 @@ impl Ui {
         if self.trace {
             // what the widgets show now, not what was asked for
             println!(
-                "state view={} games={} title={:?} profiles={} editing={} power={:?} keep={:?} template={:?} matched={} hints={} steam={}",
+                "state view={} games={} title={:?} profiles={} editing={} power={:?} keep={:?} template={:?} matched={} hints={} steam={} chosen={}",
                 self.overview_stack.visible_child_name().unwrap_or_default(),
                 self.games_shown.get(),
                 if pages.overview.problem.is_some() {
@@ -1831,6 +1935,12 @@ impl Ui {
                     .steam
                     .as_ref()
                     .map_or(0, |note| note.apps.len()),
+                // lines and cards chosen: none while no sheet is open
+                self.choosers
+                    .borrow()
+                    .iter()
+                    .map(|(_, chooser)| chooser.chosen())
+                    .sum::<usize>(),
             );
         }
         *shown = Some(pages);
@@ -1898,6 +2008,11 @@ impl Ui {
         self.games_shown.set(overview.games.len());
         groups.push(games);
 
+        // at a glance: how much GameCore changed, where the values come from, the hints
+        let glance = adw::PreferencesGroup::new();
+        glance.add(&self.overview_glance(overview));
+        groups.push(glance);
+
         // every setting with its value now, its normal value and where the value comes from
         let settings = adw::PreferencesGroup::builder()
             .title("Settings right now")
@@ -1917,25 +2032,31 @@ impl Ui {
         });
         let lines = overview.table.clone();
         let details = self.overview_details.clone();
+        let titles = shown
+            .iter()
+            .map(|index| {
+                index
+                    .and_then(|index| lines.get(index))
+                    .map(|line| line.title.clone())
+            })
+            .collect();
         let show = move |selection: &gtk::SingleSelection| {
             let line = shown
                 .get(selection.selected() as usize)
                 .copied()
                 .flatten()
                 .and_then(|index| lines.get(index));
-            if let Some(line) = line {
-                setting_details(&details, line);
+            match line {
+                Some(line) => setting_details(&details, line),
+                None => show_nothing_chosen(&details),
             }
         };
-        // the first setting, not the heading of its group
-        selection.set_selected(pick.map_or(1, |line| line as u32));
+        if let Some(line) = pick {
+            selection.set_selected(line as u32);
+        }
         show(&selection);
         selection.connect_selected_notify(show);
-        selection.connect_selected_notify(glib::clone!(
-            #[weak(rename_to = ui)]
-            self,
-            move |_| ui.reveal_details("overview")
-        ));
+        self.choose_with_sheet("overview", &selection, titles);
         settings.add(&view);
         groups.push(settings);
 
@@ -1980,21 +2101,6 @@ impl Ui {
             }
             more.add(&row);
         }
-        if let Some(hints) = overview.advice {
-            let row = adw::ActionRow::builder()
-                .title(match hints {
-                    0 => "Advice: no hints".to_string(),
-                    1 => "Advice: 1 hint".to_string(),
-                    n => format!("Advice: {n} hints"),
-                })
-                .subtitle("What else could be set up for games on this machine")
-                .activatable(true)
-                .build();
-            row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
-            let stack = self.stack.clone();
-            row.connect_activated(move |_| stack.set_visible_child_name("advice"));
-            more.add(&row);
-        }
         if more.first_child().is_some() {
             groups.push(more);
         }
@@ -2006,13 +2112,126 @@ impl Ui {
         self.overview_stack.set_visible_child_name("content");
     }
 
+    /// Under the game: what GameCore changed, the figure and each value, and the hints of
+    /// the Advice page beside it.
+    fn overview_glance(self: &Rc<Self>, overview: &view::Overview) -> gtk::Box {
+        let changed: Vec<&view::SettingLine> = overview
+            .table
+            .iter()
+            .filter(|line| line.group.is_some() && line.changed)
+            .collect();
+        let left = look::panel("", None);
+        let figure = look::figure(
+            "Changed by GameCore",
+            &changed.len().to_string(),
+            if overview.games.is_empty() {
+                "No game is running"
+            } else if changed.is_empty() {
+                "Every setting is at its normal value"
+            } else {
+                "for the game that runs"
+            },
+            look::Tint::Accent,
+        );
+        // what it changed, value by value; the table below has the rest
+        const SHOWN: usize = 6;
+        let list = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .hexpand(true)
+            .valign(gtk::Align::Center)
+            .build();
+        if !changed.is_empty() {
+            // two columns while there is room: the values use the width of the panel
+            list.append(&look::pairs_in_columns(
+                &changed
+                    .iter()
+                    .take(SHOWN)
+                    .map(|line| {
+                        (
+                            line.title.clone(),
+                            line.now.clone(),
+                            format!("Normal: {} \u{00b7} set by {}", line.normal, line.by),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                2,
+            ));
+            if changed.len() > SHOWN {
+                list.append(
+                    &gtk::Label::builder()
+                        .label(format!(
+                            "and {} more in the table below",
+                            changed.len() - SHOWN
+                        ))
+                        .xalign(0.0)
+                        .css_classes(["gc-note"])
+                        .build(),
+                );
+            }
+        }
+        // less room: the values below the figure rather than cut short beside it
+        left.append(&look::beside(&figure, &list, 2));
+
+        let open = gtk::Button::builder()
+            .icon_name("go-next-symbolic")
+            .tooltip_text("Open Advice")
+            .valign(gtk::Align::Start)
+            .css_classes(["flat", "circular"])
+            .build();
+        name_icon_button(&open, "Open Advice");
+        let stack = self.stack.clone();
+        open.connect_clicked(move |_| stack.set_visible_child_name("advice"));
+        let (value, note, tint) = match overview.advice {
+            None => (
+                "\u{2014}".to_string(),
+                "The advice could not be read",
+                look::Tint::Plain,
+            ),
+            Some(0) => ("0".to_string(), "Nothing more to set up", look::Tint::Good),
+            Some(hints) => (
+                hints.to_string(),
+                "What else could be set up for games here",
+                look::Tint::Warning,
+            ),
+        };
+        let hints = look::figure("Advice", &value, note, tint);
+        hints.set_hexpand(true);
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        top.append(&hints);
+        top.append(&open);
+        let right = look::panel("", None);
+        right.set_hexpand(false);
+        right.set_size_request(260, -1);
+        right.append(&top);
+
+        let row = gtk::Box::builder().spacing(16).build();
+        row.append(&left);
+        row.append(&right);
+        // narrow: one below the other
+        let weak = row.downgrade();
+        adapt(move |narrow| {
+            let Some(row) = weak.upgrade() else {
+                return false;
+            };
+            row.set_orientation(if narrow >= 3 {
+                gtk::Orientation::Vertical
+            } else {
+                gtk::Orientation::Horizontal
+            });
+            true
+        });
+        row
+    }
+
     /// The running game, large: its picture, title, time and profile, and the button that
     /// keeps its settings in a game profile. What it changed is in the table below.
     fn game_hero(self: &Rc<Self>, card: &Card) -> gtk::Widget {
         let hero = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(24)
-            .css_classes(["card"])
+            .css_classes(["gc-panel", "gc-tight"])
+            .overflow(gtk::Overflow::Hidden)
             .build();
         let name = hero_name(card);
         let picture: gtk::Widget =
@@ -2040,6 +2259,13 @@ impl Ui {
             .valign(gtk::Align::Center)
             .hexpand(true)
             .build();
+        text.append(&pill_widget(&Pill {
+            text: "Running".to_string(),
+            tone: Tone::Good,
+        }));
+        text.last_child()
+            .expect("the pill")
+            .set_halign(gtk::Align::Start);
         text.append(
             &gtk::Label::builder()
                 .label(&name)
@@ -2100,46 +2326,45 @@ impl Ui {
             .orientation(gtk::Orientation::Vertical)
             .spacing(6)
             .build();
-        let picture: gtk::Widget = game_picture(
-            &line.matches,
-            &line.name,
-            gamecore_ui::art::Art::Poster,
-            poster.0,
-            poster.1,
-        )
-        .map(|picture| picture.upcast())
-        .unwrap_or_else(|| initials_picture(&line.name, poster.0, poster.1));
-        content.append(&picture);
+        let small = self.small_cards.get();
+        let menu = self.card_menu(&line.profile, editing, Some(&line.name));
+        let picture = card_picture(&line.matches, &line.name, poster);
+        // the menu on the corner of the picture: nothing beside the name, centred below
+        content.append(&menu_on_picture(&picture, &menu));
         let title = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         let words = gtk::Box::new(gtk::Orientation::Vertical, 0);
         words.set_hexpand(true);
-        // a long name on two lines rather than cut short
-        words.append(
-            &gtk::Label::builder()
-                .label(&line.name)
-                .xalign(0.0)
-                .wrap(true)
-                .wrap_mode(gtk::pango::WrapMode::WordChar)
-                .lines(2)
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .css_classes(["heading"])
-                .tooltip_text(&line.name)
-                .build(),
-        );
-        for text in [
-            line.source.clone(),
-            match line.own.as_str() {
-                "none" => "Inherits all".to_string(),
-                "\u{2014}" => "Not a game".to_string(),
-                "1" => "1 own setting".to_string(),
-                count => format!("{count} own settings"),
-            },
-        ] {
-            words.append(&caption(&text));
+        words.append(&card_name(&line.name, poster.0));
+        // two quiet lines under the name: where it comes from, and how much it sets itself
+        let own = match line.own.as_str() {
+            "none" => "inherits all".to_string(),
+            "\u{2014}" => "not a game".to_string(),
+            "1" => "1 own setting".to_string(),
+            count => format!("{count} own settings"),
+        };
+        // a small card: one short line at its foot, the rest in its tooltip; a large one: two
+        // quiet lines under the name
+        let short = small.then(|| {
+            let text = match line.own.as_str() {
+                "none" | "\u{2014}" => own.clone(),
+                "1" => "1 setting".to_string(),
+                count => format!("{count} settings"),
+            };
+            card_line_short(&text, &format!("{} \u{00b7} {own}", line.source))
+        });
+        if short.is_none() {
+            words.append(&card_lines(&[line.source.clone(), own]));
         }
         title.append(&words);
-        title.append(&self.card_menu(&line.profile, editing, Some(&line.name)));
+
         content.append(&title);
+        if let Some(short) = &short {
+            // at the foot of the card: the same height in every card of the row, whether the
+            // name above takes one line or two
+            short.set_vexpand(true);
+            short.set_valign(gtk::Align::End);
+            content.append(short);
+        }
         // the size of a poster, however large the picture is
         gtk::FlowBoxChild::builder()
             .child(
@@ -2164,39 +2389,93 @@ impl Ui {
             .orientation(gtk::Orientation::Vertical)
             .spacing(6)
             .build();
-        let picture: gtk::Widget = game_picture(
-            &line.key,
-            &line.name,
-            gamecore_ui::art::Art::Poster,
-            poster.0,
-            poster.1,
-        )
-        .map(|picture| picture.upcast())
-        .unwrap_or_else(|| initials_picture(&line.name, poster.0, poster.1));
-        content.append(&picture);
+        let small = self.small_cards.get();
+        let menu = self.detected_menu(line, editing);
+        let picture = card_picture(&line.key, &line.name, poster);
+        // the menu on the corner of the picture: nothing beside the name, centred below
+        content.append(&menu_on_picture(&picture, &menu));
         let title = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         let words = gtk::Box::new(gtk::Orientation::Vertical, 0);
         words.set_hexpand(true);
-        words.append(
-            &gtk::Label::builder()
-                .label(&line.name)
-                .xalign(0.0)
-                .wrap(true)
-                .wrap_mode(gtk::pango::WrapMode::WordChar)
-                .lines(2)
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .css_classes(["heading"])
-                .tooltip_text(&line.name)
-                .build(),
-        );
-        for text in [
-            line.how.clone(),
-            format!("{} \u{00b7} {}", line.last, line.starts),
-        ] {
-            words.append(&caption(&text));
+        words.append(&card_name(&line.name, poster.0));
+        // two quiet lines: how it was recognised, and when it was played and how often
+        // a small card: when and how often in one short line below, all of it in the tooltip
+        let short = small.then(|| {
+            card_line_short(
+                &format!("{} \u{00b7} {}", line.last_short, line.starts),
+                &format!(
+                    "{} \u{00b7} {} \u{00b7} {}",
+                    line.how, line.last, line.starts
+                ),
+            )
+        });
+        if short.is_none() {
+            words.append(&card_lines(&[
+                line.how.clone(),
+                format!("{} \u{00b7} {}", line.last, line.starts),
+            ]));
         }
         title.append(&words);
-        // what else: its picture, or forget it was seen
+
+        content.append(&title);
+        if let Some(short) = &short {
+            content.append(short);
+        }
+        let (key, name) = (line.key.clone(), line.name.clone());
+        let add = self.button("Add profile", editing, move |ui| ui.add_seen(&key, &name));
+        add.set_halign(gtk::Align::Center);
+        if small {
+            // a small card: the button as an icon, its words in the tooltip, on one line
+            add.set_icon_name("list-add-symbolic");
+            name_icon_button(&add, "Add profile");
+            if add.is_sensitive() {
+                add.set_tooltip_text(Some("Add profile"));
+            }
+        } else {
+            // with a large font its words wrap rather than widen the card past the poster
+            add.set_child(Some(
+                &gtk::Label::builder()
+                    .label("Add profile")
+                    .wrap(true)
+                    .wrap_mode(gtk::pango::WrapMode::Word)
+                    .justify(gtk::Justification::Center)
+                    .build(),
+            ));
+        }
+        // what is above the button takes what the row's highest card has, so that the
+        // buttons line up: the short line of a small card sits right above the button, at one
+        // height in every card of the row; on a large card the name takes the room
+        match &short {
+            Some(short) => {
+                short.set_vexpand(true);
+                short.set_valign(gtk::Align::End);
+            }
+            None => {
+                title.set_vexpand(true);
+                title.set_valign(gtk::Align::Start);
+            }
+        }
+        content.append(&add);
+        gtk::FlowBoxChild::builder()
+            .child(
+                &adw::Clamp::builder()
+                    .maximum_size(poster.0)
+                    .tightening_threshold(poster.0)
+                    .child(&content)
+                    .build(),
+            )
+            // the card fills its row; it does not make the page expand
+            .vexpand(false)
+            .build()
+    }
+
+    /// What else can be done to a game seen once: choose its picture, forget it was seen,
+    /// or ignore it as no game.
+    fn detected_menu(
+        self: &Rc<Self>,
+        line: &view::DetectedLine,
+        editing: &Editing,
+    ) -> gtk::MenuButton {
         let actions = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(6)
@@ -2215,6 +2494,12 @@ impl Ui {
         actions.append(&choose);
         let forgotten = line.key.clone();
         actions.append(&self.button("Forget", editing, move |ui| ui.forget(&forgotten)));
+        let (ignored, named) = (line.key.clone(), line.name.clone());
+        let ignore = self.button("Ignore", editing, move |ui| ui.ignore(&ignored, &named));
+        ignore.set_tooltip_text(Some(
+            "Not a game: GameCore leaves it alone, it gets no settings at all",
+        ));
+        actions.append(&ignore);
         let menu = gtk::MenuButton::builder()
             .icon_name("view-more-symbolic")
             .tooltip_text("More")
@@ -2223,26 +2508,43 @@ impl Ui {
             .popover(&gtk::Popover::builder().child(&actions).build())
             .build();
         name_icon_button(&menu, "More");
-        title.append(&menu);
-        content.append(&title);
+        menu
+    }
+
+    /// A game seen once that has no picture on this machine, as one compact line: its
+    /// initials small, its name, how and when it was seen, and the button that gives it a
+    /// profile. A poster's card would be large for two letters.
+    fn detected_row(
+        self: &Rc<Self>,
+        line: &view::DetectedLine,
+        editing: &Editing,
+    ) -> adw::ActionRow {
+        let row = adw::ActionRow::builder()
+            .title(&line.name)
+            .subtitle(format!(
+                "{} \u{00b7} {} \u{00b7} {}",
+                line.how, line.last, line.starts
+            ))
+            .subtitle_lines(1)
+            .use_markup(false)
+            .build();
+        let initials = initials_picture(&line.name, 40, 40);
+        initials.add_css_class("gc-small");
+        // its own size: the words inside would otherwise widen it across the line
+        initials.set_hexpand(false);
+        initials.set_halign(gtk::Align::Start);
+        initials.set_valign(gtk::Align::Center);
+        initials.set_margin_top(6);
+        initials.set_margin_bottom(6);
+        row.add_prefix(&initials);
         let (key, name) = (line.key.clone(), line.name.clone());
         let add = self.button("Add profile", editing, move |ui| ui.add_seen(&key, &name));
-        add.set_halign(gtk::Align::Start);
-        // the words take what the row's highest card has, so that the buttons line up
-        title.set_vexpand(true);
-        title.set_valign(gtk::Align::Start);
-        content.append(&add);
-        gtk::FlowBoxChild::builder()
-            .child(
-                &adw::Clamp::builder()
-                    .maximum_size(poster.0)
-                    .tightening_threshold(poster.0)
-                    .child(&content)
-                    .build(),
-            )
-            // the card fills its row; it does not make the page expand
-            .vexpand(false)
-            .build()
+        add.set_valign(gtk::Align::Center);
+        row.add_suffix(&add);
+        let menu = self.detected_menu(line, editing);
+        menu.set_valign(gtk::Align::Center);
+        row.add_suffix(&menu);
+        row
     }
 
     /// What can be done to a profile besides changing it: duplicate it, delete one's own; for
@@ -2323,14 +2625,8 @@ impl Ui {
             group.add(&row);
             return vec![group];
         }
-        let processor = adw::PreferencesGroup::builder().title("Processor").build();
-        processor.add(&stat_tiles(
-            &page
-                .processor
-                .iter()
-                .map(|row| (row.title.clone(), row.value.clone(), row.subtitle.clone()))
-                .collect::<Vec<_>>(),
-        ));
+        let processor = adw::PreferencesGroup::new();
+        processor.add(&self.hardware_glance(page));
         let settings = adw::PreferencesGroup::builder()
             .title("Settings on this machine")
             .description(
@@ -2353,50 +2649,181 @@ impl Ui {
                     .unwrap_or_default();
                 let why = why.join(" ");
                 let dim = matches!(state.as_str(), "No effect here" | "Not available");
+                // why it works or not: in the tooltip and the details, not as a wall of text
                 (
                     vec![
                         row.title.clone(),
                         state,
-                        why.clone(),
                         key.join(" ")
                             .trim_start_matches("Profile key:")
                             .trim()
                             .to_string(),
                     ],
                     LineStyle {
-                        tip: Some((2, why)),
+                        tip: Some((0, why)),
                         dim,
+                        good: row
+                            .pill
+                            .as_ref()
+                            .is_some_and(|pill| pill.tone == Tone::Good)
+                            .then_some(1),
                         ..LineStyle::default()
                     },
                 )
             })
             .unzip();
         let (view, selection) = table(
-            &[
-                ("Setting", 240),
-                ("Here", 150),
-                ("Why", -1),
-                ("Profile key", 190),
-            ],
+            &[("Setting", -1), ("Here", 220), ("Profile key", 220)],
             &rows,
             &styles,
         );
         let lines = page.settings.clone();
         let details = self.hardware_details.clone();
-        let show = move |selection: &gtk::SingleSelection| {
-            if let Some(row) = lines.get(selection.selected() as usize) {
-                row_details(&details, row);
-            }
+        let titles = lines.iter().map(|row| Some(row.title.clone())).collect();
+        let show = move |selection: &gtk::SingleSelection| match lines
+            .get(selection.selected() as usize)
+        {
+            Some(row) => row_details(&details, row),
+            None => show_nothing_chosen(&details),
         };
         show(&selection);
         selection.connect_selected_notify(show);
-        selection.connect_selected_notify(glib::clone!(
-            #[weak(rename_to = ui)]
-            self,
-            move |_| ui.reveal_details("hardware")
-        ));
+        self.choose_with_sheet("hardware", &selection, titles);
         settings.add(&view);
         vec![processor, settings]
+    }
+
+    /// The top of the hardware page: the processor in a few lines, the rest folded away; its
+    /// CPUs as a map; and how many settings work here.
+    fn hardware_glance(self: &Rc<Self>, page: &view::HardwarePage) -> gtk::Box {
+        // what the map shows, and what is seldom needed, goes under "Other processor info"
+        let on_map = |title: &str| {
+            !page.cores.is_empty() && (title.starts_with("L3 cache") || title.ends_with(" cores"))
+        };
+        let seldom = |title: &str| {
+            matches!(title, "Split-lock detection" | "Bus-lock detection") || on_map(title)
+        };
+        let line = |row: &Row| {
+            let value = if row.title == "Power" && !row.subtitle.is_empty() {
+                format!("{} \u{00b7} {}", row.value, row.subtitle)
+            } else {
+                row.value.clone()
+            };
+            (row.title.clone(), value, view::tidy(&row.subtitle))
+        };
+        let main: Vec<_> = page
+            .processor
+            .iter()
+            .filter(|row| !seldom(&row.title))
+            .map(line)
+            .collect();
+        let mut other: Vec<_> = page
+            .processor
+            .iter()
+            .filter(|row| seldom(&row.title))
+            .map(line)
+            .collect();
+        if let Some(vendor) = page.processor.iter().find(|row| row.title == "Vendor") {
+            if !vendor.subtitle.is_empty() {
+                other.insert(
+                    0,
+                    (
+                        "Family and model".to_string(),
+                        vendor.subtitle.clone(),
+                        String::new(),
+                    ),
+                );
+            }
+        }
+        let processor = look::panel("Processor", None);
+        processor.append(&look::pairs(&main));
+        if !other.is_empty() {
+            let more = look::pairs(&other);
+            more.set_margin_top(10);
+            processor.append(
+                &gtk::Expander::builder()
+                    .label("Other processor info")
+                    .child(&more)
+                    .build(),
+            );
+        }
+
+        let mut panels: Vec<gtk::Widget> = vec![processor.upcast()];
+        if !page.cores.is_empty() {
+            let cores = look::panel(
+                if page.cores[0].title.starts_with("L3") {
+                    "CPUs by L3 cache"
+                } else {
+                    "CPUs by kind of core"
+                },
+                None,
+            );
+            let groups: Vec<look::Cores> = page
+                .cores
+                .iter()
+                .map(|group| look::Cores {
+                    title: &group.title,
+                    detail: &group.detail,
+                    cpus: &group.cpus,
+                })
+                .collect();
+            cores.append(&look::core_map(page.cpus, &groups));
+            panels.push(cores.upcast());
+        }
+
+        // how many of the settings GameCore knows work on this machine
+        let tone_of = |row: &Row| row.pill.as_ref().map(|pill| pill.tone);
+        let works = page
+            .settings
+            .iter()
+            .filter(|row| tone_of(row) == Some(Tone::Good))
+            .count();
+        let support = look::panel("", None);
+        support.append(&look::figure(
+            "Works here",
+            &format!("{works} of {}", page.settings.len()),
+            "settings GameCore knows",
+            look::Tint::Good,
+        ));
+        let marks = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .margin_top(6)
+            .build();
+        for (tint, tone, text) in [
+            (look::Tint::Good, Some(Tone::Good), "work here"),
+            (
+                look::Tint::Plain,
+                Some(Tone::Neutral),
+                "no effect or not available",
+            ),
+            (
+                look::Tint::Warning,
+                Some(Tone::Warning),
+                "forced without effect",
+            ),
+        ] {
+            let count = page
+                .settings
+                .iter()
+                .filter(|row| tone_of(row) == tone)
+                .count();
+            if count == 0 {
+                continue;
+            }
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            line.append(&look::mark(tint));
+            line.append(
+                &gtk::Label::builder()
+                    .label(format!("{count} {text}"))
+                    .xalign(0.0)
+                    .build(),
+            );
+            marks.append(&line);
+        }
+        support.append(&marks);
+        panels.push(support.upcast());
+        look::row(&panels)
     }
 
     fn advice_groups(self: &Rc<Self>, page: &view::AdvicePage) -> Vec<adw::PreferencesGroup> {
@@ -2425,30 +2852,30 @@ impl Ui {
         for card in &page.hints {
             hints.add(&self.tip_row(card, true));
         }
-        // the figures first, as on the other pages
+        // the figures first, as on the other pages: the hints large, the rest counted beside
         let figures = adw::PreferencesGroup::new();
-        figures.add(&stat_tiles(&[
-            (
-                "Hints".to_string(),
-                page.hints.len().to_string(),
-                "Worth setting up".to_string(),
-            ),
-            (
-                "Fine".to_string(),
-                page.fine.len().to_string(),
-                "Nothing to do".to_string(),
-            ),
-            (
-                "Not applicable".to_string(),
-                page.not_applicable.len().to_string(),
-                "This machine lacks what it is about".to_string(),
-            ),
-            (
-                "Hidden".to_string(),
-                page.hidden.len().to_string(),
-                "Still checked".to_string(),
-            ),
-        ]));
+        let panel = look::panel("", None);
+        let (note, tint) = match page.hints.len() {
+            0 => ("Nothing more to set up", look::Tint::Good),
+            _ => ("Worth setting up for games here", look::Tint::Warning),
+        };
+        panel.append(&look::summary(
+            look::figure("Hints", &page.hints.len().to_string(), note, tint),
+            &[
+                (look::Tint::Good, page.fine.len(), "fine, nothing to do"),
+                (
+                    look::Tint::Plain,
+                    page.not_applicable.len(),
+                    "not applicable on this machine",
+                ),
+                (
+                    look::Tint::Plain,
+                    page.hidden.len(),
+                    "hidden, still checked",
+                ),
+            ],
+        ));
+        figures.add(&panel);
         let mut groups = vec![figures, hints];
         if !page.hidden.is_empty() {
             let hidden = adw::PreferencesGroup::builder()
@@ -2484,11 +2911,13 @@ impl Ui {
                 )
             })
             .unzip();
-        let (view, _) = table(
+        let (view, selection) = table(
             &[("Check", 320), ("State", 150), ("What it found", -1)],
             &rows,
             &styles,
         );
+        // no details to open: nothing to choose either, the tooltip says the rest
+        view.set_model(Some(&gtk::NoSelection::new(selection.model())));
         view.set_sensitive(true);
         rest.add(&view);
         if !page.fine.is_empty() || !page.not_applicable.is_empty() {
@@ -2563,11 +2992,8 @@ impl Ui {
         ));
         buttons.append(&toggle);
         expander.add_row(&button_row(&buttons));
-        // the hints are open unless the user closed them; hidden ones stay closed
+        // closed at first, the title says what was found: opened, it stays open
         let key = format!("tip-{}", card.id);
-        if open && !self.closed_tips.borrow().contains(&key) {
-            self.expanded.borrow_mut().insert(key.clone());
-        }
         self.remember_expansion(&expander, &key);
         let closed = self.closed_tips.clone();
         expander.connect_expanded_notify(move |expander| {
@@ -2611,15 +3037,10 @@ impl Ui {
         // Why nothing can be changed, and what is odd about the profiles, come first.
         groups.extend(self.note_groups(&profiles.notes));
 
-        // where the profiles come from, before the first of them
-        groups.push(
-            adw::PreferencesGroup::builder()
-                .description(&profiles.source)
-                .build(),
-        );
-        if let Some(note) = &profiles.template {
-            groups.push(self.template_group(note));
-        }
+        // where the profiles come from: a footnote at the end of the page
+        let source = adw::PreferencesGroup::builder()
+            .description(&profiles.source)
+            .build();
         // every profile: the general and the regex ones as a short list, the games as cards -
         // or all of them in one list; the one chosen is edited beside it
         let head = adw::PreferencesGroup::builder()
@@ -2730,7 +3151,11 @@ impl Ui {
                 by_name
             }
         });
-        let game_count = lines.len() - first_game;
+        // an ignored game is no game: it has a small part of its own further down
+        let game_count = lines[first_game..]
+            .iter()
+            .filter(|line| !line.ignored)
+            .count();
         let is_game = |line: &view::ProfileLine| {
             matches!(
                 line.profile.reference,
@@ -2816,17 +3241,25 @@ impl Ui {
             .valign(gtk::Align::Start)
             .build();
         let mut shown = Vec::new();
-        for line in lines.iter().filter(|line| is_game(line)) {
+        for line in lines.iter().filter(|line| is_game(line) && !line.ignored) {
             let card = self.game_card(line, editing);
             games.append(&card);
             shown.push((line.profile.reference.clone(), games.clone(), card));
         }
         games_group.add(&games);
         if shown.is_empty() {
-            games_group.set_description(Some(
-                "No game has a profile of its own yet: every game gets the general profile. \
-                 Add one with New game, or from a game GameCore has seen.",
-            ));
+            // the empty state stays in sight: it says what to do
+            games_group.add(
+                &gtk::Label::builder()
+                    .label(
+                        "No game has a profile of its own yet: every game gets the general \
+                         profile. Add one with New game, or from a game GameCore has seen.",
+                    )
+                    .wrap(true)
+                    .xalign(0.0)
+                    .css_classes(["dim-label"])
+                    .build(),
+            );
         }
 
         // a card chosen: none of the short list; a line of the short list chosen: no card
@@ -2889,11 +3322,8 @@ impl Ui {
         }
 
         // keep the profile that was chosen, also when the page is made anew
-        let chosen = self
-            .chosen_profile
-            .borrow()
-            .clone()
-            .or_else(|| lines.first().map(|line| line.profile.reference.clone()));
+        // chosen only while its sheet is open: closing it forgets the profile
+        let chosen = self.chosen_profile.borrow().clone();
         if let Some(chosen) = &chosen {
             if let Some((_, games, card)) =
                 shown.iter().find(|(reference, _, _)| reference == chosen)
@@ -2918,6 +3348,14 @@ impl Ui {
                 }
             });
         }
+        self.keep_choosers(
+            "profiles",
+            vec![
+                Chooser::Lines(rules.1.downgrade()),
+                Chooser::Lines(everything.1.downgrade()),
+                Chooser::Cards(games.downgrade()),
+            ],
+        );
         for (list, cards) in [(&rules, Some(games.clone())), (&everything, None)] {
             let listed = list.4.clone();
             let all = lines.clone();
@@ -2986,14 +3424,15 @@ impl Ui {
         let to_games = jump(format!("Games ({game_count})"), &games_group);
         let to_list = jump(format!("All profiles ({})", lines.len()), &list_group);
         head.add(&jumps);
-        jumps.set_visible(false);
+        // there whenever the page has two parts or more to jump to, with large cards and small
+        // ones alike - not only while it is taller than the window
         let weak = jumps.downgrade();
-        let root = self.profiles.root.downgrade();
         glib::idle_add_local_once(move || {
-            if let (Some(jumps), Some(root)) = (weak.upgrade(), root.upgrade()) {
-                jumps.set_visible(scrolls(&root));
+            if let Some(jumps) = weak.upgrade() {
+                show_jumps(&jumps);
             }
         });
+        let jumps_shown = jumps.downgrade();
         *self.profiles_jumps.borrow_mut() = Some(jumps);
         // cards or list, as the user left it
         let show_list = {
@@ -3007,6 +3446,9 @@ impl Ui {
                 to_games.set_visible(!list);
                 to_list.set_visible(list);
                 size.set_visible(!list);
+                if let Some(jumps) = jumps_shown.upgrade() {
+                    show_jumps(&jumps);
+                }
             }
         };
         // as the user left it; the first time, the cards
@@ -3037,7 +3479,8 @@ impl Ui {
                 .title(format!("Detected games ({})", profiles.detected.len()))
                 .description(
                     "GameCore recognised these games when they started; they get the general \
-                     profile. Add a profile to give one settings of its own.",
+                     profile. Add a profile to give one settings of its own, or ignore one that \
+                     is no game from its menu.",
                 )
                 .build();
             let cards = gtk::FlowBox::builder()
@@ -3053,10 +3496,27 @@ impl Ui {
             if !self.by_last_played.get() {
                 detected.sort_by_key(|line| line.name.to_lowercase());
             }
+            // a game with a picture as a poster's card; one without as a compact line
+            let rows = gtk::ListBox::builder()
+                .selection_mode(gtk::SelectionMode::None)
+                .css_classes(["boxed-list"])
+                .build();
             for line in &detected {
-                cards.append(&self.detected_card(line, editing));
+                if picture_path(&line.key, &line.name, gamecore_ui::art::Art::Poster).is_some() {
+                    cards.append(&self.detected_card(line, editing));
+                } else {
+                    rows.append(&self.detected_row(line, editing));
+                }
             }
-            detected_group.add(&cards);
+            if cards.first_child().is_some() {
+                detected_group.add(&cards);
+            }
+            if rows.first_child().is_some() {
+                if cards.first_child().is_some() {
+                    rows.set_margin_top(16);
+                }
+                detected_group.add(&rows);
+            }
             // its jump, after the others
             if let Some(jumps) = self.profiles_jumps.borrow().as_ref() {
                 let button = jump_button(&format!("Detected games ({})", profiles.detected.len()));
@@ -3080,6 +3540,59 @@ impl Ui {
                 jumps.append(&button);
             }
             groups.push(detected_group);
+        }
+
+        // games GameCore leaves alone: findable, and to be taken back
+        if !profiles.ignored.is_empty() {
+            let title = format!("Ignored ({})", profiles.ignored.len());
+            let ignored_group = adw::PreferencesGroup::builder()
+                .title(&title)
+                .description(
+                    "Their game profile says ignore = true: GameCore leaves these programs \
+                     alone, they get no settings, not even those of the general profile.",
+                )
+                .build();
+            for line in &profiles.ignored {
+                let row = adw::ActionRow::builder()
+                    .title(&line.name)
+                    .subtitle(&line.subtitle)
+                    .use_markup(false)
+                    .build();
+                let target = line.profile.clone();
+                let stop = self.button("Stop ignoring", editing, move |ui| {
+                    ui.stop_ignoring(&target)
+                });
+                if editing_allowed {
+                    stop.set_tooltip_text(Some(&line.stop));
+                }
+                row.add_suffix(&stop);
+                let menu = self.card_menu(&line.profile, editing, Some(&line.name));
+                menu.set_valign(gtk::Align::Center);
+                row.add_suffix(&menu);
+                ignored_group.add(&row);
+            }
+            if let Some(jumps) = self.profiles_jumps.borrow().as_ref() {
+                let button = jump_button(&title);
+                let (group, root, column) = (
+                    ignored_group.downgrade(),
+                    self.profiles.root.downgrade(),
+                    self.profiles.column.downgrade(),
+                );
+                button.connect_clicked(move |_| {
+                    let (Some(group), Some(root), Some(column)) =
+                        (group.upgrade(), root.upgrade(), column.upgrade())
+                    else {
+                        return;
+                    };
+                    if let Some(at) =
+                        group.compute_point(&column, &gtk::graphene::Point::new(0.0, 0.0))
+                    {
+                        root.vadjustment().set_value(f64::from(at.y()) - 12.0);
+                    }
+                });
+                jumps.append(&button);
+            }
+            groups.push(ignored_group);
         }
 
         if !profiles.options.is_empty() {
@@ -3111,6 +3624,11 @@ impl Ui {
             options.add(&folded);
             groups.push(options);
         }
+        // the wine template's list: worth knowing, seldom needed - below the profiles
+        if let Some(note) = &profiles.template {
+            groups.push(self.template_group(note));
+        }
+        groups.push(source);
         groups
     }
 
@@ -3496,15 +4014,93 @@ impl Ui {
 
     /// Something was chosen whose details are beside it: while they slide in, they come.
     fn reveal_details(&self, page: &str) {
-        let split = self
-            .splits
+        if let Some(split) = self.split_of(page).filter(|split| split.is_collapsed()) {
+            split.set_show_sidebar(true);
+        }
+    }
+
+    /// The sheet of `page`, if it has one.
+    fn split_of(&self, page: &str) -> Option<adw::OverlaySplitView> {
+        self.splits
             .borrow()
             .iter()
             .find(|(name, _)| *name == page)
-            .map(|(_, split)| split.clone());
-        if let Some(split) = split.filter(|split| split.is_collapsed()) {
-            split.set_show_sidebar(true);
+            .map(|(_, split)| split.clone())
+    }
+
+    /// What can be chosen on `page` now, in place of what the page held before.
+    fn keep_choosers(&self, page: &'static str, choosers: Vec<Chooser>) {
+        let mut all = self.choosers.borrow_mut();
+        all.retain(|(shown, _)| *shown != page);
+        all.extend(choosers.into_iter().map(|chooser| (page, chooser)));
+    }
+
+    /// The sheet of `page` is closed: nothing on the page stays chosen.
+    fn sheet_closed(&self, page: &str) {
+        self.chosen_lines
+            .borrow_mut()
+            .retain(|(shown, _)| *shown != page);
+        if page == "profiles" {
+            *self.chosen_profile.borrow_mut() = None;
         }
+        // not borrowed while they let go: that tells their pages
+        let choosers: Vec<Chooser> = self
+            .choosers
+            .borrow()
+            .iter()
+            .filter(|(shown, _)| *shown == page)
+            .map(|(_, chooser)| match chooser {
+                Chooser::Lines(lines) => Chooser::Lines(lines.clone()),
+                Chooser::Cards(cards) => Chooser::Cards(cards.clone()),
+            })
+            .collect();
+        for chooser in choosers {
+            chooser.unchoose();
+        }
+    }
+
+    /// A table whose chosen line has its details in the sheet of `page`: choosing a line opens
+    /// the sheet; made anew while the sheet is open, the line chosen before is chosen again.
+    /// `titles`: by line of the table, what names it (None: a heading, never chosen).
+    fn choose_with_sheet(
+        self: &Rc<Self>,
+        page: &'static str,
+        selection: &gtk::SingleSelection,
+        titles: Vec<Option<String>>,
+    ) {
+        let open = self
+            .split_of(page)
+            .is_some_and(|split| split.shows_sidebar());
+        let before = self
+            .chosen_lines
+            .borrow()
+            .iter()
+            .find(|(shown, _)| *shown == page)
+            .map(|(_, title)| title.clone());
+        if let Some(line) = before.filter(|_| open).and_then(|before| {
+            titles
+                .iter()
+                .position(|title| title.as_deref() == Some(before.as_str()))
+        }) {
+            selection.set_selected(line as u32);
+        }
+        selection.connect_selected_notify(glib::clone!(
+            #[weak(rename_to = ui)]
+            self,
+            move |selection| {
+                let Some(title) = titles.get(selection.selected() as usize).cloned().flatten()
+                else {
+                    return;
+                };
+                {
+                    let mut chosen = ui.chosen_lines.borrow_mut();
+                    chosen.retain(|(shown, _)| *shown != page);
+                    chosen.push((page, title));
+                }
+                ui.reveal_details(page);
+            }
+        ));
+        self.keep_choosers(page, vec![Chooser::Lines(selection.downgrade())]);
     }
 
     /// A profile chosen on the profiles page, as a card or in the list: it is remembered and,
@@ -3609,6 +4205,70 @@ impl Ui {
                         ui.shared.worker.ask();
                     }
                     Ok(Err(error)) => ui.report("The game was not forgotten", &error),
+                    Err(_) => {}
+                }
+            }
+        ));
+    }
+
+    /// Leave a game seen once alone: a game profile of its own with `ignore = true`, as
+    /// "Add profile" would write one. It moves from the detected games to the ignored ones.
+    fn ignore(self: &Rc<Self>, key: &str, name: &str) {
+        let Some((list, _, _)) = self.start() else {
+            return;
+        };
+        if list
+            .in_effect(&gamecore_ui::model::Origin::Game {
+                key: key.to_string(),
+            })
+            .is_some()
+        {
+            // a profile came since: never write over it
+            self.toast("The game has a profile by now.");
+            return;
+        }
+        let params = edit::ignore_params(key, name, list.revision);
+        self.profile_call(
+            "profiles.set",
+            params,
+            "Ignored: GameCore leaves it alone",
+            "The game was not ignored",
+        );
+    }
+
+    /// Let GameCore look after an ignored game again: delete the profile "Ignore" made, or
+    /// switch `ignore` off in one that holds more, so that nothing of it is lost.
+    fn stop_ignoring(self: &Rc<Self>, target: &ProfileRef) {
+        let Some((list, _, _)) = self.start() else {
+            return;
+        };
+        let Some(profile) = Ui::find(&list, target) else {
+            self.toast("The profile is gone.");
+            return;
+        };
+        let (method, params) = match edit::stop_ignoring(&profile, &list) {
+            edit::StopIgnoring::Delete(params) => ("profiles.delete", params),
+            edit::StopIgnoring::Unset(params) => ("profiles.set", params),
+        };
+        self.profile_call(
+            method,
+            params,
+            "No longer ignored",
+            "The game is still ignored",
+        );
+    }
+
+    /// Change the profiles without the editor; the new list comes with the daemon's event.
+    fn profile_call(self: &Rc<Self>, method: &str, params: Value, done: &str, failed: &str) {
+        let answer = self.shared.worker.call(method, params);
+        let (done, failed) = (done.to_string(), failed.to_string());
+        glib::spawn_future_local(glib::clone!(
+            #[strong(rename_to = ui)]
+            self,
+            async move {
+                match answer.recv().await {
+                    Ok(Ok(_)) => ui.toast(&done),
+                    Ok(Err(error)) => ui.report(&failed, &error),
                     Err(_) => {}
                 }
             }
@@ -4023,7 +4683,7 @@ fn help_icon(section: &str, tooltip: &str) -> gtk::LinkButton {
     button
 }
 
-fn pill_widget(pill: &Pill) -> gtk::Label {
+pub(crate) fn pill_widget(pill: &Pill) -> gtk::Label {
     gtk::Label::builder()
         .label(&pill.text)
         .valign(gtk::Align::Center)

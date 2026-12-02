@@ -101,7 +101,7 @@ After a connection was closed a client connects again and reads the state anew.
 `hello` returns `protocol`, a whole number, now `2`. Within one version only things are
 added: methods, keys in results, events, error codes. A client must ignore keys and events it
 does not know. Anything that would break a client that follows this document raises the number.
-Within 0.1.x the protocol stays compatible: every 0.1 release speaks version 2.
+0.2.0 keeps the socket protocol (version 2) of 0.1.0 and only adds to it.
 
 ### What version 2 changed
 
@@ -150,7 +150,8 @@ Only keys were added, so the number stayed:
   the key `override` of a game in `status.games[]` and the game events, and the error codes
   12 `busy` and 13 `not_written`;
 - the methods [`games.seen`](#gamesseen) and [`games.forget`](#gamesforget), the games the
-  daemon has seen starting. A daemon from before answers `method_not_found`.
+  daemon has seen starting. A daemon from before answers `method_not_found`; and in each
+  game of `games.seen`, `ignored` (missing: `false`).
 
 A daemon that knows `inhibit_idle` has it in `builtin`; a client shows the key only there,
 as with `scx_scheduler`, because a daemon from before refuses an unknown key.
@@ -169,7 +170,7 @@ No parameters. Who the daemon is and what this connection may do.
 {"jsonrpc":"2.0","id":1,"method":"hello"}
 {"jsonrpc":"2.0","id":1,"result":{
   "protocol": 2,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "pid": 1234,
   "started": 1764412800,
   "dry_run": false,
@@ -647,11 +648,13 @@ for. No parameters; for everyone, like `status`.
     {"key": "3493540", "kind": "steam", "name": "Transport Fever 3",
      "by": "steam", "regex": null,
      "first_seen": 1764590400, "last_seen": 1764676800, "starts": 4,
-     "uid": 1000, "user": "alice", "has_profile": false, "running": false},
+     "uid": 1000, "user": "alice", "has_profile": false, "ignored": false,
+     "running": false},
     {"key": "wow.exe", "kind": "program", "name": "World of Warcraft",
      "by": "regex", "regex": "wine-games",
      "first_seen": 1764500000, "last_seen": 1764670000, "starts": 12,
-     "uid": 1000, "user": "alice", "has_profile": true, "running": true}
+     "uid": 1000, "user": "alice", "has_profile": true, "ignored": false,
+     "running": true}
   ]}}
 ```
 
@@ -663,6 +666,9 @@ for. No parameters; for everyone, like `status`.
 - `first_seen`, `last_seen`: Unix seconds of the first and the last start; `starts`: how many.
 - `uid`, `user`: who started it last (`user` as in [A process as JSON](#a-process-as-json)).
 - `has_profile`: a game profile for the key is in effect now, in either layer.
+- `ignored`: that game profile says `ignore = true`, so the daemon leaves the game alone from
+  its next start on; the entry stays on the list. Added later within version 2: a daemon from
+  before sends no `ignored`, which means `false`.
 - `running`: the daemon looks after it now.
 
 Only real starts count: a game taken over after a restart of the daemon is not counted again.

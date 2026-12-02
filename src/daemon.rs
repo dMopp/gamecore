@@ -19,6 +19,7 @@ use crate::steamapps::SteamApps;
 #[cfg(feature = "measure")]
 use crate::tasks;
 use crate::tasks::{CoreSets, GameSetting, GameWish, Tasks};
+use crate::watch::{Exits, Watch};
 use crate::weight::{GameWeight, Weights, CPU_WEIGHT};
 use crate::{log, scanner, script, user};
 
@@ -401,6 +402,11 @@ pub struct Daemon {
     sys: PathBuf,
     /// The sched_ext scheduler the kernel runs, as found at the start of the scan.
     scx_now: Option<String>,
+    /// The processes as the last scan saw them (`watch`), and when that was.
+    watch: Watch,
+    last_scan: Option<Instant>,
+    /// A pidfd for each process of the running games, readable once it is gone.
+    exits: Exits,
     proc_root: PathBuf,
     status_file: Option<PathBuf>,
     dry_run: bool,
@@ -483,6 +489,10 @@ impl Daemon {
                 .parent()
                 .map_or_else(|| PathBuf::from("/sys"), |root| root.join("sys")),
             scx_now: None,
+            watch: Watch::new(proc_root.clone()),
+            last_scan: None,
+            // a pidfd names a process of the real /proc; a test's tree has none to watch
+            exits: Exits::new(proc_root == Path::new("/proc")),
             proc_root,
             status_file,
             dry_run,
@@ -907,6 +917,7 @@ impl Daemon {
         let sched = Sched {
             gamecore: self.scx_running(),
             now: self.scx_now.clone(),
+            refused: self.scx_refused(),
             x3d: self
                 .tuner
                 .changed()
@@ -1014,12 +1025,56 @@ impl Daemon {
             .and_then(|hit| hit.regex)
     }
 
-    /// One scan of /proc and everything that follows from it.
+    /// One scan of /proc and everything that follows from it; then the processes of the
+    /// running games are watched for their end.
     pub fn tick(&mut self, now: Instant) {
-        let procs = scanner::read_procs(&self.proc_root, self.config.min_uid);
-        let gamemoded = scanner::gamemode_daemons(&procs);
+        self.scan(now);
+        self.last_scan = Some(now);
+        let pids: Vec<u32> = self
+            .active
+            .values()
+            .flat_map(|game| game.pids.iter().copied())
+            .collect();
+        self.exits.watch(pids);
+    }
+
+    /// When the next scan is due, at the latest at `regular`: at once when the process of a
+    /// game was gone before it could be watched, and when a game that is gone has been gone
+    /// for the grace period, so that it ends then and not only with the scan after.
+    pub fn next_scan(&mut self, now: Instant, regular: Instant) -> Instant {
+        if self.exits.take_missed() {
+            return now;
+        }
+        let Some(last_scan) = self.last_scan else {
+            return regular;
+        };
+        self.active
+            .values()
+            .filter(|game| game.last_seen < last_scan)
+            .filter_map(|game| game.last_seen.checked_add(self.config.grace))
+            .fold(regular, Instant::min)
+    }
+
+    /// What to wait on besides the socket: a descriptor for each process of the running
+    /// games, readable once it is gone. Then the next scan is due at once.
+    pub fn exit_fds(&self) -> Vec<std::os::fd::RawFd> {
+        self.exits.fds()
+    }
+
+    /// The scan itself (`tick`).
+    fn scan(&mut self, now: Instant) {
+        // The processes of the running games are read in full at every scan. A process whose
+        // pidfd turned readable is one of them; it is no longer watched.
+        self.exits.take_ended();
+        let always: Vec<u32> = self
+            .active
+            .values()
+            .flat_map(|game| game.pids.iter().copied())
+            .collect();
+        let procs = self.watch.scan(now, self.config.min_uid, &always);
+        let gamemoded = scanner::gamemode_daemons(procs);
         let found = scanner::detect(
-            &procs,
+            procs,
             &self.names,
             &self.steam_ids,
             &self.config,
@@ -1476,9 +1531,18 @@ impl Daemon {
 
     /// The sched_ext scheduler GameCore runs for the games: that of the wish that has its way.
     fn scx_running(&self) -> Option<String> {
+        if self.scx_refused() {
+            return None;
+        }
         let wishes = self.scx_wishes();
         let (game, _) = wishes.first()?;
         game.profile.scx_named().map(str::to_string)
+    }
+
+    /// The scheduler the games want is not started (skipped): scx.service runs, a scheduler
+    /// runs that scx_loader did not start, or it is not installed.
+    fn scx_refused(&self) -> bool {
+        self.tuner.skipped().contains_key(knobs::SCHED_EXT)
     }
 
     /// What GameCore holds back of `profile` now (`held_back`).
@@ -1491,6 +1555,7 @@ impl Daemon {
         Sched {
             gamecore: self.scx_running(),
             now: self.scx_now.clone(),
+            refused: self.scx_refused(),
             x3d: self
                 .tuner
                 .changed()
@@ -1892,6 +1957,9 @@ struct Sched<'a> {
     gamecore: Option<String>,
     /// The scheduler the kernel runs now (`/sys/kernel/sched_ext`), whoever started it.
     now: Option<String>,
+    /// The scheduler the games want is not started (`Daemon::scx_refused`): while another
+    /// runs, that one decides, not the one a profile names.
+    refused: bool,
     /// The X3D mode GameCore holds, where it changed it.
     x3d: Option<String>,
     ananicy: Option<&'a crate::ananicy::Ananicy>,
@@ -1902,7 +1970,8 @@ struct Sched<'a> {
 ///
 /// * What a sched_ext scheduler decides itself (`schedlock`): that of the scheduler the profile
 ///   names, else that of the scheduler GameCore runs for another game - there is one for all -,
-///   else that of a scheduler that runs without GameCore.
+///   else that of a scheduler that runs without GameCore. Where the scheduler the games want
+///   is not started (skipped) and another runs, that of the one that runs.
 /// * Another X3D mode than the one GameCore holds, while a scheduler runs: the mode is set
 ///   before a scheduler starts and kept while it runs.
 /// * The scheduler the profile names, while ananicy-cpp's rules set what it reads.
@@ -1919,10 +1988,11 @@ fn held_back(profile: &Profile, sched: &Sched) -> BTreeMap<String, knobs::Skippe
             .wish()
             .map(|w| (CPU_WEIGHT.to_string(), w)),
     );
-    let locks = match (
-        profile.scx_named().or(sched.gamecore.as_deref()),
-        &sched.now,
-    ) {
+    // a scheduler the profile names that is not started decides nothing while another runs
+    let named = profile
+        .scx_named()
+        .filter(|_| !(sched.refused && sched.now.is_some()));
+    let locks = match (named.or(sched.gamecore.as_deref()), &sched.now) {
         (Some(scheduler), _) => profile.locked_by(scheduler),
         (None, Some(running)) => profile.locked_by_running(running),
         (None, None) => BTreeMap::new(),
@@ -1956,13 +2026,7 @@ fn held_back(profile: &Profile, sched: &Sched) -> BTreeMap<String, knobs::Skippe
 /// The sched_ext scheduler the kernel runs now, below `sys` (`/sys`): None while none is
 /// loaded or the kernel has no sched_ext.
 fn scx_in_kernel(sys: &Path) -> Option<String> {
-    let dir = sys.join("kernel/sched_ext");
-    let state = fs::read_to_string(dir.join("state")).ok()?;
-    if state.trim() != "enabled" {
-        return None;
-    }
-    let ops = fs::read_to_string(dir.join("root/ops")).ok()?;
-    (!ops.trim().is_empty()).then(|| crate::schedlock::of_ops(&ops))
+    knobs::scx_attached(&sys.join("kernel/sched_ext"))
 }
 
 fn describe(
@@ -3186,6 +3250,44 @@ mod tests {
         assert!(f.daemon.active_keys().is_empty());
         assert_eq!(f.settings(), triple(IDLE.0, IDLE.1, IDLE.2));
         assert!(!f.dir.path().join("restore.json").exists());
+    }
+
+    #[test]
+    fn a_game_that_is_gone_ends_when_its_grace_period_is_over() {
+        // The scan that finds a game gone may come at any time: at once when a pidfd says
+        // that its process ended. The game then ends when its grace period is over, and not
+        // only with the regular scan after that.
+        let mut f = Fixture::new("grace = 5\nmin_uid = 0\n[games.\"game.bin\"]");
+        let start = f.start;
+        let at = |seconds| start + Duration::from_secs(seconds);
+        fake_proc(&f.proc(), 600, &["game.bin"]);
+        f.tick_at(0);
+        assert_eq!(f.daemon.active_keys(), ["game.bin"]);
+        // running: the regular scan is the next one
+        assert_eq!(f.daemon.next_scan(at(0), at(3)), at(3));
+        end_proc(&f.proc(), 600);
+        f.tick_at(1);
+        assert_eq!(f.daemon.active_keys(), ["game.bin"]);
+        // gone since the scan at 0 s: it ends at 5 s, before the regular scan at 7 s
+        assert_eq!(f.daemon.next_scan(at(1), at(4)), at(4));
+        assert_eq!(f.daemon.next_scan(at(4), at(7)), at(5));
+        f.tick_at(5);
+        assert!(f.daemon.active_keys().is_empty());
+        assert_eq!(f.daemon.next_scan(at(5), at(8)), at(8));
+    }
+
+    #[test]
+    fn without_pidfds_a_game_ends_with_the_scans_as_before() {
+        // A daemon on a tree of its own has no pidfds to wait on (as where the kernel offers
+        // none): the scans notice the end, after the grace period.
+        let mut f = Fixture::new("grace = 0\nmin_uid = 0\n[games.\"game.bin\"]");
+        fake_proc(&f.proc(), 610, &["game.bin"]);
+        f.tick_at(0);
+        assert_eq!(f.daemon.active_keys(), ["game.bin"]);
+        assert!(f.daemon.exit_fds().is_empty());
+        end_proc(&f.proc(), 610);
+        f.tick_at(3);
+        assert!(f.daemon.active_keys().is_empty());
     }
 
     #[test]
@@ -5575,6 +5677,78 @@ mod tests {
             .reason;
         assert!(
             reason.starts_with("scx_bpfland is running (not started by GameCore)"),
+            "{reason}"
+        );
+    }
+
+    /// The sched_ext knob while scx.service runs: it offers nothing (`ScxKnob::refused`).
+    struct ScxServiceRuns(FileKnob);
+
+    impl Knob for ScxServiceRuns {
+        fn read(&mut self) -> Option<String> {
+            self.0.read()
+        }
+        fn write(&mut self, value: &str) -> io::Result<()> {
+            self.0.write(value)
+        }
+        fn enforce(&self) -> bool {
+            false
+        }
+        fn offers(&mut self, _value: &str) -> Result<(), String> {
+            Err(knobs::scx_service_reason(false))
+        }
+    }
+
+    #[test]
+    fn a_scheduler_scx_service_runs_is_not_switched_and_decides_what_is_locked() {
+        use crate::tasks::{Memory, NICE};
+        let dir = TempDir::new("daemon-scx-service");
+        let sys = dir.path().join("sys");
+        fs::create_dir_all(dir.path().join("proc")).unwrap();
+        fs::create_dir_all(&sys).unwrap();
+        fs::write(sys.join("sched"), "none").unwrap();
+        let knobs: Vec<(String, Box<dyn Knob>)> = vec![(
+            knobs::SCHED_EXT.to_string(),
+            Box::new(ScxServiceRuns(FileKnob::file(sys.join("sched")))),
+        )];
+        let start = Instant::now();
+        let mut f = Fixture {
+            daemon: daemon_with(knobs, dir.path(), SCX_GAMES, start),
+            dir,
+            start,
+        };
+        let memory = Memory::default();
+        f.daemon.set_tasks(Tasks::with_threads(
+            f.proc(),
+            Box::new(memory.clone()),
+            None,
+            false,
+        ));
+        kernel_runs(&f, Some("cosmos_1.1.5_x86_64_unknown_linux_gnu"));
+        fake_proc(&f.proc(), 10, &["/games/a.exe"]);
+        f.tick_at(1);
+        f.tick_at(2);
+        // the profile's scx_lavd is not started, and nothing is written in its place
+        assert_eq!(fs::read_to_string(sys.join("sched")).unwrap(), "none");
+        let status = f.daemon.status();
+        let skipped = status.settings[knobs::SCHED_EXT].skipped.clone().unwrap();
+        assert_eq!(skipped.value, "scx_lavd/auto");
+        assert!(
+            skipped
+                .reason
+                .starts_with("schedulers are managed by scx.service"),
+            "{}",
+            skipped.reason
+        );
+        // what is locked is locked for the scheduler that runs, not for the one asked for
+        assert_eq!(memory.get(NICE, 10), "0");
+        let reason = status.games[0].settings[NICE]
+            .skipped
+            .clone()
+            .unwrap()
+            .reason;
+        assert!(
+            reason.starts_with("scx_cosmos is running (not started by GameCore)"),
             "{reason}"
         );
     }

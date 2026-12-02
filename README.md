@@ -41,7 +41,7 @@ with a NixOS module, and with packages for the Arch, Fedora and Debian families.
 
 ## Status
 
-0.1.0 is the first stable version. GameCore has run as a service on **three machines**, with
+GameCore has been stable since 0.1.0 and has run as a service on **three machines**, with
 real games on one of them. This is what has been tried, and how:
 
 | | How it was tried |
@@ -57,6 +57,9 @@ real games on one of them. This is what has been tried, and how:
 | A/B measurement (`gamecore measure`) | **Real hardware, briefly:** World of Warcraft under Proton on the development machine – `scx_scheduler` (`scx_lavd` in `gaming` against `scx_pandemonium`) at a frame rate held at 60 FPS, the run that led to the verdict `capped`, and `x3d_mode` (cache against frequency) twice, with no difference larger than the noise. Both `x3d_mode` runs were started from the window's Benchmark page after its "Set up…" had written MangoHud's settings. MangoHud's control socket never answered under Proton: in the first run the log, started by hand, could not be stopped; in the second, having MangoHud reload its settings started and stopped it and left the file as it was. The profile back after the end, Ctrl+C, `kill -9` and a restart: **virtual machine** (system test `measure`). The countdown: **tests only**. Flatpak Steam: **tests only**, after Flatpak's sources ([what was tried](docs/measuring.md#what-was-tried)) |
 | Steam apps that are no games (`steam_non_games`) | **Real hardware:** the app info cache of the development machine read (1041 apps, of them 172 tools and 8 applications), the same as an independent reader found. Telling them apart while Steam runs: **virtual machine** (`vm`) and tests |
 | Next to ananicy-cpp | **Virtual machine only:** a stand-in ananicy-cpp with a rule for a sham game (system tests `cores-priorities`, `sched-ext`, `vm`); the rules of ananicy-cpp and CachyOS read in tests |
+| The end of a game noticed at once; the processes watched by their name (pidfd, `comm`) | **Virtual machine** (`vm`): the end noticed within 5 s with `poll_interval = 60`, a rename like Wine's within 4 s, a rewritten command line within 12 s. **Real hardware:** measured with perf on the development machine, 29 % less processor time than before |
+| scx.service (scx 1.1.5) managing the schedulers | **Virtual machine only** (`sched-ext`: a stand-in scx.service running scx_cosmos; `vm`: the tip `scx-service`). Not tried on real hardware: scx 1.1.5 on NixOS ships scxcli and scxtui but no scx.service unit |
+| Ignoring a detected game (*Ignore*, *Stop ignoring*) | **Tests only**, the window against the stand-in daemon |
 | Games seen starting (`gamecore seen`, *Detected games*) | **Virtual machine** (`vm`: the list survives a restart, no non-game gets on it) and tests |
 | Paused units put back without a daemon (`gamecore restore-leftovers`) | **Virtual machine only** (system tests `quiet`, `systemd`) |
 | Optimisation advice (`gamecore advice`) | **Real hardware:** the first eight checks run on the development machine, where none of them finds anything to improve – so no tip has been shown for a real problem yet. The tips themselves: **tests and a virtual machine** (`vm`, scenario "Advice"); the ninth, `battery`, on the Intel laptop as well, and in tests against the files of a ThinkPad and a hand-made one on battery; `measuring` and `measured` with [the measurement](docs/measuring.md) |
@@ -87,7 +90,7 @@ binary cache for NixOS and what each package sets up are in
 
 ```nix
 inputs.gamecore = {
-  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.1.0.tar.gz";
+  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.2.0.tar.gz";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 
@@ -102,23 +105,23 @@ services.gamecore = {
 **Arch-based** (CachyOS, Garuda, EndeavourOS):
 
 ```bash
-sudo pacman -U https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore-0.1.0-1-x86_64.pkg.tar.zst https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore-ui-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U https://github.com/dMopp/gamecore/releases/download/v0.2.0/gamecore-0.2.0-1-x86_64.pkg.tar.zst https://github.com/dMopp/gamecore/releases/download/v0.2.0/gamecore-ui-0.2.0-1-x86_64.pkg.tar.zst
 sudo systemctl enable --now gamecore
 ```
 
 **Fedora-based** (Fedora, Nobara; Bazzite: [layered](docs/installation.md#fedora-based-fedora-nobara-bazzite)):
 
 ```bash
-sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore-0.1.0-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore-ui-0.1.0-1.fc45.x86_64.rpm
+sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.2.0/gamecore-0.2.0-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.2.0/gamecore-ui-0.2.0-1.fc45.x86_64.rpm
 sudo systemctl enable --now gamecore
 ```
 
 **Debian-based** (Debian 13, Ubuntu 24.04 or newer, PikaOS); the package starts the service:
 
 ```bash
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore_0.1.0-1_amd64.deb
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.1.0/gamecore-ui_0.1.0-1_amd64.deb
-sudo apt install ./gamecore_0.1.0-1_amd64.deb ./gamecore-ui_0.1.0-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.2.0/gamecore_0.2.0-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.2.0/gamecore-ui_0.2.0-1_amd64.deb
+sudo apt install ./gamecore_0.2.0-1_amd64.deb ./gamecore-ui_0.2.0-1_amd64.deb
 ```
 
 **From source**, on any distribution with systemd: `cargo build --release` here and in
@@ -216,8 +219,7 @@ measurement for a running game. Everyone can look; changing a profile is for roo
 ## Coming next
 
 Ideas for later versions, without dates: a profile condition "on battery", pausing units of a
-user's own systemd, noticing processes more cheaply and the end of a game at once, and a
-package in the AUR – see [Planned features](docs/planned.md).
+user's own systemd, and a package in the AUR – see [Planned features](docs/planned.md).
 
 ## Scope
 

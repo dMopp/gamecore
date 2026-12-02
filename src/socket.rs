@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -448,8 +448,9 @@ impl Server {
 
     /// Wait for clients for at most `timeout` and serve what they sent: at most one request
     /// per connection, and none once the time for requests is used up. Returns as soon as
-    /// something was done, so the caller decides how long this goes on.
-    pub fn serve(&mut self, timeout: Duration, handle: &mut Handler) {
+    /// something was done, so the caller decides how long this goes on. `watched` are waited on
+    /// too (the pidfds of the games' processes); returns whether one of them turned readable.
+    pub fn serve(&mut self, timeout: Duration, watched: &[RawFd], handle: &mut Handler) -> bool {
         let mut now = Instant::now();
         if now.saturating_duration_since(self.window) >= WINDOW {
             self.window = now;
@@ -477,14 +478,21 @@ impl Server {
                 revents: 0,
             }
         }));
+        let clients = fds.len();
+        fds.extend(watched.iter().map(|fd| libc::pollfd {
+            fd: *fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }));
         let wait = if waiting { Duration::ZERO } else { timeout };
         let millis = wait.as_millis().min(1000) as libc::c_int;
         // SAFETY: `fds` is a valid array of `fds.len()` entries for the duration of the call.
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
         if ready < 0 {
             // interrupted by a signal: the caller looks at its flags and comes back
-            return;
+            return false;
         }
+        let watched_ready = fds[clients..].iter().any(|fd| fd.revents != 0);
         now = Instant::now();
 
         let count = self.connections.len();
@@ -521,6 +529,7 @@ impl Server {
             self.accept(now);
         }
         self.tidy(now);
+        watched_ready
     }
 
     fn answer(connection: &mut Connection, line: &[u8], handle: &mut Handler) {
@@ -746,7 +755,7 @@ mod tests {
     fn pump(server: &mut Server, handle: &mut Handler, time: Duration) {
         let end = Instant::now() + time;
         while Instant::now() < end {
-            server.serve(Duration::from_millis(5), handle);
+            server.serve(Duration::from_millis(5), &[], handle);
         }
     }
 
@@ -976,7 +985,7 @@ mod tests {
         let began = Instant::now();
         for _ in 0..100 {
             server.publish("game_started", json!({ "fill": big }));
-            server.serve(Duration::ZERO, &mut echo);
+            server.serve(Duration::ZERO, &[], &mut echo);
         }
         assert!(
             began.elapsed() < Duration::from_secs(3),
@@ -1056,7 +1065,7 @@ mod tests {
         let began = Instant::now();
         while began.elapsed() < Duration::from_millis(700) {
             let call = Instant::now();
-            server.serve(Duration::from_millis(5), &mut slow);
+            server.serve(Duration::from_millis(5), &[], &mut slow);
             assert!(
                 call.elapsed() < Duration::from_millis(400),
                 "one request at most per call"
@@ -1068,7 +1077,7 @@ mod tests {
         let mut total = answered;
         let end = Instant::now() + Duration::from_secs(5);
         while total < 5 && Instant::now() < end {
-            server.serve(Duration::from_millis(5), &mut slow);
+            server.serve(Duration::from_millis(5), &[], &mut slow);
             total += clients.iter().map(|c| lines(c).len()).sum::<usize>();
         }
         assert_eq!(total, 5);

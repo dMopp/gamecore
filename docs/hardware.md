@@ -16,7 +16,7 @@ Hybrid:   no
 Settings:
   power_profile          applicable      power-profiles-daemon is running; its profile is switched
                                          -> offers: performance, balanced, power-saver
-  sched_ext              applicable      scx_loader is running; it starts the sched_ext scheduler a profile names
+  sched_ext              applicable      scx_loader is available (started through D-Bus when needed); it starts the sched_ext scheduler a profile names
                                          -> offers: scx_beerland, scx_bpfland, scx_cosmos, scx_lavd, scx_rusty, …
                                          -> modes with arguments of their own: scx_bpfland: gaming, powersave, lowlatency, server; …
   split_lock_mitigate    no effect       this processor reports bus-lock detection only, for which the kernel warns but never slows a program down
@@ -262,9 +262,18 @@ active changes nothing.
 - **applicable** when the kernel has sched_ext – the directory `/sys/kernel/sched_ext` exists
   (`CONFIG_SCHED_CLASS_EXT`, Linux 6.12 or later; `Documentation/scheduler/sched-ext.rst`) –
   and scx_loader answers on the system bus (`org.scx.Loader` at `/org/scx/Loader`; the bus
-  starts it on the first question where it is installed),
+  starts it on the first question where it is installed). The reason says "scx_loader is
+  running" where systemd had `scx_loader.service` active before that question, and "scx_loader
+  is available (started through D-Bus when needed)" where the question started it,
 - **not applicable** otherwise, with the cause: no sched_ext in the kernel comes first, since
-  scx_loader would have nothing to run a scheduler on.
+  scx_loader would have nothing to run a scheduler on,
+- **not applicable** as well while `scx.service` runs, scx's own unit that scxcli and scxtui
+  manage (scx 1.1.5): GameCore switches nothing against it and does not ask scx_loader then,
+  which would wake it. Without scx_loader and with scx.service installed the reason names
+  scx.service. GameCore asks systemd as for a unit a profile pauses
+  (`systemctl show --property=LoadState,ActiveState,… scx.service`, and the same for
+  `scx_loader.service`, which does not start it); `active`, `activating` and `reloading` count
+  as running. [docs/sched-ext.md](sched-ext.md#scxservice-and-scxcli) says why.
 
 GameCore reads scx_loader's properties in one call (`busctl --system --json=short call …
 org.freedesktop.DBus.Properties GetAll s org.scx.Loader`):

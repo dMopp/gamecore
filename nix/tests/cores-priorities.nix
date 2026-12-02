@@ -119,8 +119,10 @@ in
     environment.systemPackages = [ game scopeGame spin pkgs.util-linux pkgs.procps ];
 
     # ananicy-cpp with a rule for the game "ruled" (lines of our own, in the form of the
-    # CachyOS rules); started by the test
+    # CachyOS rules); started by the test. Type=exec: "systemctl start" returns once the process
+    # is ananicy-cpp, not right after the fork, so the test never looks for it too early
     systemd.services.ananicy-cpp.serviceConfig.ExecStart = "${fakeAnanicy}/bin/ananicy-cpp";
+    systemd.services.ananicy-cpp.serviceConfig.Type = "exec";
     environment.etc."ananicy.d/00-types.types".text = ''
       {"type": "Game", "nice": 3, "latency_nice": -7}
     '';

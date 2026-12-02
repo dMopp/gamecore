@@ -15,7 +15,7 @@ SERVICE = "gamecore.service"
 LOADER = "org.scx.Loader /org/scx/Loader"
 MODES = {"auto": 0, "gaming": 1, "powersave": 2, "lowlatency": 3, "server": 4}
 # the schedulers whose program the VM has (sched-ext.nix); offered in scx_loader's order
-INSTALLED = {"scx_bpfland", "scx_lavd", "scx_pandemonium"}
+INSTALLED = {"scx_cosmos", "scx_lavd", "scx_pandemonium"}
 
 
 def journal() -> str:
@@ -44,7 +44,7 @@ def loader() -> dict[str, Any]:
 
 
 def running() -> str:
-    """The scheduler as GameCore writes it: none, scx_lavd/gaming or scx_bpfland/[args]."""
+    """The scheduler as GameCore writes it: none, scx_lavd/gaming or scx_cosmos/[args]."""
     state = loader()
     if state["CurrentScheduler"] == "unknown":
         return "none"
@@ -112,9 +112,9 @@ with subtest("Offered: hardware names the schedulers scx_loader lists"):
     machine.log(machine.succeed("uname -r; cat /sys/kernel/sched_ext/state"))
     supported = loader()["SupportedSchedulers"]
     machine.log(f"SupportedSchedulers: {supported}")
-    assert "scx_lavd" in supported and "scx_bpfland" in supported, supported
-    modes_raw = machine.succeed(f"busctl --system --json=short call {LOADER} org.scx.Loader SchedulerModes s scx_bpfland")
-    machine.log(f"SchedulerModes of scx_bpfland according to busctl: {modes_raw}")
+    assert "scx_lavd" in supported and "scx_cosmos" in supported, supported
+    modes_raw = machine.succeed(f"busctl --system --json=short call {LOADER} org.scx.Loader SchedulerModes s scx_cosmos")
+    machine.log(f"SchedulerModes of scx_cosmos according to busctl: {modes_raw}")
     hardware = result("bob", "hardware")["settings"]["sched_ext"]
     assert hardware["state"] == "applicable" and hardware["profile_key"] == "scx_scheduler", hardware
     # of scx_loader's list only what is installed in the PATH of its unit
@@ -124,7 +124,7 @@ with subtest("Offered: hardware names the schedulers scx_loader lists"):
     assert set(offered) == INSTALLED, supported
     assert hardware["values"] == offered, hardware
     assert hardware["not_installed"] == missing, hardware
-    assert "gaming" in hardware["modes"]["scx_bpfland"], hardware
+    assert "gaming" in hardware["modes"]["scx_cosmos"], hardware
     # a scheduler without modes of its own in scx_loader: auto only
     assert hardware["modes"]["scx_pandemonium"] == ["auto"], hardware
     assert "scx_rusty" not in hardware["modes"], hardware
@@ -169,37 +169,37 @@ with subtest("Each: started for its game, put back the way it was afterwards"):
     assert setting()["set"] is None
 
     # another scheduler ran before, in a mode of its own: it comes back in that mode
-    switch("scx_bpfland", "powersave")
+    switch("scx_cosmos", "powersave")
     start_game("lavd")
-    wait_for("lavd over bpfland", lambda: running() == "scx_lavd/gaming", 5)
+    wait_for("lavd over cosmos", lambda: running() == "scx_lavd/gaming", 5)
     end_game("lavd")
-    wait_for("bpfland in powersave again", lambda: running() == "scx_bpfland/powersave", 5)
+    wait_for("cosmos in powersave again", lambda: running() == "scx_cosmos/powersave", 5)
     wait_for("the kernel runs it", lambda: kernel() == "enabled", 30)
 
     # started with arguments of its own: it comes back with them
     # "--": the arguments begin with a dash, busctl would take them for options of its own
-    machine.succeed(f"busctl --system -- call {LOADER} org.scx.Loader SwitchSchedulerWithArgs sas scx_bpfland 2 -m all")
-    with_args = 'scx_bpfland/["-m","all"]'
+    machine.succeed(f"busctl --system -- call {LOADER} org.scx.Loader SwitchSchedulerWithArgs sas scx_cosmos 2 -m all")
+    with_args = 'scx_cosmos/["-m","all"]'
     assert running() == with_args, running()
     start_game("lavd")
-    wait_for("lavd over bpfland with arguments", lambda: running() == "scx_lavd/gaming", 5)
+    wait_for("lavd over cosmos with arguments", lambda: running() == "scx_lavd/gaming", 5)
     assert setting()["restore"] == with_args, setting()
     end_game("lavd")
-    wait_for("bpfland with its arguments again", lambda: running() == with_args, 5)
+    wait_for("cosmos with its arguments again", lambda: running() == with_args, 5)
 
     # none stops the one that runs, for the length of the game
-    switch("scx_bpfland", "auto")
+    switch("scx_cosmos", "auto")
     wait_for("the kernel runs it", lambda: kernel() == "enabled", 30)
     start_game("none")
     wait_for("none: stopped", lambda: running() == "none", 5)
     wait_for("the kernel's own scheduler", lambda: kernel() == "disabled", 30)
     end_game("none")
-    wait_for("bpfland again", lambda: running() == "scx_bpfland/auto", 5)
+    wait_for("cosmos again", lambda: running() == "scx_cosmos/auto", 5)
 
     # keep changes nothing
     start_game("keep")
     time.sleep(2)
-    assert running() == "scx_bpfland/auto"
+    assert running() == "scx_cosmos/auto"
     assert setting()["set"] is None
     end_game("keep")
     stop()
@@ -207,16 +207,16 @@ with subtest("Each: started for its game, put back the way it was afterwards"):
 with subtest("Several games: the first keeps its scheduler, a later wish waits"):
     start_game("lavd")
     wait_for("lavd", lambda: running() == "scx_lavd/gaming", 5)
-    start_game("bpf")
-    wait_for("the wish of bpf.exe waits", lambda: "waiting" in setting(), 5)
+    start_game("cosmos")
+    wait_for("the wish of cosmos.exe waits", lambda: "waiting" in setting(), 5)
     assert running() == "scx_lavd/gaming", "switched under the first game"
-    assert setting()["waiting"] == [{"key": "bpf.exe", "name": "bpf.exe", "value": "scx_bpfland/auto"}], setting()
-    assert len(lines(r"^sched_ext: 'scx_bpfland/auto' for bpf\.exe waits until lavd\.exe ends")) == 1
-    assert "waiting: bpf.exe wants scx_bpfland/auto" in machine.succeed("gamecore status")
+    assert setting()["waiting"] == [{"key": "cosmos.exe", "name": "cosmos.exe", "value": "scx_cosmos/auto"}], setting()
+    assert len(lines(r"^sched_ext: 'scx_cosmos/auto' for cosmos\.exe waits until lavd\.exe ends")) == 1
+    assert "waiting: cosmos.exe wants scx_cosmos/auto" in machine.succeed("gamecore status")
     end_game("lavd")
-    wait_for("now bpf.exe has its way", lambda: running() == "scx_bpfland/auto", 5)
+    wait_for("now cosmos.exe has its way", lambda: running() == "scx_cosmos/auto", 5)
     assert "waiting" not in setting()
-    end_game("bpf")
+    end_game("cosmos")
     wait_for("back to none", lambda: running() == "none", 5)
 
 with subtest("Change: another mode for a running game is switched at once"):
@@ -281,6 +281,9 @@ with subtest("X3D: set before the scheduler starts, kept while it runs, back aft
     # at the start: the mode first, then the scheduler, in the same scan
     start_game("x3d")
     wait_for("scx_lavd for x3d.exe", lambda: running() == "scx_lavd/auto", 10)
+    # what GameCore holds back goes by the scheduler the kernel runs; scx_lavd 1.1.5 takes a
+    # few seconds to attach
+    wait_for("the kernel runs it", lambda: kernel() == "enabled", 30)
     assert machine.succeed(f"cat {mode}").strip() == "cache"
     assert since(r"^x3d_mode: frequency -> cache$") < since(r"^sched_ext: none -> scx_lavd/auto$")
     # while it runs another game's mode is held back, with why
@@ -304,31 +307,31 @@ with subtest("X3D: set before the scheduler starts, kept while it runs, back aft
     wait_for("the X3D mode gone again", lambda: x3d_state() not in ("applicable", ""), 30)
 
 with subtest("Restart: a restart and a kill of the service with a game running"):
-    switch("scx_bpfland", "server")
+    switch("scx_cosmos", "server")
     start_game("lavd")
     wait_for("lavd", lambda: running() == "scx_lavd/gaming", 5)
     machine.succeed(f"systemctl restart {SERVICE}")
     wait_for("taken over", lambda: len(lines(r"^taking over from the previous run, no start command: lavd\.exe")) == 1, 30)
     wait_for("lavd again", lambda: running() == "scx_lavd/gaming", 10)
-    assert setting()["restore"] == "scx_bpfland/server", setting()
+    assert setting()["restore"] == "scx_cosmos/server", setting()
     old = main_pid()
     machine.succeed(f"systemctl kill -s KILL {SERVICE}")
     wait_for("started again", lambda: main_pid() not in ("0", old), 30)
     wait_for("taken over after the kill", lambda: len(lines(r"^taking over from the previous run, no start command: lavd\.exe")) == 2, 30)
     wait_for("lavd after the kill", lambda: running() == "scx_lavd/gaming", 10)
-    assert setting()["restore"] == "scx_bpfland/server", setting()
+    assert setting()["restore"] == "scx_cosmos/server", setting()
     end_game("lavd")
-    wait_for("bpfland in server mode again", lambda: running() == "scx_bpfland/server", 5)
+    wait_for("cosmos in server mode again", lambda: running() == "scx_cosmos/server", 5)
 
 with subtest("By hand: a scheduler switched while a game runs stays"):
-    switch("scx_bpfland", "auto")
+    switch("scx_cosmos", "auto")
     start_game("lavd")
     wait_for("lavd", lambda: running() == "scx_lavd/gaming", 5)
-    switch("scx_bpfland", "lowlatency")
+    switch("scx_cosmos", "lowlatency")
     end_game("lavd")
     time.sleep(2)
-    assert running() == "scx_bpfland/lowlatency", "the choice made by hand was overwritten"
-    assert len(lines(r"^sched_ext: left at 'scx_bpfland/lowlatency' \(changed by someone else while a game was running\)$")) == 1
+    assert running() == "scx_cosmos/lowlatency", "the choice made by hand was overwritten"
+    assert len(lines(r"^sched_ext: left at 'scx_cosmos/lowlatency' \(changed by someone else while a game was running\)$")) == 1
     stop()
 
 with subtest("No modes: a mode the scheduler has not in scx_loader runs as auto"):
@@ -561,11 +564,15 @@ with subtest("Missing: a scheduler scx_loader does not list, and no scx_loader a
         "the daemon knows scx_loader is gone",
         lambda: result("bob", "hardware")["settings"]["sched_ext"]["state"] == "not_applicable",
     )
+    # scx.service is installed in this machine (stopped): it is named as the way schedulers
+    # are managed here, and that GameCore uses scx_loader only
     gone = json.loads(machine.succeed("gamecore hardware --json"))["settings"]["sched_ext"]
-    assert gone["reason"] == "scx_loader does not answer on the system bus", gone
-    assert "scx_loader" in gone["hint"], gone
+    assert gone["reason"] == (
+        "schedulers are managed by scx.service (scxcli), GameCore switches them only through scx_loader"
+    ), gone
+    assert gone["hint"].startswith("to let GameCore switch per game, install scx_loader"), gone
     # (forced since the step above, which the line says too)
-    assert lines(r"^sched_ext: now not applicable on this machine.*: scx_loader does not answer"), journal()[-2000:]
+    assert lines(r"^sched_ext: now not applicable on this machine.*: schedulers are managed by scx\.service"), journal()[-2000:]
     start_game("lavd")
     time.sleep(2)
     assert setting()["set"] is None
@@ -577,4 +584,107 @@ with subtest("Missing: a scheduler scx_loader does not list, and no scx_loader a
     end_game("lavd")
     machine.succeed("rm -r /run/systemd/system/scx_loader.service.d && systemctl daemon-reload")
     assert machine.succeed(f"systemctl show -p NRestarts --value {SERVICE}").strip() == "1", "only the kill"
+    assert machine.succeed(f"systemctl is-active {SERVICE}").strip() == "active"
+
+
+def ops() -> str:
+    """The kernel's name for the scheduler that runs (`cosmos_1.1.4_…`), empty for none."""
+    return machine.succeed("cat /sys/kernel/sched_ext/root/ops 2>/dev/null || true").strip()
+
+
+def daemon_hardware() -> dict[str, Any]:
+    return result("bob", "hardware")["settings"]["sched_ext"]
+
+
+def is_active(unit: str) -> str:
+    return machine.execute(f"systemctl is-active {unit}")[1].strip()
+
+
+def advice_tip(tip: str) -> dict[str, Any]:
+    tips = json.loads(machine.succeed("runuser -u alice -- gamecore advice --json"))["tips"]
+    return [found for found in tips if found["id"] == tip][0]
+
+
+CONFLICT = "two programs start sched_ext schedulers here: scx.service runs one, and scx_loader is installed too"
+
+with subtest("scx.service: named, never switched against, scx_loader left asleep"):
+    # (force_settings names scx_scheduler since the step above: forced or not, nothing is
+    # switched against scx.service)
+    machine.succeed("systemctl stop scx_loader.service")
+    wait_for("no scheduler loaded", lambda: kernel() == "disabled")
+    machine.succeed("systemctl start scx.service")
+    wait_for("scx_cosmos attached", lambda: kernel() == "enabled" and ops().startswith("cosmos"))
+    service_pid = machine.succeed("systemctl show -p MainPID --value scx.service").strip()
+
+    # named alike in `gamecore hardware`, its text and the socket; scx_loader is installed here
+    # (not applicable already since the step above, for another reason: wait for this one)
+    wait_for("the daemon names scx.service", lambda: daemon_hardware()["reason"].startswith(CONFLICT), 15)
+    found = json.loads(machine.succeed("gamecore hardware --json"))["settings"]["sched_ext"]
+    assert found["reason"].startswith(CONFLICT), found
+    assert found["hint"].startswith("use one of the two: to let GameCore switch per game, stop and disable scx.service"), found
+    assert daemon_hardware()["reason"] == found["reason"], daemon_hardware()
+    text = machine.succeed("gamecore hardware")
+    assert CONFLICT in text, text
+    # the advice: scx.service on its own so far
+    tip = advice_tip("scx-service")
+    assert tip["outcome"] == "fine" and tip["found"].startswith("scx.service runs scx_cosmos (pid "), tip
+
+    # a scheduler, "none", and one with priorities the scheduler decides: nothing is switched
+    for game, value in [("lavd", "scx_lavd/gaming"), ("none", "none"), ("locked", "scx_lavd/auto")]:
+        start_game(game)
+        wait_for(f"{game}.exe: skipped", lambda: (setting().get("skipped") or {}).get("value") == value, 10)
+        skipped = setting()["skipped"]
+        assert skipped["reason"].startswith(CONFLICT), skipped
+        assert setting()["set"] is None, setting()
+        if game == "locked":
+            # what is locked is locked for the scheduler that runs, not the one asked for (from
+            # the scan after the one that found the scheduler not started)
+            nice = lambda: game_status("locked.exe")["settings"]["nice"]["skipped"]["reason"]
+            wait_for("nice locked for scx_cosmos", lambda: nice().startswith("scx_cosmos is running (not started by GameCore)"), 5)
+        time.sleep(2)
+        end_game(game)
+        time.sleep(1)
+        # the same scheduler, the same process of scx.service; scx_loader still asleep
+        assert ops().startswith("cosmos"), ops()
+        assert machine.succeed("systemctl show -p MainPID --value scx.service").strip() == service_pid
+        # (failed, not inactive: the step above made it fail on purpose, and a stop keeps that)
+        assert is_active("scx_loader.service") in ("inactive", "failed"), is_active("scx_loader.service")
+    said = lines(rf"^sched_ext: 'scx_lavd/gaming' is not set: {re.escape(CONFLICT)}")
+    assert len(said) == 1, said
+    assert lines(r"cannot set") == [], journal()[-2000:]
+
+    # scx_loader woken by someone else: two programs that start schedulers, a hint
+    machine.succeed(f"busctl --system call {LOADER} org.freedesktop.DBus.Peer Ping")
+    wait_for("scx_loader runs", lambda: is_active("scx_loader.service") == "active", 10)
+    tip = advice_tip("scx-service")
+    assert tip["outcome"] == "hint" and "and scx_loader runs too (pid " in tip["found"], tip
+    assert ops().startswith("cosmos"), ops()
+
+    # scx.service stopped (scxcli stop does that): GameCore switches through scx_loader again
+    machine.succeed("systemctl stop scx.service")
+    wait_for("no scheduler loaded", lambda: kernel() == "disabled")
+    wait_for("applicable again", lambda: daemon_hardware()["state"] == "applicable", 15)
+    reason = daemon_hardware()["reason"]
+    assert reason.endswith("(scx.service is installed too: while it runs, GameCore switches nothing)"), reason
+    start_game("lavd")
+    wait_for("scx_lavd for lavd.exe", lambda: running() == "scx_lavd/gaming", 10)
+    end_game("lavd")
+    wait_for("back to none", lambda: running() == "none", 5)
+
+    # a scheduler started by hand, outside scx.service and scx_loader: not switched against
+    cosmos = re.search(r"path=([^ ;]+)", machine.succeed("systemctl show -p ExecStart --value scx.service"))
+    assert cosmos, "the stand-in's program"
+    machine.succeed(f"systemd-run --unit=by-hand --property=Type=exec {cosmos.group(1)}")
+    wait_for("scx_cosmos by hand", lambda: kernel() == "enabled" and ops().startswith("cosmos"))
+    start_game("lavd")
+    wait_for("lavd.exe: skipped", lambda: (setting().get("skipped") or {}).get("value") == "scx_lavd/gaming", 10)
+    reason = setting()["skipped"]["reason"]
+    assert reason.startswith(
+        "scx_cosmos is running (not started by GameCore), and not through scx_loader either"
+    ), reason
+    time.sleep(2)
+    assert ops().startswith("cosmos") and running() == "none", (ops(), running())
+    end_game("lavd")
+    machine.succeed("systemctl stop by-hand")
+    wait_for("no scheduler loaded", lambda: kernel() == "disabled")
     assert machine.succeed(f"systemctl is-active {SERVICE}").strip() == "active"

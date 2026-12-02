@@ -65,7 +65,13 @@ fn read_proc_into(proc_root: &Path, pid: u32, min_uid: u32, buf: &mut Vec<u8>) -
     }
     path.push("cmdline");
     read_file(&path, buf).ok()?;
-    let mut argv: Vec<String> = buf
+    parse_cmdline(pid, meta.uid(), buf)
+}
+
+/// The process whose `/proc/<pid>/cmdline` is `cmdline`; None without a command line (a
+/// kernel thread, a process that has ended but is not collected yet).
+pub fn parse_cmdline(pid: u32, uid: u32, cmdline: &[u8]) -> Option<Proc> {
+    let mut argv: Vec<String> = cmdline
         .split(|b| *b == 0)
         .map(|arg| String::from_utf8_lossy(arg).into_owned())
         .collect();
@@ -74,11 +80,7 @@ fn read_proc_into(proc_root: &Path, pid: u32, min_uid: u32, buf: &mut Vec<u8>) -
     }
     argv.first()
         .is_some_and(|first| !first.is_empty())
-        .then(|| Proc {
-            pid,
-            uid: meta.uid(),
-            argv,
-        })
+        .then_some(Proc { pid, uid, argv })
 }
 
 /// Every process of a regular user (uid >= min_uid) that has a command line.

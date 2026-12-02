@@ -1,6 +1,6 @@
 [package]
 name = "gamecore"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Per-game system tuning daemon for Linux: X3D cache mode, split-lock mitigation, power profile, sched_ext scheduler, priorities and core pinning, sysfs and sysctl settings, paused systemd units"
 license = "MIT"

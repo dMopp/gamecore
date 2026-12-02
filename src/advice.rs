@@ -508,6 +508,33 @@ pub const ANANICY: About = About {
     ],
 };
 
+pub const SCX_SERVICE: About = About {
+    id: "scx-service",
+    title: "One program for sched_ext schedulers",
+    why: "The kernel runs one sched_ext scheduler at a time, and scx.service (which scxcli and \
+          scxtui manage) and scx_loader each start one: next to each other, the one that starts \
+          second fails. GameCore switches a scheduler per game only through scx_loader, and \
+          never against scx.service.",
+    sources: &[
+        Source {
+            title: "sched-ext/scx 1.1.5, scxcli: how it manages scx.service",
+            url: "https://github.com/sched-ext/scx/blob/v1.1.5/tools/scxcli/README.md#how-it-works",
+        },
+        Source {
+            title: "Linux, kernel/sched/ext/ext.c: a second scheduler is refused while one runs",
+            url: "https://github.com/torvalds/linux/blob/693c2e04e3f1/kernel/sched/ext/ext.c#L8685-L8688",
+        },
+        Source {
+            title: "GameCore documentation: sched_ext, what it needs",
+            url: concat!(
+                "https://github.com/dMopp/gamecore/blob/v",
+                env!("CARGO_PKG_VERSION"),
+                "/docs/sched-ext.md#what-it-needs"
+            ),
+        },
+    ],
+};
+
 #[cfg(feature = "measure")]
 pub const MEASURING: About = About {
     id: "measuring",
@@ -546,6 +573,7 @@ pub const CATALOGUE: &[&About] = &[
     &RESIZABLE_BAR,
     &COMPETITORS,
     &ANANICY,
+    &SCX_SERVICE,
     &BACKGROUND_LOAD,
     &BATTERY,
     #[cfg(feature = "measure")]
@@ -577,6 +605,7 @@ pub fn check(
         (&RESIZABLE_BAR, resizable_bar(roots)),
         (&COMPETITORS, competitors(roots, &distribution)),
         (&ANANICY, ananicy(roots, games, &distribution)),
+        (&SCX_SERVICE, scx_service(roots, &distribution)),
         (&BACKGROUND_LOAD, background_load(roots)),
         (&BATTERY, battery(roots, performance)),
         #[cfg(feature = "measure")]
@@ -1398,6 +1427,64 @@ fn ananicy(roots: &Roots, games: &[String], distribution: &Distribution) -> Chec
     )
 }
 
+/// scx.service runs a scheduler (a process in its control group), and scx_loader runs as
+/// well: two programs that start sched_ext schedulers. A hint only for both; scx.service on its
+/// own is a choice, and `gamecore hardware` says what it means for `scx_scheduler`.
+fn scx_service(roots: &Roots, distribution: &Distribution) -> Check {
+    let procs = crate::scanner::read_procs(&roots.proc, 0);
+    let unit_of = |pid: u32| {
+        // `0::/system.slice/scx.service`: the unified hierarchy
+        let text = fs::read_to_string(roots.proc.join(pid.to_string()).join("cgroup")).ok()?;
+        text.lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .and_then(|path| path.rsplit('/').next())
+            .map(str::to_string)
+    };
+    let Some(service) = procs
+        .iter()
+        .find(|proc| unit_of(proc.pid).as_deref() == Some(crate::knobs::SCX_SERVICE))
+    else {
+        return Check::not_applicable("scx.service runs no scheduler");
+    };
+    let program = program_names(&service.argv)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let mut found = format!("scx.service runs {program} (pid {})", service.pid);
+    let loader = procs.iter().find(|proc| {
+        program_names(&proc.argv)
+            .iter()
+            .any(|name| name == "scx_loader")
+    });
+    let Some(loader) = loader else {
+        found.push_str(
+            "; scx_loader is not running. GameCore leaves the scheduler to scx.service: \
+             scx_scheduler in a profile is not applied while it runs",
+        );
+        return Check::fine(found);
+    };
+    found.push_str(&format!(", and scx_loader runs too (pid {})", loader.pid));
+    let nixos = distribution.family == Family::Nixos;
+    Check::hint(
+        found,
+        remedy(
+            format!(
+                "Use one of the two. To let GameCore switch a scheduler per game through \
+                 scx_loader, stop and disable scx.service{}. To keep scx.service, stop \
+                 scx_loader and leave scx_scheduler out of GameCore's profiles. GameCore never \
+                 switches against scx.service, and never starts, stops or changes it.",
+                if nixos {
+                    " (remove it from your configuration)"
+                } else {
+                    ": scxcli start default does both (without scxcli: sudo systemctl disable \
+                     --now scx.service)"
+                }
+            ),
+            (!nixos).then(|| "sudo scxcli start default".to_string()),
+        ),
+    )
+}
+
 fn background_load(roots: &Roots) -> Check {
     let btrfs = roots.sys.join("fs/btrfs");
     let mut filesystems: Vec<PathBuf> = fs::read_dir(&btrfs)
@@ -1820,6 +1907,32 @@ mod tests {
     }
 
     #[test]
+    fn scx_service_on_its_own_is_a_choice_and_next_to_scx_loader_a_hint() {
+        let tree = copy_of("cachyos-hints");
+        let proc = tree.path().join("proc");
+        let distribution = Distribution::read(&Roots::under(tree.path()));
+        // scx_loader gone: scx.service alone is fine, and what it means is said
+        fs::remove_dir_all(proc.join("702")).unwrap();
+        let check = scx_service(&Roots::under(tree.path()), &distribution);
+        assert_eq!(check.outcome, Outcome::Fine);
+        assert_eq!(
+            check.found,
+            "scx.service runs scx_cosmos (pid 640); scx_loader is not running. GameCore leaves \
+             the scheduler to scx.service: scx_scheduler in a profile is not applied while it \
+             runs"
+        );
+        // a scheduler in another unit (scx_loader's, say) is not scx.service's
+        fs::write(
+            proc.join("640/cgroup"),
+            "0::/system.slice/scx_loader.service\n",
+        )
+        .unwrap();
+        let check = scx_service(&Roots::under(tree.path()), &distribution);
+        assert_eq!(check.outcome, Outcome::NotApplicable);
+        assert_eq!(check.found, "scx.service runs no scheduler");
+    }
+
+    #[test]
     fn the_tips_about_measuring_come_with_the_feature_measure() {
         let ids: Vec<&str> = CATALOGUE.iter().map(|about| about.id).collect();
         let with = cfg!(feature = "measure");
@@ -1858,6 +1971,7 @@ mod tests {
             outcomes(&advice),
             BTreeMap::from([
                 ("ananicy", NotApplicable),
+                ("scx-service", NotApplicable),
                 ("ntsync", Fine),
                 ("fd-limit", NotApplicable),
                 ("max-map-count", Fine),
@@ -1891,6 +2005,7 @@ mod tests {
             outcomes(&advice),
             BTreeMap::from([
                 ("ananicy", NotApplicable),
+                ("scx-service", NotApplicable),
                 ("ntsync", Fine),
                 ("fd-limit", NotApplicable),
                 ("max-map-count", Fine),
@@ -1979,6 +2094,14 @@ mod tests {
             .text
             .starts_with("Turn it off"));
         assert_eq!(copied(ananicy), "sudo systemctl disable --now ananicy-cpp");
+        assert_eq!(
+            found("scx-service"),
+            "scx.service runs scx_cosmos (pid 640), and scx_loader runs too (pid 702)"
+        );
+        assert_eq!(
+            copied(tip(&advice, "scx-service")),
+            "sudo scxcli start default"
+        );
         assert!(found("background-load").contains("balance"));
         assert!(found("background-load").contains("mounted on /"));
         #[cfg(feature = "measure")]
@@ -2029,6 +2152,7 @@ mod tests {
             outcomes(&advice),
             BTreeMap::from([
                 ("ananicy", NotApplicable),
+                ("scx-service", NotApplicable),
                 ("ntsync", NotApplicable),
                 ("fd-limit", Fine),
                 ("max-map-count", Fine),
@@ -2352,17 +2476,17 @@ mod tests {
         let advice = check(&Roots::under(tree.path()), &user, &hidden, &DEFAULT, &[]);
         assert!(tip(&advice, "ntsync").hidden);
         assert_eq!(tip(&advice, "ntsync").outcome, Outcome::Hint);
-        // ten hints there (ananicy-cpp runs: one, with or without games it names), the two
+        // eleven hints there (ananicy-cpp runs: one, with or without games it names), the two
         // about measuring are none for this player
-        assert_eq!(advice.hints(), 8);
+        assert_eq!(advice.hints(), 9);
 
         let text = advice.describe(false);
-        assert!(text.contains("8 hints:"), "{text}");
+        assert!(text.contains("9 hints:"), "{text}");
         assert!(!text.contains("\nmeasuring – "), "{text}");
         assert!(!text.contains("\nntsync – "));
         assert!(text.contains("Hidden: ntsync, fd-limit"));
         let all = advice.describe(true);
-        assert!(all.contains("10 hints:"));
+        assert!(all.contains("11 hints:"));
         assert!(
             all.contains("\nntsync – Fast synchronisation for Wine and Proton (ntsync) (hidden)")
         );

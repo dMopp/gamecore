@@ -18,6 +18,30 @@ games. Steam, for its part, also starts apps that are no games; those it calls a
 or a tool are left out, see [Steam apps that are no games](#steam-apps-that-are-no-games). For Wine and Proton games outside Steam there is a ready-made set of regex profiles, see
 [Wine and Proton games outside Steam](#wine-and-proton-games-outside-steam).
 
+## When a start and an end are noticed
+
+GameCore looks at the running processes every `poll_interval` (3 s unless configured
+otherwise, see [Top-level settings](configuration.md#top-level-settings)):
+
+- **A game that starts** is recognised with the next look, at most `poll_interval` later. That
+  also holds for a program that renames itself after its start, as Wine does when it takes the
+  name of the Windows program it runs.
+- **A program that rewrites only its command line** and keeps the name the kernel shows for
+  it (`/proc/<pid>/comm`) is recognised within 9 seconds – or with the next look, if
+  `poll_interval` is longer. Wine changes both when it renames itself; this is for a wrapper
+  that rewrites only its command line.
+- **A game that ends** is noticed at once, not with the next look: the daemon is told by the
+  kernel the moment the game's last process is gone (a pidfd for each of its processes). The
+  game then counts as ended once it has been gone for `grace` seconds (5 s unless configured
+  otherwise), so that a game that restarts itself keeps its settings. On a kernel without
+  pidfds (before Linux 5.3) the next look notices the end, as with a start.
+
+Each look reads in full only the processes it has not seen before and those of the running
+games. Of every other process it reads only that name, which changes with every program a
+process starts and with every rename, and reads the process again in full only then; every
+9 seconds one look reads every command line. None of this needs more rights than reading
+`/proc`, see [What the service is allowed to do](service.md#what-the-service-is-allowed-to-do).
+
 ## Steam apps that are no games
 
 Steam starts more than games the way it starts games: Wallpaper Engine, Lossless Scaling and

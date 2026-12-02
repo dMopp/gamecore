@@ -342,6 +342,39 @@ const SCX_LOADER: (&str, &str, &str) = ("org.scx.Loader", "/org/scx/Loader", "or
 /// The unit the bus starts scx_loader as (`SystemdService=` in its D-Bus service file).
 const SCX_UNIT: &str = "scx_loader.service";
 
+/// scx's own unit (sched-ext/scx `services/scx.service`): it runs the one scheduler that
+/// `/etc/default/scx` names, and `scxcli` and `scxtui` (scx 1.1.5) change which by rewriting
+/// that file and restarting the unit. GameCore switches no scheduler through it, and never
+/// starts, stops or configures it (docs/sched-ext.md, "What it needs").
+pub const SCX_SERVICE: &str = "scx.service";
+
+/// scx.service as systemd has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScxService {
+    /// systemd knows no such unit, or cannot be asked.
+    #[default]
+    Missing,
+    /// Installed, and not running.
+    Stopped,
+    /// Running or starting: it runs a scheduler, or is about to.
+    Running,
+}
+
+/// Why GameCore switches no scheduler while scx.service runs; `loader`: scx_loader is
+/// installed too, so that two programs start schedulers.
+pub fn scx_service_reason(loader: bool) -> String {
+    if loader {
+        "two programs start sched_ext schedulers here: scx.service runs one, and scx_loader is \
+         installed too; GameCore switches them only through scx_loader and never against \
+         scx.service"
+            .to_string()
+    } else {
+        "schedulers are managed by scx.service (scxcli), GameCore switches them only through \
+         scx_loader"
+            .to_string()
+    }
+}
+
 /// The PATH systemd gives a service whose unit sets none (`DEFAULT_PATH`; `/sbin` and `/bin`
 /// for systems that still keep them apart).
 pub const SYSTEMD_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -446,6 +479,9 @@ pub struct ScxKnob {
     /// `force_settings` names the setting: a scheduler is tried even where its program is
     /// not found.
     forced: bool,
+    /// The program that asks systemd about scx.service and scx_loader.service, and the
+    /// arguments it always gets: `systemctl`, as for the units a profile pauses.
+    systemctl: Vec<String>,
 }
 
 impl Default for ScxKnob {
@@ -462,6 +498,7 @@ impl ScxKnob {
             sched_ext: sys.join("kernel/sched_ext"),
             path: None,
             forced: false,
+            systemctl: vec!["systemctl".to_string()],
         }
     }
 
@@ -470,6 +507,67 @@ impl ScxKnob {
     pub fn with_path(mut self, path: String) -> ScxKnob {
         self.path = Some(path);
         self
+    }
+
+    /// Ask systemd through `program` instead of `systemctl` (tests).
+    #[cfg(test)]
+    pub fn with_systemctl(mut self, program: &Path) -> ScxKnob {
+        self.systemctl = vec![program.display().to_string()];
+        self
+    }
+
+    /// The unit `name` as systemd has it, asked the way GameCore asks about a unit a profile
+    /// pauses (`systemctl show`, read only): running or not; None where systemd knows no such
+    /// unit. The unit is not started: a unit the bus starts on demand stays asleep.
+    fn unit_runs(&self, name: &str) -> Option<bool> {
+        let command: Vec<&str> = self.systemctl.iter().map(String::as_str).collect();
+        let mut unit =
+            crate::units::UnitKnob::with_command(name, &command, PathBuf::from("/sys/fs/cgroup"))?;
+        unit.read().map(|state| state == crate::units::RUNNING)
+    }
+
+    /// scx.service as systemd has it.
+    pub fn service(&self) -> ScxService {
+        match self.unit_runs(SCX_SERVICE) {
+            None => ScxService::Missing,
+            Some(false) => ScxService::Stopped,
+            Some(true) => ScxService::Running,
+        }
+    }
+
+    /// Is scx_loader installed (systemd knows its unit)? Asked without waking it.
+    pub fn loader_installed(&self) -> bool {
+        self.unit_runs(SCX_UNIT).is_some()
+    }
+
+    /// Does scx_loader run right now? Asked without waking it; a question on the bus would.
+    pub fn loader_runs(&self) -> bool {
+        self.unit_runs(SCX_UNIT) == Some(true)
+    }
+
+    /// The scheduler the kernel runs now (`/sys/kernel/sched_ext`), whoever started it; None
+    /// while none is loaded or the kernel has no sched_ext.
+    pub fn attached(&self) -> Option<String> {
+        scx_attached(&self.sched_ext)
+    }
+
+    /// Why no scheduler is switched now, whatever the value: scx.service runs, or a scheduler
+    /// runs that scx_loader did not start (by hand, or by another tool). GameCore never
+    /// switches against either: the kernel runs one sched_ext scheduler at a time, and
+    /// stopping one GameCore did not start is not its business. scx.service is asked first,
+    /// so that scx_loader is not woken while it runs. None: GameCore may switch.
+    fn refused(&mut self) -> Option<String> {
+        if self.service() == ScxService::Running {
+            return Some(scx_service_reason(self.loader_installed()));
+        }
+        let attached = self.attached()?;
+        let loader = self.loader().ok()?;
+        (loader.current == ScxValue::None).then(|| {
+            format!(
+                "{attached} is running (not started by GameCore), and not through scx_loader \
+                 either (by hand, or by another tool): GameCore does not switch against it"
+            )
+        })
     }
 
     /// Where scx_loader looks for a scheduler: it starts it by name (`Command::new`), so in
@@ -600,8 +698,25 @@ impl ScxKnob {
     }
 }
 
+/// The sched_ext scheduler the kernel runs now, by `sched_ext` (`/sys/kernel/sched_ext`):
+/// None while none is loaded or the kernel has no sched_ext.
+pub fn scx_attached(sched_ext: &Path) -> Option<String> {
+    let state = fs::read_to_string(sched_ext.join("state")).ok()?;
+    if state.trim() != "enabled" {
+        return None;
+    }
+    let ops = fs::read_to_string(sched_ext.join("root/ops")).ok()?;
+    (!ops.trim().is_empty()).then(|| crate::schedlock::of_ops(&ops))
+}
+
 impl Knob for ScxKnob {
+    /// Not while scx.service runs: GameCore switches nothing then, and asking scx_loader
+    /// would wake it.
     fn read(&mut self) -> Option<String> {
+        if self.service() == ScxService::Running {
+            log::debug(|| format!("{SCX_SERVICE} runs; scx_loader is not asked"));
+            return None;
+        }
         self.loader()
             .map_err(|missing| {
                 if let ScxMissing::Loader(reason) = missing {
@@ -640,7 +755,12 @@ impl Knob for ScxKnob {
     /// A scheduler scx_loader lists and whose program it finds. Where the list cannot be had
     /// the value is tried, and a refusal shows as the error of the write. `none` is always
     /// there. Forced, a listed scheduler is tried even where its program is not found.
+    /// Nothing, `none` included and forced or not, while scx.service runs or a scheduler runs
+    /// that scx_loader did not start (`refused`).
     fn offers(&mut self, value: &str) -> Result<(), String> {
+        if let Some(reason) = self.refused() {
+            return Err(reason);
+        }
         let name = match value.parse::<ScxValue>() {
             Ok(ScxValue::Mode(name, _) | ScxValue::Args(name, _)) => name,
             _ => return Ok(()),
@@ -2664,8 +2784,14 @@ mod tests {
         for name in ["scx_bpfland", "scx_lavd", "scx_rusty"] {
             executable(&bin.join(name));
         }
+        // systemd as a stand-in too, with its own `calls`: neither scx.service nor scx_loader's
+        // unit is installed until a test says so (`fake_unit` below `dir/systemd`)
+        let systemd = dir.path().join("systemd");
+        fs::create_dir_all(&systemd).unwrap();
+        let systemctl = crate::units::tests::fake_systemctl(&systemd);
         ScxKnob::with_command(&["/bin/sh", "-c", &script, "busctl"], sys)
             .with_path(bin.to_string_lossy().into_owned())
+            .with_systemctl(&systemctl)
     }
 
     fn executable(path: &Path) {
@@ -2792,6 +2918,78 @@ mod tests {
         // the arguments begin with a dash: busctl must not take them for options of its own
         assert!(calls(&dir).iter().any(|call| call
             == "org.scx.Loader SwitchSchedulerWithArgs sas scx_bpfland 4 -m all --slice-us 500"));
+    }
+
+    /// The kernel runs `ops` as its sched_ext scheduler, below the `sys` of [`fake_scx`].
+    fn attach(dir: &TempDir, ops: &str) {
+        let sched_ext = dir.path().join("sys/kernel/sched_ext");
+        fs::create_dir_all(sched_ext.join("root")).unwrap();
+        fs::write(sched_ext.join("state"), "enabled\n").unwrap();
+        fs::write(sched_ext.join("root/ops"), format!("{ops}\n")).unwrap();
+    }
+
+    #[test]
+    fn while_scx_service_runs_nothing_is_switched_and_scx_loader_is_not_woken() {
+        let dir = TempDir::new("scx-service");
+        let mut knob = fake_scx(&dir);
+        let systemd = dir.path().join("systemd");
+        crate::units::tests::fake_unit(&systemd, SCX_SERVICE, "active");
+        attach(&dir, "cosmos_1.1.5_x86_64_unknown_linux_gnu");
+        assert_eq!(knob.service(), ScxService::Running);
+        assert!(!knob.loader_installed());
+        // no value at all, `none` and a forced one included: it is not GameCore's scheduler
+        knob.set_forced(true);
+        let managed = "schedulers are managed by scx.service (scxcli), GameCore switches them \
+                       only through scx_loader";
+        for value in ["scx_lavd/gaming", "none", r#"scx_bpfland/["-m","all"]"#] {
+            assert_eq!(knob.offers(value), Err(managed.to_string()), "{value}");
+        }
+        assert_eq!(knob.read(), None);
+        // scx_loader was not asked, so not woken; systemd was asked, and only asked
+        assert_eq!(calls(&dir), Vec::<String>::new());
+        let asked = crate::units::tests::calls(&systemd);
+        assert!(!asked.is_empty() && asked.iter().all(|call| call.starts_with("show ")));
+
+        // scx_loader installed too: two programs that start schedulers
+        crate::units::tests::fake_unit(&systemd, "scx_loader.service", "inactive");
+        let why = knob.offers("scx_lavd/gaming").unwrap_err();
+        assert!(
+            why.starts_with(
+                "two programs start sched_ext schedulers here: scx.service runs one, and \
+                 scx_loader is installed too"
+            ),
+            "{why}"
+        );
+        assert_eq!(calls(&dir), Vec::<String>::new());
+
+        // scx.service stopped (scxcli stop): scx_loader switches again
+        crate::units::tests::set_unit(&systemd, SCX_SERVICE, "active", "inactive");
+        fs::write(dir.path().join("sys/kernel/sched_ext/state"), "disabled\n").unwrap();
+        assert_eq!(knob.service(), ScxService::Stopped);
+        assert_eq!(knob.offers("scx_lavd/gaming"), Ok(()));
+        assert_eq!(knob.read().as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn a_scheduler_scx_loader_did_not_start_is_not_switched_against() {
+        let dir = TempDir::new("scx-foreign");
+        let mut knob = fake_scx(&dir);
+        // started by hand: the kernel runs it, scx_loader knows nothing of it
+        attach(&dir, "cosmos");
+        assert_eq!(knob.attached().as_deref(), Some("scx_cosmos"));
+        let foreign = "scx_cosmos is running (not started by GameCore), and not through \
+                       scx_loader either (by hand, or by another tool): GameCore does not switch \
+                       against it";
+        for value in ["scx_lavd/gaming", "none"] {
+            assert_eq!(knob.offers(value), Err(foreign.to_string()), "{value}");
+        }
+        // one scx_loader started is GameCore's to switch, as before
+        fs::write(dir.path().join("current"), "scx_cosmos").unwrap();
+        assert_eq!(knob.offers("scx_lavd/gaming"), Ok(()));
+        // nothing attached: nothing in the way
+        fs::write(dir.path().join("current"), "unknown").unwrap();
+        fs::write(dir.path().join("sys/kernel/sched_ext/state"), "disabled\n").unwrap();
+        assert_eq!(knob.offers("scx_lavd/gaming"), Ok(()));
     }
 
     #[test]

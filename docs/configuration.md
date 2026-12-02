@@ -66,8 +66,8 @@ These keys stand before the first table and exist in this file only:
 | Key | Meaning | Default |
 |---|---|---|
 | `version` | Format of the file; see [Errors and versions](#errors-and-versions) | `1` |
-| `poll_interval` | Seconds between two looks at the running processes (more than 0, at most 3600) | `3` |
-| `grace` | Seconds a game may be gone before it counts as ended (0 to 3600) | `5` |
+| `poll_interval` | Seconds between two looks at the running processes (more than 0, at most 3600); see [When a start and an end are noticed](games.md#when-a-start-and-an-end-are-noticed) | `3` |
+| `grace` | Seconds a game may be gone before it counts as ended (0 to 3600); the end itself is noticed at once | `5` |
 | `min_uid` | Only processes of users with this uid or above are looked at | `1000` |
 | `detect_steam` | Every game Steam starts counts, whether a profile names it or not | `true` |
 | `steam_non_games` | An app Steam itself calls an application or a tool (Wallpaper Engine, SteamVR) is no game, unless a game profile names its AppId; see [Steam apps that are no games](games.md#steam-apps-that-are-no-games) | `true` |
@@ -104,7 +104,9 @@ One `[[regex]]` table per profile; the order of the tables in the file matters (
   lies on top of the regex profile.
 - **`ignore`:** a game profile has the last word. `[games."agent.exe"]` makes `agent.exe` a
   game again although a regex profile ignores it; `ignore = true` in the game profile takes a
-  program out although a regex profile makes it a game.
+  program out although a regex profile makes it a game. In the window, *Ignore* on a game
+  under *Detected games* writes such a game profile, and *Stop ignoring* under *Ignored* takes
+  it back ([The window](window.md)).
 - **Steam games** are still found through Steam and keyed by AppId. Regex profiles are
   matched against the process that identifies the game, Steam's `reaper`: a name pattern sees
   `reaper`, a command line pattern the whole launch line, which contains the path of the
@@ -133,8 +135,8 @@ An unknown key or value is an error (`gamecore check FILE`), not silently ignore
 
 `version` names the format of the file. A file written for a newer GameCore than the one
 reading it is refused with a message that says so; a file in an older format is migrated in
-memory when it is loaded. Version 1 is the only format so far. Within 0.1.x the format stays
-compatible: a file that works with 0.1.0 works with every later 0.1 release.
+memory when it is loaded. Version 1 is the only format so far. 0.2.0 keeps the configuration
+format (version 1) of 0.1.0 and only adds to it.
 
 ## Profiles made while the daemon runs
 

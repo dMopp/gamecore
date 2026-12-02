@@ -184,6 +184,8 @@ def start_game(form: str, value: str, user: str = "alice") -> tuple[str, int]:
     expected = {
         "steam": f"reaper SteamLaunch AppId={value} ",
         "steam-install": f"reaper SteamLaunch AppId={value} Install=1 ",
+        "rename-argv": "notyet-",
+        "rename-comm": "notyet-",
     }.get(form, value)
     wait_for(
         f"sham game {unit} has the expected command line ({expected})",
@@ -1304,8 +1306,8 @@ def advice(s: Scenario) -> None:
     tips = {tip["id"]: tip for tip in found["tips"]}
     machine.log(f"q: outcomes in the VM: { {id: tip['outcome'] for id, tip in tips.items()} }")
     expected = ["ntsync", "fd-limit", "max-map-count", "cpufreq-driver", "nvidia-modeset",
-                "resizable-bar", "competitors", "ananicy", "background-load", "battery", "measuring",
-                "measured"]
+                "resizable-bar", "competitors", "ananicy", "scx-service", "background-load", "battery",
+                "measuring", "measured"]
     s.require(list(tips) == expected, f"tips {list(tips)} instead of {expected}")
     # the VM has no MangoHud, and alice has measured nothing
     s.check(tips["measuring"]["outcome"] == "hint", f"measuring: {tips['measuring']}")
@@ -1326,6 +1328,8 @@ def advice(s: Scenario) -> None:
     s.check(tips["battery"]["outcome"] == "not-applicable", f"battery: {tips['battery']}")
     # nor ananicy-cpp
     s.check(tips["ananicy"]["outcome"] == "not-applicable", f"ananicy: {tips['ananicy']}")
+    # nor scx.service
+    s.check(tips["scx-service"]["outcome"] == "not-applicable", f"scx-service: {tips['scx-service']}")
 
     # hiding is the user's own: a file in their home, nothing anywhere else
     machine.succeed("su alice -c 'gamecore advice hide max-map-count'")
@@ -1346,6 +1350,59 @@ def advice(s: Scenario) -> None:
     s.check(main_pid() == pid, "the daemon was restarted")
     lines = journal_since(cursor)
     s.check(not any("advice" in line for line in lines), f"the daemon logged advice: {lines}")
+
+# --- When a start and an end are noticed ---------------------------------------------------------
+
+
+@scenario("r1", "The end of a game is noticed at once (pidfd), not with the next scan a minute later", "docs/games.md: When a start and an end are noticed", configuration="slow")
+def end_at_once(s: Scenario) -> None:
+    unit, _ = start_game("exe", EXE)
+    # one scan a minute: the reload scans at once
+    machine.succeed(f"systemctl reload {SERVICE}")
+    wait_applied("game.exe")
+    began = time.monotonic()
+    end_game(unit)
+    wait_restored()
+    took = time.monotonic() - began
+    s.check(took < 5, f"the end was noticed after {took:.1f} s instead of at once (the next scan was up to 60 s away)")
+
+
+def renamed(s: Scenario, form: str) -> float:
+    """Starts a program that is no game yet and renames itself to Game.exe; the seconds from the rename until the service lists the game."""
+    unit, pid = start_game(form, EXE)
+    # a few scans see it as what it was
+    time.sleep(2.5)
+    s.require(games() == {}, f"recognised before it renamed itself: {games()}")
+    began = time.monotonic()
+    machine.succeed(f"kill -USR1 {pid}")
+    wait_for(
+        "the command line is that of the game",
+        lambda: machine.execute(f"tr '\\0' ' ' < /proc/{pid}/cmdline")[1].startswith(EXE + " "),
+        5,
+    )
+    wait_for("game 'game.exe' is listed in 'gamecore status'", lambda: "game.exe" in (games() or {}), 20)
+    took = time.monotonic() - began
+    comm = machine.succeed(f"cat /proc/{pid}/comm").strip()
+    s.check(
+        comm == ("Game.exe" if form == "rename-comm" else "shamrename"),
+        f"the program's name is '{comm}' after the rename",
+    )
+    end_game(unit)
+    wait_restored()
+    return took
+
+
+@scenario("r2", "A program that renames itself (command line and name, as Wine does) is recognised with the next scan", "docs/games.md: When a start and an end are noticed")
+def rename_with_name(s: Scenario) -> None:
+    took = renamed(s, "rename-comm")
+    s.check(took < 4, f"recognised {took:.1f} s after the rename; poll_interval is 1 s")
+
+
+@scenario("r3", "A program that rewrites only its command line is recognised within 9 s (the safety net)", "docs/games.md: When a start and an end are noticed")
+def rename_argv_only(s: Scenario) -> None:
+    took = renamed(s, "rename-argv")
+    s.check(took < 12, f"recognised {took:.1f} s after the rewrite; the safety net reads every command line every 9 s")
+
 
 # --- Result -------------------------------------------------------------------------------------
 

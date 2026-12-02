@@ -203,7 +203,11 @@ fn the_window_follows_the_daemon_through_every_state_and_never_hangs() {
     );
 
     fs::write(session.file("run/status.json"), IDLE).unwrap();
-    session.expect("no game", &["view=content", "games=0", "title=\"\""]);
+    // nothing is chosen while no sheet is open: no line of a table, no card
+    session.expect(
+        "no game",
+        &["view=content", "games=0", "title=\"\"", "chosen=0"],
+    );
 
     fs::write(session.file("run/status.json"), GAME).unwrap();
     session.expect("a game is active", &["view=content", "games=1"]);
@@ -264,6 +268,7 @@ fn the_window_follows_the_daemon_through_every_state_and_never_hangs() {
             "profiles=5",
             "editing=allowed",
             "template=\"Not in use\"",
+            "chosen=0",
         ],
     );
 

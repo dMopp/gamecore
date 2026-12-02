@@ -827,6 +827,50 @@ fn count(references: &[Origin], what: &str) -> Option<String> {
     }
 }
 
+/// The parameters of `profiles.set` that ignore a game seen starting: a game profile of its
+/// own with `ignore = true` and nothing else, so that GameCore leaves it alone.
+pub fn ignore_params(key: &str, name: &str, revision: u64) -> Value {
+    let key = key.trim();
+    let name = name.trim();
+    let profile = Profile {
+        kind: Kind::Game,
+        key: Some(key.to_string()),
+        // the name only when it says more than the key
+        name: (!name.is_empty() && !name.eq_ignore_ascii_case(key)).then(|| name.to_string()),
+        ignore: Some(true),
+        ..Profile::default()
+    };
+    json!({ "profile": profile, "if_revision": revision })
+}
+
+/// What "Stop ignoring" does to a game profile that ignores its game.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StopIgnoring {
+    /// `profiles.delete`: the profile is the user's own, replaces no declarative one and sets
+    /// nothing but `ignore`, as "Ignore" made it. The game gets the general profile again.
+    Delete(Value),
+    /// `profiles.set`: the profile holds more (settings of its own, or it is declarative or
+    /// replaces a declarative one), so only `ignore` is switched off and the rest is kept; a
+    /// declarative profile is replaced by a version of the user's.
+    Unset(Value),
+}
+
+pub fn stop_ignoring(profile: &Profile, list: &ProfileList) -> StopIgnoring {
+    let reference = profile.reference();
+    let only_ignore = profile.source == Source::State
+        && list.declared(&reference).is_none()
+        && profile.layer().is_empty();
+    if only_ignore {
+        return StopIgnoring::Delete(json!({
+            "profile": reference_json(&reference),
+            "if_revision": list.revision,
+        }));
+    }
+    let mut kept = profile.clone().written_as(list.power_form());
+    kept.ignore = Some(false);
+    StopIgnoring::Unset(json!({ "profile": kept, "if_revision": list.revision }))
+}
+
 /// What an import would do, in one or two sentences.
 pub fn import_summary(imported: &Imported) -> String {
     let parts: Vec<String> = [
@@ -858,6 +902,74 @@ mod tests {
 
     fn list() -> ProfileList {
         serde_json::from_str(include_str!("../tests/fixtures/profiles-list.json")).unwrap()
+    }
+
+    #[test]
+    fn ignore_writes_a_game_profile_that_ignores_and_sets_nothing_else() {
+        assert_eq!(
+            ignore_params(" 1942280 ", "Brotato", 7),
+            json!({"profile": {"kind": "game", "key": "1942280", "name": "Brotato",
+                               "ignore": true}, "if_revision": 7})
+        );
+        // a name that is only the key is no name
+        assert_eq!(
+            ignore_params("hots.exe", "HoTs.exe", 2)["profile"],
+            json!({"kind": "game", "key": "hots.exe", "ignore": true})
+        );
+    }
+
+    #[test]
+    fn stop_ignoring_deletes_only_what_ignore_made_and_keeps_anything_more() {
+        let mut list = list();
+        list.revision = 9;
+        let game = |key: &str, source: Source, value: Value| {
+            let mut profile: Profile = serde_json::from_value(value).unwrap();
+            profile.kind = Kind::Game;
+            profile.key = Some(key.to_string());
+            profile.source = source;
+            profile
+        };
+        // as "Ignore" made it: deleted
+        let made = game(
+            "1942280",
+            Source::State,
+            json!({"name": "Brotato", "ignore": true}),
+        );
+        assert_eq!(
+            stop_ignoring(&made, &list),
+            StopIgnoring::Delete(json!({"profile": {"kind": "game", "key": "1942280"},
+                                        "if_revision": 9}))
+        );
+        // filled in by the user: only ignore switched off, every value kept
+        let filled = game(
+            "launcher.exe",
+            Source::State,
+            json!({"ignore": true, "nice": -5, "start": "notify-send hi"}),
+        );
+        assert_eq!(
+            stop_ignoring(&filled, &list),
+            StopIgnoring::Unset(json!({"profile": {"kind": "game", "key": "launcher.exe",
+                                                   "ignore": false, "nice": -5,
+                                                   "start": "notify-send hi"},
+                                       "if_revision": 9}))
+        );
+        // declarative: a version of the user's without ignore replaces it
+        let declared = game(
+            "427520",
+            Source::Config,
+            json!({"name": "Factorio", "ignore": true, "x3d_mode": "frequency"}),
+        );
+        let StopIgnoring::Unset(params) = stop_ignoring(&declared, &list) else {
+            panic!("a declarative profile cannot be deleted");
+        };
+        assert_eq!(params["profile"]["ignore"], false);
+        assert_eq!(params["profile"]["x3d_mode"], "frequency");
+        // the user's own that replaces a declarative one: deleting would bring that one back
+        let replacing = game("427520", Source::State, json!({"ignore": true}));
+        assert!(matches!(
+            stop_ignoring(&replacing, &list),
+            StopIgnoring::Unset(_)
+        ));
     }
 
     fn regex(name: &str) -> Origin {

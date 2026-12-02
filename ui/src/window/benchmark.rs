@@ -12,12 +12,14 @@ use std::time::Instant;
 use adw::prelude::*;
 use gamecore_ui::backend::{Measurement, Measuring};
 use gamecore_ui::bench::{
-    self, BenchPage, Ended, FileCard, MangoCard, RecordId, Run, SettingChoice,
+    self, BenchPage, Ended, FileCard, MangoCard, RecordId, Run, SettingChoice, Side,
 };
 use gamecore_ui::mangohud::{self, Change, Target};
 use gamecore_ui::protocol::CallError;
 use gamecore_ui::view::Editing;
 use gtk::glib;
+
+use super::look;
 
 use super::{button_box, button_row, empty_row, link_icon, pill_widget, plain_row, row_widget, Ui};
 
@@ -182,10 +184,10 @@ impl Ui {
             Some(running) => running.group.clone(),
             None => self.measure_group(page),
         };
-        // the figures first, as on the other pages
+        // the figures first, as on the other pages: the results large, the state beside
         let figures = adw::PreferencesGroup::new();
         let installed = &page.mangohud.installed;
-        figures.add(&super::stat_tiles(&[
+        let state = look::pairs(&[
             (
                 "MangoHud".to_string(),
                 installed
@@ -213,12 +215,65 @@ impl Ui {
                 },
                 page.blocked.clone().unwrap_or_default(),
             ),
-            (
-                "Results".to_string(),
-                page.results.len().to_string(),
-                "Kept for you".to_string(),
+        ]);
+        state.set_valign(gtk::Align::Center);
+        state.set_hexpand(true);
+        let panel = look::panel("", None);
+        panel.append(&look::beside(
+            &look::figure(
+                "Results",
+                &page.results.len().to_string(),
+                "kept for you",
+                look::Tint::Accent,
             ),
-        ]));
+            &state,
+            4,
+        ));
+        figures.add(&panel);
+        // the newest result at a glance: its verdict and the frame times of A and B
+        if let Some(card) = page.results.first().filter(|card| !card.bars.is_empty()) {
+            let pill = card
+                .pill
+                .as_ref()
+                .map(|pill| crate::window::pill_widget(pill).upcast());
+            let latest = look::panel("Latest result", pill.as_ref());
+            latest.append(
+                &gtk::Label::builder()
+                    .label(format!("{} \u{00b7} {}", card.title, card.subtitle))
+                    .xalign(0.0)
+                    .wrap(true)
+                    .css_classes(["heading"])
+                    .build(),
+            );
+            let bars = gtk::FlowBox::builder()
+                .homogeneous(true)
+                .max_children_per_line(3)
+                .selection_mode(gtk::SelectionMode::None)
+                .column_spacing(32)
+                .row_spacing(16)
+                .build();
+            for pair in &card.bars {
+                bars.append(&look::compare(
+                    &pair.title,
+                    (&pair.a.0, pair.a.1),
+                    (&pair.b.0, pair.b.1),
+                    pair.better.map(|side| usize::from(side == Side::B)),
+                ));
+            }
+            latest.append(&bars);
+            if !card.summary.is_empty() {
+                latest.append(
+                    &gtk::Label::builder()
+                        .label(&card.summary)
+                        .xalign(0.0)
+                        .wrap(true)
+                        .css_classes(["gc-note"])
+                        .build(),
+                );
+            }
+            figures.add(&latest);
+            latest.set_margin_top(16);
+        }
         let mut groups = vec![figures];
         groups.extend(self.mangohud_groups(&page.mangohud));
         groups.push(measure);
@@ -1058,6 +1113,32 @@ impl Ui {
             let summary = plain_row("Verdict", &card.summary);
             summary.set_subtitle_selectable(true);
             expander.add_row(&summary);
+            // the frame times of A and B as bars, before the figures in words
+            if !card.bars.is_empty() {
+                let bars = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Vertical)
+                    .spacing(16)
+                    .margin_top(14)
+                    .margin_bottom(14)
+                    .margin_start(14)
+                    .margin_end(14)
+                    .build();
+                for pair in &card.bars {
+                    bars.append(&look::compare(
+                        &pair.title,
+                        (&pair.a.0, pair.a.1),
+                        (&pair.b.0, pair.b.1),
+                        pair.better.map(|side| usize::from(side == Side::B)),
+                    ));
+                }
+                expander.add_row(
+                    &gtk::ListBoxRow::builder()
+                        .child(&bars)
+                        .activatable(false)
+                        .selectable(false)
+                        .build(),
+                );
+            }
             for row in &card.rows {
                 expander.add_row(&row_widget(row));
             }

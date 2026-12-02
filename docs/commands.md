@@ -94,7 +94,9 @@ start. It shows names only, never a command line.
 The games the daemon has seen starting, last started first: their key and name, how often and
 when they last started, what made them a game (Steam, a game profile, a regex profile), who
 played them, and whether they have a profile of their own yet – for one without, the line
-says which table to add. The window shows the same as *Detected games* below the profiles.
+says which table to add, and one whose game profile says `ignore = true` is marked
+`ignored`. The window shows the games without a profile as *Detected games* below the
+profiles, and the ignored ones under *Ignored*.
 
 ```
 $ gamecore seen

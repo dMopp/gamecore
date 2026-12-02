@@ -30,14 +30,25 @@ them of regular users. **Version:** `main` after 0.1.0-beta.3, release builds as
 ## Why the daemon costs so little
 
 - **One look every few seconds, only at `/proc`.** Without a game a scan reads nothing else: it
-  lists `/proc`, and for each process of a regular user (`min_uid`, 1000 unless configured
-  otherwise) reads its owner and its command line, then matches the names against the profiles.
-  Most of the 4.5 ms is the kernel copying each command line out of the process's memory.
-  Settings are looked at when a game starts or ends, when a profile changes and when someone
-  asks for the status.
-- **Each command line in one read.** It is read into one buffer, without first asking for the
-  size, which a file in `/proc` does not know – about a third fewer system calls than a plain
-  file read (`strace -c`).
+  lists `/proc` and matches the names of the processes of regular users (`min_uid`, 1000
+  unless configured otherwise) against the profiles. Settings are looked at when a game starts
+  or ends, when a profile changes and when someone asks for the status.
+- **A command line is read when it can have changed.** Copying command lines out of the
+  processes' memory was most of a scan. Now a scan reads the owner and command line only of a
+  process it has not seen before; of the others it reads the name the kernel keeps for each
+  process (`/proc/<pid>/comm`, 16 bytes), which changes with every program a process starts
+  and with every rename, and reads the process again only then. Every 9 seconds one scan reads
+  every command line, for a program that rewrites only that
+  ([When a start and an end are noticed](games.md#when-a-start-and-an-end-are-noticed)).
+  The figures in the table above are from before this change.
+- **Few system calls per process.** `/proc` stays open: a scan lists it into one buffer and
+  opens a process's files relative to it, without building a path; the owner of a process of
+  a system user is all that is looked at again, and a kernel thread is not looked at again at
+  all. A command line is read into one buffer, without first asking for the size, which a file
+  in `/proc` does not know.
+- **The end of a game without a scan.** The daemon waits on a pidfd for each process of a
+  running game, together with its socket; it wakes up when one ends, and not more often than
+  before.
 - **What systemd said stands for 250 ms.** One look of the window wants the state of every
   paused unit three times (status, hardware, profiles); within 250 ms that is one
   `systemctl show` per unit. A scan comes every few seconds and so always asks anew, and
@@ -60,9 +71,7 @@ or a filter shows it from memory. Pictures are made six at a time whenever the w
 nothing else to do. A page is built again only when what it shows has changed; the time a game
 has been running is shown to the minute, so at most once a minute.
 
-Scrolling runs no code of GameCore's: GTK draws what comes into view. The window only notices
-when the page becomes taller or shorter than the window, to show or hide the jumps of the
-Profiles page. With the graphics card's renderer instead of the software one measured here, the
+Scrolling runs no code of GameCore's: GTK draws what comes into view. With the graphics card's renderer instead of the software one measured here, the
 pictures live in the card's memory instead.
 
 ## On your own machine

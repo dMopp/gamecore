@@ -23,9 +23,43 @@ let
     int main(void) { for (;;) pause(); }
   '';
 
+  # A program that renames itself on SIGUSR1, as Wine does after its start: it rewrites its
+  # command line in place to $GC_RENAME_TO, and with $GC_RENAME_COMM set it also takes the last
+  # part of that as its name (comm, PR_SET_NAME). Without $GC_RENAME_COMM only the command line
+  # changes, which only a scan that reads every command line notices.
+  shamRename = pkgs.writeCBin "shamrename" ''
+    #include <signal.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #include <unistd.h>
+    #include <sys/prctl.h>
+    static volatile sig_atomic_t go;
+    static void on_usr1(int sig) { (void)sig; go = 1; }
+    int main(int argc, char **argv) {
+      const char *to = getenv("GC_RENAME_TO");
+      char *start = argv[0];
+      char *end = argv[argc - 1] + strlen(argv[argc - 1]);
+      signal(SIGUSR1, on_usr1);
+      while (!go) pause();
+      if (to) {
+        size_t room = (size_t)(end - start);
+        size_t length = strlen(to) < room ? strlen(to) : room;
+        memset(start, 0, room);
+        memcpy(start, to, length);
+        if (getenv("GC_RENAME_COMM")) {
+          const char *name = strrchr(to, '\\');
+          prctl(PR_SET_NAME, name ? name + 1 : to, 0, 0, 0);
+        }
+      }
+      for (;;) pause();
+    }
+  '';
+
   # gc-start-game UNIT USER exe ARGV0   - a program whose argv[0] is ARGV0
   # gc-start-game UNIT USER steam APPID - Steam's `reaper SteamLaunch AppId=APPID -- game`
   # gc-start-game UNIT USER steam-install APPID - the reaper of its install scripts (`Install=1`)
+  # gc-start-game UNIT USER rename-argv ARGV0 - first `notyet…`, on SIGUSR1 the command line ARGV0
+  # gc-start-game UNIT USER rename-comm ARGV0 - the same, and the name (comm) changes with it
   # Runs as a transient system service of USER; `systemctl stop UNIT` ends the game.
   startGame = pkgs.writeShellScriptBin "gc-start-game" ''
     set -eu
@@ -43,6 +77,16 @@ let
       steam-install)
         set -- ${pkgs.bash}/bin/bash -c \
           'exec -a "$HOME/.local/share/Steam/ubuntu12_32/steamrt64/reaper" ${shamGame}/bin/shamgame SteamLaunch "AppId=$1" Install=1 -- /legacycompat/iscriptevaluator.exe' \
+          _ "$value"
+        ;;
+      rename-argv)
+        set -- ${pkgs.bash}/bin/bash -c \
+          'export GC_RENAME_TO="$1"; exec -a notyet-a-program-with-room-for-a-new-name ${shamRename}/bin/shamrename' \
+          _ "$value"
+        ;;
+      rename-comm)
+        set -- ${pkgs.bash}/bin/bash -c \
+          'export GC_RENAME_TO="$1" GC_RENAME_COMM=1; exec -a notyet-a-program-with-room-for-a-new-name ${shamRename}/bin/shamrename' \
           _ "$value"
         ;;
       *)
@@ -193,6 +237,16 @@ in
     # setting has no effect. vm.py starts the daemon with it for the scenarios that say so.
     specialisation.unforced.configuration = { lib, ... }: {
       services.gamecore.settings = lib.mkForce baseSettings;
+    };
+
+    # One scan a minute and no grace period: a game that ends is noticed at once only through
+    # the pidfd of its process, not by a scan.
+    specialisation.slow.configuration = { lib, ... }: {
+      services.gamecore.settings = lib.mkForce (baseSettings // {
+        force_settings = [ "disable_split_lock" ];
+        poll_interval = 60;
+        grace = 0;
+      });
     };
 
     # The same system with a changed GameCore configuration. vm.py either points

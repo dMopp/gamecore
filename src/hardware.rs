@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::knobs::{
-    Knob, PowerProfileKnob, ScxKnob, GOVERNOR_ONLY, IDLE_INHIBITOR, POWER_PROFILE, SCHED_EXT,
-    SPLIT_LOCK, X3D_MODE,
+    Knob, PowerProfileKnob, ScxKnob, ScxService, GOVERNOR_ONLY, IDLE_INHIBITOR, POWER_PROFILE,
+    SCHED_EXT, SPLIT_LOCK, X3D_MODE,
 };
 use crate::profile::{PowerProfile, ScxMode};
 use crate::tasks::{CoreSets, CpuList, IO_PRIORITY, NICE, PIN_CORES};
@@ -346,6 +346,31 @@ pub struct ScxOffer {
     pub not_installed: Vec<String>,
 }
 
+/// What GameCore finds of the programs that start sched_ext schedulers: what scx_loader
+/// offers, and scx.service (scx's own unit, which scxcli and scxtui manage).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScxLook {
+    /// What scx_loader offers; None: it does not answer, or was not asked because
+    /// scx.service runs.
+    pub offer: Option<ScxOffer>,
+    pub service: ScxService,
+    /// scx_loader is installed (systemd knows its unit); asked only while scx.service runs.
+    pub loader: bool,
+    /// scx_loader ran before GameCore asked it (asked of systemd first): else the question
+    /// started it through the bus, and it counts as available, not running.
+    pub loader_ran: bool,
+}
+
+impl From<Option<ScxOffer>> for ScxLook {
+    /// scx_loader's offer, without scx.service.
+    fn from(offer: Option<ScxOffer>) -> ScxLook {
+        ScxLook {
+            offer,
+            ..ScxLook::default()
+        }
+    }
+}
+
 impl Setting {
     fn new(profile_key: &str, state: State, reason: impl Into<String>) -> Setting {
         Setting {
@@ -412,7 +437,7 @@ pub fn detect_system() -> Hardware {
             .unwrap_or_else(|| PowerProfile::NAMES.map(String::from).to_vec())
     });
     let roots = Roots::system();
-    let mut found = detect_with(&roots, profiles, scx_offer());
+    let mut found = detect_found(&roots, profiles, scx_look());
     let logind = crate::idle::logind_idle_action(&["busctl", "--system"]);
     found.settings.insert(
         IDLE_INHIBITOR.to_string(),
@@ -421,10 +446,33 @@ pub fn detect_system() -> Hardware {
     found
 }
 
+/// What starts sched_ext schedulers on this machine right now: scx.service, and what
+/// scx_loader offers. While scx.service runs scx_loader is not asked, so that it is not woken:
+/// GameCore switches nothing then.
+pub fn scx_look() -> ScxLook {
+    let mut scx = ScxKnob::default();
+    let service = scx.service();
+    if service == ScxService::Running {
+        return ScxLook {
+            offer: None,
+            service,
+            loader: scx.loader_installed(),
+            loader_ran: false,
+        };
+    }
+    // before the question on the bus, which starts it where it sleeps
+    let loader_ran = scx.loader_runs();
+    ScxLook {
+        offer: scx_offer(&mut scx),
+        service,
+        loader: false,
+        loader_ran,
+    }
+}
+
 /// What scx_loader offers on this machine right now, read from it and from the PATH of its
 /// unit; None: it does not answer on the system bus.
-pub fn scx_offer() -> Option<ScxOffer> {
-    let mut scx = ScxKnob::default();
+fn scx_offer(scx: &mut ScxKnob) -> Option<ScxOffer> {
     scx.loader().ok().map(|loader| {
         let installed = scx.installed(&loader.schedulers);
         let not_installed = loader
@@ -451,8 +499,8 @@ pub fn scx_offer() -> Option<ScxOffer> {
     })
 }
 
-/// Reads what scx_loader offers (`scx_offer` on this machine).
-pub type LookScx = Box<dyn FnMut() -> Option<ScxOffer>>;
+/// Reads what starts sched_ext schedulers (`scx_look` on this machine).
+pub type LookScx = Box<dyn FnMut() -> ScxLook>;
 
 /// The sched_ext setting of a [`Hardware`] read again where it is older than [`ScxFresh::MAX_AGE`]:
 /// what scx_loader offers changes without the daemon being told (scx_loader restarted with
@@ -473,7 +521,7 @@ impl ScxFresh {
     pub fn system(now: std::time::Instant) -> ScxFresh {
         ScxFresh {
             read: Some(now),
-            look: Some((Box::new(scx_offer), Roots::system())),
+            look: Some((Box::new(scx_look), Roots::system())),
         }
     }
 
@@ -519,7 +567,7 @@ impl ScxFresh {
             return Vec::new();
         }
         self.read = Some(now);
-        let mut setting = scx_setting(roots, look());
+        let mut setting = scx_setting(roots, &look());
         let before = hardware.clone();
         if let Some(old) = hardware.settings.get(SCHED_EXT) {
             setting.forced = old.forced;
@@ -583,19 +631,24 @@ pub fn detect_with(
     power_profiles: Option<Vec<String>>,
     scx: Option<ScxOffer>,
 ) -> Hardware {
+    detect_found(roots, power_profiles, scx.into())
+}
+
+/// Like [`detect`], with what starts sched_ext schedulers.
+pub fn detect_found(roots: &Roots, power_profiles: Option<Vec<String>>, scx: ScxLook) -> Hardware {
     detect_asking(roots, power_profiles, scx, true)
 }
 
 /// A captured tree (`--root`): its files, and nothing from the bus, which belongs to the
 /// machine this runs on. What depends on a service there says that it was not asked.
 pub fn detect_tree(roots: &Roots) -> Hardware {
-    detect_asking(roots, None, None, false)
+    detect_asking(roots, None, ScxLook::default(), false)
 }
 
 fn detect_asking(
     roots: &Roots,
     power_profiles: Option<Vec<String>>,
-    scx: Option<ScxOffer>,
+    scx: ScxLook,
     asked: bool,
 ) -> Hardware {
     let cpu = read_cpu(roots);
@@ -603,7 +656,7 @@ fn detect_asking(
     settings.insert(X3D_MODE.to_string(), x3d_setting(roots, &cpu));
     settings.insert(SPLIT_LOCK.to_string(), split_lock_setting(roots, &cpu));
     let mut power = power_setting(roots, power_profiles);
-    let mut scx = scx_setting(roots, scx);
+    let mut scx = scx_setting(roots, &scx);
     if !asked {
         not_asked(&mut power, "power-profiles-daemon");
         not_asked(&mut scx, "scx_loader");
@@ -1151,8 +1204,10 @@ fn who(profiles: &[String]) -> String {
 }
 
 /// The sched_ext scheduler: the kernel has to have sched_ext, and scx_loader has to answer
-/// on the system bus. `scx`: what scx_loader offers; None: it does not answer.
-fn scx_setting(roots: &Roots, scx: Option<ScxOffer>) -> Setting {
+/// on the system bus. `scx`: what scx_loader offers (None: it does not answer), and
+/// scx.service, which GameCore never switches against: while it runs GameCore switches
+/// nothing, and where it is the only way there is, that is what is said.
+fn scx_setting(roots: &Roots, scx: &ScxLook) -> Setting {
     let setting = |state, reason: &str| Setting::new("scx_scheduler", state, reason).values(&[]);
     if !roots.sys.join("kernel/sched_ext").is_dir() {
         return setting(
@@ -1161,7 +1216,33 @@ fn scx_setting(roots: &Roots, scx: Option<ScxOffer>) -> Setting {
         )
         .hint("use a kernel with sched_ext (Linux 6.12 or later, CONFIG_SCHED_CLASS_EXT)");
     }
-    let Some(offer) = scx else {
+    // to switch per game, scx.service gives way to scx_loader; GameCore does not do that
+    let make_way = "stop and disable scx.service (scxcli start default does both)";
+    let keep = "to keep scx.service, leave scx_scheduler out of the profiles";
+    if scx.service == ScxService::Running {
+        let hint = if scx.loader {
+            format!("use one of the two: to let GameCore switch per game, {make_way}; {keep}")
+        } else {
+            format!("to let GameCore switch per game, install scx_loader and {make_way}; {keep}")
+        };
+        return setting(
+            State::NotApplicable,
+            &crate::knobs::scx_service_reason(scx.loader),
+        )
+        .hint(hint);
+    }
+    let Some(offer) = scx.offer.clone() else {
+        if scx.service == ScxService::Stopped {
+            return setting(
+                State::NotApplicable,
+                &crate::knobs::scx_service_reason(false),
+            )
+            .hint(
+                "to let GameCore switch per game, install scx_loader; scx.service may stay \
+                 installed, but while it runs GameCore switches nothing (scxcli start default \
+                 stops and disables it)",
+            );
+        }
         return setting(
             State::NotApplicable,
             "scx_loader does not answer on the system bus",
@@ -1181,11 +1262,18 @@ fn scx_setting(roots: &Roots, scx: Option<ScxOffer>) -> Setting {
         return found;
     }
     let names: Vec<&str> = offer.schedulers.iter().map(String::as_str).collect();
-    let mut found = setting(
-        State::Applicable,
-        "scx_loader is running; it starts the sched_ext scheduler a profile names",
-    )
-    .values(&names);
+    let mut reason = if scx.loader_ran {
+        "scx_loader is running; it starts the sched_ext scheduler a profile names".to_string()
+    } else {
+        "scx_loader is available (started through D-Bus when needed); it starts the sched_ext \
+         scheduler a profile names"
+            .to_string()
+    };
+    if scx.service == ScxService::Stopped {
+        reason
+            .push_str(" (scx.service is installed too: while it runs, GameCore switches nothing)");
+    }
+    let mut found = setting(State::Applicable, &reason).values(&names);
     // the modes of what is offered only
     let mut modes = offer.modes;
     modes.retain(|name, _| offer.schedulers.contains(name));
@@ -2653,6 +2741,128 @@ mod tests {
     }
 
     #[test]
+    fn scx_service_is_named_and_gamecore_switches_nothing_while_it_runs() {
+        let kernel = tree(
+            "scx-service",
+            &[("sys/kernel/sched_ext/state", "enabled\n")],
+        );
+        let roots = Roots::under(kernel.path());
+        let look = |service, loader, offer: Option<ScxOffer>| ScxLook {
+            offer,
+            service,
+            loader,
+            loader_ran: true,
+        };
+
+        // only scx.service: what `gamecore hardware` says
+        let hw = detect_found(&roots, None, look(ScxService::Running, false, None));
+        let setting = &hw.settings[SCHED_EXT];
+        assert_eq!(setting.state, State::NotApplicable);
+        assert_eq!(setting.values.as_deref(), Some(&[][..]));
+        let text = hw.describe();
+        assert!(
+            text.contains(
+                "sched_ext              not applicable  schedulers are managed by scx.service \
+                 (scxcli), GameCore switches them only through scx_loader"
+            ),
+            "{text}"
+        );
+        // and what the daemon says when it starts
+        let remark = hw
+            .remarks()
+            .into_iter()
+            .map(|(_, line)| line)
+            .find(|line| line.starts_with("sched_ext:"))
+            .unwrap();
+        assert!(
+            remark.starts_with(
+                "sched_ext: not applicable on this machine: schedulers are managed by \
+                 scx.service (scxcli), GameCore switches them only through scx_loader; to let \
+                 GameCore switch per game, install scx_loader"
+            ),
+            "{remark}"
+        );
+        let hint = setting.hint.as_deref().unwrap();
+        assert!(hint.contains("install scx_loader"), "{hint}");
+        assert!(hint.contains("scxcli start default"), "{hint}");
+        assert!(hint.contains("leave scx_scheduler out"), "{hint}");
+
+        // scx_loader too: two programs that start schedulers, and GameCore switches nothing
+        let both = detect_found(&roots, None, look(ScxService::Running, true, None));
+        let setting = &both.settings[SCHED_EXT];
+        assert_eq!(setting.state, State::NotApplicable);
+        assert!(
+            setting
+                .reason
+                .starts_with("two programs start sched_ext schedulers here: scx.service runs one"),
+            "{}",
+            setting.reason
+        );
+        assert!(setting
+            .hint
+            .as_deref()
+            .unwrap()
+            .starts_with("use one of the two"));
+
+        // scx.service installed and stopped, no scx_loader: the same words
+        let stopped = detect_found(&roots, None, look(ScxService::Stopped, false, None));
+        assert_eq!(
+            stopped.settings[SCHED_EXT].reason,
+            "schedulers are managed by scx.service (scxcli), GameCore switches them only \
+             through scx_loader"
+        );
+
+        // stopped next to scx_loader: scx_loader switches, and what scx.service would do is said
+        let free = detect_found(
+            &roots,
+            None,
+            look(ScxService::Stopped, false, Some(scx_offer())),
+        );
+        let setting = &free.settings[SCHED_EXT];
+        assert_eq!(setting.state, State::Applicable);
+        assert!(
+            setting
+                .reason
+                .contains("while it runs, GameCore switches nothing"),
+            "{}",
+            setting.reason
+        );
+
+        // scx_loader as it was before GameCore asked: running, or started by the question
+        let reason = |loader_ran| {
+            let look = ScxLook {
+                loader_ran,
+                ..look(ScxService::Missing, false, Some(scx_offer()))
+            };
+            detect_found(&roots, None, look).settings[SCHED_EXT]
+                .reason
+                .clone()
+        };
+        assert_eq!(
+            reason(true),
+            "scx_loader is running; it starts the sched_ext scheduler a profile names"
+        );
+        assert_eq!(
+            reason(false),
+            "scx_loader is available (started through D-Bus when needed); it starts the \
+             sched_ext scheduler a profile names"
+        );
+
+        // without scx.service nothing changes
+        assert_eq!(
+            detect_found(
+                &roots,
+                None,
+                ScxLook {
+                    loader_ran: false,
+                    ..look(ScxService::Missing, false, None)
+                }
+            ),
+            detect_with(&roots, None, None)
+        );
+    }
+
+    #[test]
     fn the_sched_ext_scheduler_needs_the_kernel_and_scx_loader_and_offers_what_scx_loader_lists() {
         let kernel = tree(
             "scx-kernel",
@@ -2728,8 +2938,9 @@ mod tests {
         assert_eq!(
             hw.value_notes(SCHED_EXT, &wanted),
             ["note: scx_scheduler = \"scx_cake\" (set by game \"a\") is skipped on this machine, \
-              which offers only scx_bpfland, scx_lavd, scx_rusty: scx_loader is running; it \
-              starts the sched_ext scheduler a profile names"]
+              which offers only scx_bpfland, scx_lavd, scx_rusty: scx_loader is available \
+              (started through D-Bus when needed); it starts the sched_ext scheduler a profile \
+              names"]
         );
 
         let mut modes = BTreeMap::new();
@@ -2783,7 +2994,7 @@ mod tests {
             let (offer, asked) = (offer.clone(), asked.clone());
             Box::new(move || {
                 *asked.borrow_mut() += 1;
-                offer.borrow().clone()
+                offer.borrow().clone().into()
             })
         };
         let mut fresh = ScxFresh::with(look, roots());

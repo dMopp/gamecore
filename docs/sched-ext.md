@@ -75,11 +75,13 @@ scheduler decides itself:
 
 `io_priority` stays: the I/O scheduler is no business of the CPU's.
 
-What each scheduler reads, from its source (sched-ext/scx at 14797b1, `scheds/rust/<name>/`):
+What each scheduler reads, from its source (sched-ext/scx at 14797b1, the head of `main` on
+2 December 2026, 29 commits after 1.1.5; `scheds/rust/<name>/`, the ones marked ² in
+`scheds/experimental/<name>/`):
 
 | Scheduler | the weight (nice, `SCHED_IDLE`) | cgroups | the ranking of the cores |
 |---|---|---|---|
-| scx_bpfland | `src/bpf/main.bpf.c:479` | – | `src/main.rs:595` |
+| scx_bpfland (EEVDF-like since 1.1.5, sched-ext/scx#3954) | `src/bpf/main.bpf.c:479` (by static priority, `SCHED_IDLE` at 483) | – | `src/main.rs:595` (the kernel's `cpu_capacity`) |
 | scx_cake | `src/bpf/cake.bpf.c:947` (by `static_prio`; `SCHED_IDLE` at 1013) | – | `src/core_performance.rs:11` |
 | scx_chaos | scx_p2dq's, included (`src/bpf/main.bpf.c:9`) | – | not found |
 | scx_cosmos | `src/bpf/main.bpf.c:1119` | – | `src/main.rs:623` |
@@ -95,11 +97,29 @@ What each scheduler reads, from its source (sched-ext/scx at 14797b1, `scheds/ru
 | scx_tickless ¹ | `src/bpf/main.bpf.c:194` | – | `src/main.rs:140` |
 | scx_rustland ¹ | `src/main.rs:239` | – | not found |
 | scx_forge ¹ | `src/bpf/main.bpf.c:667` | `src/bpf/main.bpf.c:1872` (init) | `src/main.rs:418` |
+| scx_flow ² | `src/bpf/fair.bpf.h:37` (`p->scx.weight`) | – | not found |
+| scx_mlfq ² | `src/bpf/fair.bpf.h:44` (`p->scx.weight`) | – | not found |
+| scx_rburst ² | `bpf/src/main.rs:943` (`task.weight()`) | – | `bpf/src/main.rs:236` (the kernel's packing priority of the CPUs) |
+| scx_reevdf ² | `bpf/src/main.rs:171` (the nice weight, or its cgroup share) | `bpf/src/main.rs:1188` (init, move, weight, bandwidth) | `src/main.rs:230` (the kernel's `cpu_capacity`) |
+| scx_rlocal ² | `bpf/src/main.rs:175` (`scale_inverse`) | – | not found |
+| scx_rvtime ² | `bpf/src/main.rs:90` (`scale_inverse`) | – | not found |
 
 ¹ Removed from sched-ext/scx in November 2026, still offered by scx_loader where installed; the
 places are those of the commit before their removal (2f26953f, 488d8758, 8e80d0ca, 0e63ecb1,
-5c6d12c6). scx_flow and scx_mlfq (`scheds/experimental`) show no weight in their own files:
-they are not in the table, so locked in doubt.
+5c6d12c6).
+
+² Experimental, offered by scx_loader 1.1.5. scx_flow and scx_mlfq are written in C, the other
+four in Rust on scx_rustsched, whose `weight()` of a task is its nice weight
+(`rust/scx_rustsched/src/task.rs:181`, `scale_inverse` at 338).
+
+scx_bpfland 1.1.5 (with scx_loader 1.2.0) failed in GameCore's system test whenever it started
+right after another scheduler – after scx_lavd going back to scx_bpfland, as at the end of a
+game: the kernel stopped it ("EDQ remove failed: -22", `lib/edq.bpf.c:545`, or a runnable task
+stall) and scx_loader started it again and again; started fresh it ran. This was seen in the
+NixOS VM test on Linux 6.18 (4 virtual CPUs); it was not seen on Linux 7.3.6 on real hardware,
+where the same steps left scx_bpfland running. It is a matter of sched-ext/scx, not of
+GameCore ([sched-ext/scx#4027](https://github.com/sched-ext/scx/issues/4027)); the system test
+uses scx_cosmos in its place.
 
 Every one of them honours the allowed cores (`cpus_ptr`). A scheduler that is not in the table
 is taken to read everything – the same settings are locked, and the reason says that its effect
@@ -159,11 +179,14 @@ GameCore did not start.
   `services.scx-loader.config.default_mode = "Auto";` – without any it writes an empty
   `/etc/scx_loader.toml`, which scx_loader (1.1.3) refuses to start with.
 
+- **Not scx.service at the same time** ([below](#scxservice-and-scxcli)): GameCore switches
+  nothing while it runs.
+
 Without sched_ext or without scx_loader the setting is not applicable, with the reason.
 `gamecore hardware` shows it as `sched_ext`:
 
 ```
-  sched_ext              applicable      scx_loader is running; it starts the sched_ext scheduler a profile names
+  sched_ext              applicable      scx_loader is available (started through D-Bus when needed); it starts the sched_ext scheduler a profile names
                                          -> offers: scx_beerland, scx_bpfland, scx_cosmos, scx_lavd, scx_rusty, …
                                          -> modes with arguments of their own: scx_bpfland: gaming, powersave, lowlatency, server; scx_lavd: gaming, powersave, lowlatency, server; …
 ```
@@ -187,3 +210,53 @@ The service needs no rights of its own for this: scx_loader loads the scheduler,
 asks it on the system bus ([What the service is allowed to do](service.md#what-the-service-is-allowed-to-do)).
 The rules of the detection and their sources are in
 [docs/hardware.md](hardware.md#sched_ext-scheduler).
+
+### scx.service and scxcli
+
+scx has a second way to run a scheduler: `scx.service`, a systemd unit of its own that runs the
+one scheduler `/etc/default/scx` names (`SCX_SCHEDULER`, `SCX_FLAGS`; sched-ext/scx
+`services/scx.service:9-10` at v1.1.5, back in scx since sched-ext/scx#3226). Since scx 1.1.5
+`scxcli` and `scxtui` manage it from a catalog of schedulers (sched-ext/scx#3906, #3945,
+#3963): `scxcli start scx_cosmos` writes the two keys to `/etc/default/scx`, clears any
+`SCX_*_OVERRIDE` and runs `systemctl enable` and `restart`; `scxcli start default` disables the
+unit instead. There is no daemon and no D-Bus; the file is the configuration and
+`/sys/kernel/sched_ext` says what runs (`tools/scxcli/README.md:68-77` at v1.1.5).
+
+GameCore switches schedulers only through scx_loader, never through scx.service: that would
+mean writing below `/etc`, and scx is still to settle its profiles (sched-ext/scx#3945 leaves
+them for later). It looks at scx.service the way it looks at a unit a profile pauses
+(`systemctl show`, read only), and never starts, stops or configures it:
+
+- **scx.service runs** (active or starting): sched_ext is not applicable, and GameCore switches
+  nothing – no scheduler a profile names, no `"none"`, forced or not. The kernel runs one
+  sched_ext scheduler at a time and refuses a second (`scx_root_enable_workfn` in
+  `kernel/sched/ext/ext.c`), so one started next to scx.service's would fail, and stopping
+  scx.service's is not GameCore's business. Nor does GameCore ask scx_loader then: the
+  question would start it through the bus. What a scheduler decides itself is locked for the
+  one scx.service runs ([above](#what-a-scheduler-decides-itself)).
+- **scx_loader is installed too**: the same, said as a conflict – two programs that start
+  schedulers. `gamecore advice` has a hint for it once both run (tip `scx-service`).
+- **scx.service is installed and stopped** (`scxcli stop`, or disabled): scx_loader switches
+  as usual, and `gamecore hardware` says that GameCore switches nothing while scx.service runs.
+
+GameCore looks again before each switch and in the window every few seconds, so starting or
+stopping scx.service needs no restart of GameCore. `gamecore hardware`, `gamecore status` and
+the window (Hardware; a game's sched_ext row reads "Managed by scx.service") say the same:
+
+```
+  sched_ext              not applicable  schedulers are managed by scx.service (scxcli), GameCore switches them only through scx_loader
+  sched_ext              not applicable  two programs start sched_ext schedulers here: scx.service runs one, and scx_loader is installed too; GameCore switches them only through scx_loader and never against scx.service
+```
+
+To let GameCore switch per game, stop and disable scx.service – `scxcli start default` does
+both – and use scx_loader. To keep scx.service, leave `scx_scheduler` out of the profiles.
+
+A scheduler started some other way – by hand from a shell, by another tool – is treated alike:
+while it runs and scx_loader did not start it (`CurrentScheduler` is `"unknown"` while
+`/sys/kernel/sched_ext/state` is `enabled`), GameCore does not switch against it, and says so.
+
+Where it is shipped (2 December 2026): nixpkgs' nixos-unstable has scx 1.1.5
+(`scx.rustscheds`) with the programs `scxcli` and `scxtui`, but without scx.service, its
+`/etc/default/scx` and the catalog, and without a NixOS module for it – only
+`services.scx-loader`. So on NixOS scxcli has no unit to manage. CachyOS's `scx-scheds` is at 1.1.4, and its wiki manages schedulers
+with scx_loader and `scxctl` (wiki.cachyos.org, `configuration/sched-ext`).

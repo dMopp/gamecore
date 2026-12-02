@@ -8,7 +8,8 @@ where a case needs it.
 - `nixos-fine` – nothing to improve.
 - `cachyos-hints` – every tip has a hint: no `/dev/ntsync`, `vm.max_map_count` at the old
   default, `acpi-cpufreq` although the firmware offers CPPC, NVIDIA without kernel modesetting,
-  a 256 MiB BAR on a card that supports 32 GiB, falcond and auto-cpufreq running, a btrfs
+  a 256 MiB BAR on a card that supports 32 GiB, falcond and auto-cpufreq running,
+  scx.service running scx_cosmos while scx_loader runs as well, a btrfs
   balance in progress, a laptop on battery (BAT0 47 %, the mains adapter offline).
 - `nixos-amd-gpu` – nothing to improve on a Ryzen 7 5800X3D with an AMD card (BAR 0 already at
   its largest, 16 GiB) and `amd-pstate-epp`; the files were read from that machine, the process
