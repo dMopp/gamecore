@@ -62,7 +62,7 @@ real games on one of them. This is what has been tried, and how:
 | Ignoring a detected game (*Ignore*, *Stop ignoring*) | **Tests only**, the window against the stand-in daemon |
 | Games seen starting (`gamecore seen`, *Detected games*) | **Virtual machine** (`vm`: the list survives a restart, no non-game gets on it) and tests |
 | Paused units put back without a daemon (`gamecore restore-leftovers`) | **Virtual machine only** (system tests `quiet`, `systemd`) |
-| Optimisation advice (`gamecore advice`) | **Real hardware:** the first eight checks run on the development machine, where none of them finds anything to improve – so no tip has been shown for a real problem yet. The tips themselves: **tests and a virtual machine** (`vm`, scenario "Advice"); the ninth, `battery`, on the Intel laptop as well, and in tests against the files of a ThinkPad and a hand-made one on battery; `measuring` and `measured` with [the measurement](docs/measuring.md) |
+| Optimisation advice (`gamecore advice`) | **Real hardware:** the first eight checks run on the development machine, where none of them finds anything to improve – so no tip has been shown for a real problem yet; of the four added later, `dirty-writeback`, `zram-tuning` and `nmi-watchdog` find its values fine there, and `shader-cache` read a real Proton game's environment there (fine: the session lifts NVIDIA's limit). The tips themselves: **tests and a virtual machine** (`vm`, scenario "Advice"); the ninth, `battery`, on the Intel laptop as well, and in tests against the files of a ThinkPad and a hand-made one on battery; `measuring` and `measured` with [the measurement](docs/measuring.md) |
 | `disable_split_lock` | **Virtual machine only.** The 9950X3D is a processor on which it has no effect, so it was never written on real hardware |
 | Power profile through the CPU governor (no power-profiles-daemon) | **Tests only**, against stand-in files |
 | The service's life: start, reload, restart, crash, stop; start and stop commands as the playing user | **Virtual machines:** NixOS system tests ([`nix/tests`](nix/tests)) |
@@ -90,7 +90,7 @@ binary cache for NixOS and what each package sets up are in
 
 ```nix
 inputs.gamecore = {
-  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.2.0.tar.gz";
+  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.2.1.tar.gz";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 
@@ -105,23 +105,23 @@ services.gamecore = {
 **Arch-based** (CachyOS, Garuda, EndeavourOS):
 
 ```bash
-sudo pacman -U https://github.com/dMopp/gamecore/releases/download/v0.2.0/gamecore-0.2.0-1-x86_64.pkg.tar.zst https://github.com/dMopp/gamecore/releases/download/v0.2.0/gamecore-ui-0.2.0-1-x86_64.pkg.tar.zst
+sudo pacman -U https://github.com/dMopp/gamecore/releases/download/v0.2.1/gamecore-0.2.1-1-x86_64.pkg.tar.zst https://github.com/dMopp/gamecore/releases/download/v0.2.1/gamecore-ui-0.2.1-1-x86_64.pkg.tar.zst
 sudo systemctl enable --now gamecore
 ```
 
 **Fedora-based** (Fedora, Nobara; Bazzite: [layered](docs/installation.md#fedora-based-fedora-nobara-bazzite)):
 
 ```bash
-sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.2.0/gamecore-0.2.0-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.2.0/gamecore-ui-0.2.0-1.fc45.x86_64.rpm
+sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.2.1/gamecore-0.2.1-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.2.1/gamecore-ui-0.2.1-1.fc45.x86_64.rpm
 sudo systemctl enable --now gamecore
 ```
 
 **Debian-based** (Debian 13, Ubuntu 24.04 or newer, PikaOS); the package starts the service:
 
 ```bash
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.2.0/gamecore_0.2.0-1_amd64.deb
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.2.0/gamecore-ui_0.2.0-1_amd64.deb
-sudo apt install ./gamecore_0.2.0-1_amd64.deb ./gamecore-ui_0.2.0-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.2.1/gamecore_0.2.1-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.2.1/gamecore-ui_0.2.1-1_amd64.deb
+sudo apt install ./gamecore_0.2.1-1_amd64.deb ./gamecore-ui_0.2.1-1_amd64.deb
 ```
 
 **From source**, on any distribution with systemd: `cargo build --release` here and in

@@ -1305,8 +1305,9 @@ def advice(s: Scenario) -> None:
     s.check(found["distribution"]["family"] == "nixos", f"distribution {found['distribution']}")
     tips = {tip["id"]: tip for tip in found["tips"]}
     machine.log(f"q: outcomes in the VM: { {id: tip['outcome'] for id, tip in tips.items()} }")
-    expected = ["ntsync", "fd-limit", "max-map-count", "cpufreq-driver", "nvidia-modeset",
-                "resizable-bar", "competitors", "ananicy", "scx-service", "background-load", "battery",
+    expected = ["ntsync", "fd-limit", "max-map-count", "dirty-writeback", "zram-tuning",
+                "cpufreq-driver", "nvidia-modeset", "resizable-bar", "shader-cache", "competitors",
+                "ananicy", "scx-service", "background-load", "battery", "nmi-watchdog",
                 "measuring", "measured"]
     s.require(list(tips) == expected, f"tips {list(tips)} instead of {expected}")
     # the VM has no MangoHud, and alice has measured nothing
@@ -1330,6 +1331,8 @@ def advice(s: Scenario) -> None:
     s.check(tips["ananicy"]["outcome"] == "not-applicable", f"ananicy: {tips['ananicy']}")
     # nor scx.service
     s.check(tips["scx-service"]["outcome"] == "not-applicable", f"scx-service: {tips['scx-service']}")
+    # nor graphics by AMD, Intel or NVIDIA (and no game runs): the shader cache is not guessed
+    s.check(tips["shader-cache"]["outcome"] == "not-applicable", f"shader-cache: {tips['shader-cache']}")
 
     # hiding is the user's own: a file in their home, nothing anywhere else
     machine.succeed("su alice -c 'gamecore advice hide max-map-count'")

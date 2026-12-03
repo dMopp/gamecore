@@ -5,17 +5,17 @@
 # describe for projects whose dependencies are not packaged ("Using vendor tarballs"):
 # Source1 is made with
 #   cargo vendor --locked --versioned-dirs --sync ui/Cargo.toml vendor
-#   tar -cJf gamecore-0.2.0-vendor.tar.xz vendor
+#   tar -cJf gamecore-0.2.1-vendor.tar.xz vendor
 # so the build needs no network (mock, COPR). packaging/ci/build-rpm.sh does both steps.
 
 %bcond check 1
 
 # The upstream version; a pre-release such as 0.1.0-beta.3 is 0.1.0~beta.3 here, as the tilde
 # makes it sort before 0.1.0
-%global upstream_version 0.2.0
+%global upstream_version 0.2.1
 
 Name:           gamecore
-Version:        0.2.0
+Version:        0.2.1
 Release:        1%{?dist}
 Summary:        Per-game system tuning: X3D mode, power profile, sched_ext, priorities
 
@@ -146,6 +146,9 @@ popd
 
 
 %changelog
+* Thu Dec 03 2026 Daniel Quolke <5166587+dMopp@users.noreply.github.com> - 0.2.1-1
+- Four more tips in gamecore advice
+
 * Wed Dec 02 2026 Daniel Quolke <5166587+dMopp@users.noreply.github.com> - 0.2.0-1
 - Games noticed ending at once, detected games ignored, a calmer window
 

@@ -10,6 +10,26 @@ change behaviour, the configuration format (`version` in the file) and the socke
 
 Pull requests add their entry here.
 
+## [0.2.1] - 2026-12-03
+
+Four more tips in `gamecore advice`. The configuration format (version 1) and the socket
+protocol (version 2) stay as they are.
+
+### Added
+
+- **Four more tips in `gamecore advice`:** `dirty-writeback` (with 32 GB of memory or more
+  and a disk without writeback throttling – BFQ, switched off, or rotating – fixed limits for
+  unwritten data, `vm.dirty_bytes` 256 MiB and `vm.dirty_background_bytes` 64 MiB, instead of
+  the ratios that come to many gigabytes), `zram-tuning` (with swap on zram alone,
+  `vm.swappiness` 180 and `vm.page-cluster` 0, with `vm.watermark_boost_factor` 0 named along;
+  only the values that differ), `shader-cache` (read from a running game's environment: a
+  shader cache limit above the 1 GB default of Mesa and NVIDIA; without a game, "unknown"; the
+  remedy names a cache per game first – `PROTON_LOCAL_SHADER_CACHE=1` for Proton-CachyOS and
+  Proton-GE in Steam, umu and Faugus, Steam's Shader Pre-Caching – and a session-wide limit
+  for official Proton and native games) and
+  `nmi-watchdog` (information only, never a hint: whether the hard lockup detector runs). Each
+  hint with sources and a remedy for NixOS and for `/etc/sysctl.d` or `/etc/environment.d`.
+
 ## [0.2.0] - 2026-12-02
 
 The end of a game is noticed at once and watching the processes costs less; a detected game
@@ -571,7 +591,8 @@ Ryzen 9 9950X3D; the README says what was tested where.
 - **NixOS module and flake** (`services.gamecore`), a plain unit file for other distributions
   (`data/gamecore.service`), and packages for Arch-, Fedora- and Debian-based systems.
 
-[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/dMopp/gamecore/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/dMopp/gamecore/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/dMopp/gamecore/compare/v0.1.0-beta.3...v0.1.0
 [0.1.0-beta.3]: https://github.com/dMopp/gamecore/compare/v0.1.0-beta.2...v0.1.0-beta.3

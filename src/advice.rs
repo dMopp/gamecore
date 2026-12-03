@@ -10,7 +10,6 @@
 //! What decides whether a GameCore setting works (the X3D driver, split-lock detection, the
 //! power profile) is `gamecore hardware`, not a tip.
 
-#[cfg(feature = "measure")]
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
@@ -535,6 +534,145 @@ pub const SCX_SERVICE: About = About {
     ],
 };
 
+pub const SHADER_CACHE: About = About {
+    id: "shader-cache",
+    title: "Shader cache size",
+    why: "Graphics drivers keep the shaders a game compiled on disk, so that the next start \
+          does not compile them again. Mesa (AMD and Intel) keeps at most 1 GB by default, \
+          NVIDIA's driver since 460 at most 1024 MB; when a game's shaders need more, the driver \
+          deletes old ones and the game compiles them again, which shows as stutter. A cache per \
+          game, as Steam's Shader Pre-Caching and Proton-CachyOS or Proton-GE keep it, has a \
+          larger limit or none.",
+    sources: &[
+        Source {
+            title: "Mesa documentation: environment variables, MESA_SHADER_CACHE_MAX_SIZE",
+            url: "https://docs.mesa3d.org/envvars.html",
+        },
+        Source {
+            title: "Proton-CachyOS README: PROTON_LOCAL_SHADER_CACHE, a cache per game as Steam's \
+                    Shader Pre-Caching keeps it",
+            url: "https://github.com/CachyOS/proton-cachyos/blob/8a2914096c5f3fdf5e179b75d8cbf03e1241220e/README.md",
+        },
+        Source {
+            title: "umu-protonfixes, setup_local_shader_cache: NVIDIA 10 GiB, Mesa single file",
+            url: "https://github.com/Open-Wine-Components/umu-protonfixes/blob/59819f3f9c231810fe191d10e408c1dbcf88d4ca/utilities.py#L73-L118",
+        },
+        Source {
+            title: "umu-launcher: STEAM_COMPAT_SHADER_PATH in the game's prefix",
+            url: "https://github.com/Open-Wine-Components/umu-launcher/blob/d0fe3b239e7027989a724209fe94bd261f8e8617/umu/umu_run.py#L290-L296",
+        },
+        Source {
+            title: "NVIDIA driver 460.27.04 release notes: shader disk cache default 1024MB",
+            url: "https://forums.developer.nvidia.com/t/linux-solaris-and-freebsd-driver-460-27-04-beta/163730",
+        },
+        Source {
+            title: "NVIDIA forum, an NVIDIA engineer: __GL_SHADER_DISK_CACHE_SKIP_CLEANUP",
+            url: "https://forums.developer.nvidia.com/t/opengl-shader-disk-cache-max-size-garbage-collection/60056/18",
+        },
+        Source {
+            title: "GLF OS: MESA_SHADER_CACHE_MAX_SIZE of 12G",
+            url: "https://framagit.org/gaming-linux-fr/glf-os/glf-os/-/blob/c1562094a1d82c9920e3ce7c240eccdfb97ca9e3/modules/graphics.nix#L30",
+        },
+        Source {
+            title: "GLF OS: __GL_SHADER_DISK_CACHE_SIZE of 12000000000",
+            url: "https://framagit.org/gaming-linux-fr/glf-os/glf-os/-/blob/abbfbcfef081d1ac335e839f1dc4f8c610db2257/modules/nvidia.nix#L65",
+        },
+    ],
+};
+
+pub const DIRTY_WRITEBACK: About = About {
+    id: "dirty-writeback",
+    title: "Unwritten data in memory (vm.dirty_bytes)",
+    why: "By default the kernel lets 20 % of the available memory fill with data that is not \
+          on disk yet, and starts writing it in the background at 10 %. With a lot of memory \
+          that is many gigabytes, which a large download or installation then writes out in \
+          one go, keeping the disk busy for seconds. Writeback throttling, on by default, lets \
+          a game's reads pass in between (within 2 ms on an SSD), so this is a hint only where \
+          it does not: under the BFQ scheduler, which switches it off, with it switched off, or \
+          on a rotating disk, where it aims at 75 ms. Fixed limits in bytes keep the amount \
+          small, whatever the size of the memory.",
+    sources: &[
+        Source {
+            title: "Linux kernel documentation: /proc/sys/vm, dirty_bytes and dirty_ratio",
+            url: "https://docs.kernel.org/admin-guide/sysctl/vm.html#dirty-bytes",
+        },
+        Source {
+            title: "Linux, mm/page-writeback.c: dirty_background_ratio 10, vm_dirty_ratio 20",
+            url: "https://github.com/torvalds/linux/blob/9597c2056e05bd79df9d343a9b42e84a54de1c52/mm/page-writeback.c#L74-L91",
+        },
+        Source {
+            title: "Linux, block/blk-wbt.c: writeback throttling aims at 2 ms reads on SSDs",
+            url: "https://github.com/torvalds/linux/blob/1e56f30a73f304fe26a272742c398aedd88a1a6c/block/blk-wbt.c#L799-L808",
+        },
+        Source {
+            title: "Linux, block/bfq-iosched.c: BFQ switches writeback throttling off",
+            url: "https://github.com/torvalds/linux/blob/00c2c34ead7e84d6594e20fa37a3c503823f5756/block/bfq-iosched.c#L7352",
+        },
+        Source {
+            title: "GLF OS: vm.dirty_bytes 256 MiB, vm.dirty_background_bytes 64 MiB",
+            url: "https://framagit.org/gaming-linux-fr/glf-os/glf-os/-/blob/b4fcd0332ca10d88e5287b958cd1d87f476a852a/modules/boot.nix#L96-L101",
+        },
+        Source {
+            title: "Pop!_OS default settings: vm.dirty_bytes 256 MiB",
+            url: "https://github.com/pop-os/default-settings/blob/821dd07407d4535fcfd870877534e69972a0353b/etc/sysctl.d/10-pop-default-settings.conf",
+        },
+    ],
+};
+
+pub const ZRAM_TUNING: About = About {
+    id: "zram-tuning",
+    title: "Swap settings for zram",
+    why: "The kernel's swap defaults are made for a disk. Swap on zram is compressed memory: \
+          reading it back is cheap, so reading ahead several pages (vm.page-cluster) only adds \
+          delay; the kernel documentation suggests a vm.swappiness above 100 for in-memory \
+          swap. Pop!_OS turns off the extra reclaim of vm.watermark_boost_factor (meant against \
+          fragmented memory) together with those.",
+    sources: &[
+        Source {
+            title: "Linux kernel documentation: /proc/sys/vm, page-cluster, swappiness, \
+                    watermark_boost_factor",
+            url: "https://docs.kernel.org/admin-guide/sysctl/vm.html#swappiness",
+        },
+        Source {
+            title: "Pop!_OS: auto-configure zram (swappiness 180, page-cluster 0, \
+                    watermark_boost_factor 0)",
+            url: "https://github.com/pop-os/default-settings/pull/163",
+        },
+        Source {
+            title: "CachyOS settings: vm.swappiness 100, vm.page-cluster 0",
+            url: "https://github.com/CachyOS/CachyOS-Settings/blob/218f5c7de37c6958ed5c999c6792567ba76393d7/usr/lib/sysctl.d/70-cachyos-settings.conf",
+        },
+    ],
+};
+
+pub const NMI_WATCHDOG: About = About {
+    id: "nmi-watchdog",
+    title: "NMI watchdog (kernel.nmi_watchdog)",
+    why: "For information, never a hint: no source shows a gain in games. The hard lockup \
+          detector keeps a performance counter of every CPU programmed for its interrupts, so \
+          profilers such as perf have one counter less; perf suggests turning it off when it \
+          could not count every event. With kernel.nmi_watchdog = 0 the soft lockup detector \
+          keeps watching for hangs.",
+    sources: &[
+        Source {
+            title: "Linux kernel documentation: /proc/sys/kernel, nmi_watchdog",
+            url: "https://docs.kernel.org/admin-guide/sysctl/kernel.html#nmi-watchdog",
+        },
+        Source {
+            title: "Linux kernel documentation: softlockup and hardlockup detectors",
+            url: "https://docs.kernel.org/admin-guide/lockup-watchdogs.html",
+        },
+        Source {
+            title: "perf, tools/perf/util/stat-display.c: \"Try disabling the NMI watchdog\"",
+            url: "https://github.com/torvalds/linux/blob/64724095a33fbee805657415a4eb374bef5161c9/tools/perf/util/stat-display.c#L1459-L1464",
+        },
+        Source {
+            title: "CachyOS settings: kernel.nmi_watchdog 0",
+            url: "https://github.com/CachyOS/CachyOS-Settings/blob/218f5c7de37c6958ed5c999c6792567ba76393d7/usr/lib/sysctl.d/70-cachyos-settings.conf",
+        },
+    ],
+};
+
 #[cfg(feature = "measure")]
 pub const MEASURING: About = About {
     id: "measuring",
@@ -568,14 +706,19 @@ pub const CATALOGUE: &[&About] = &[
     &NTSYNC,
     &FD_LIMIT,
     &MAX_MAP_COUNT,
+    &DIRTY_WRITEBACK,
+    &ZRAM_TUNING,
     &CPUFREQ_DRIVER,
     &NVIDIA_MODESET,
     &RESIZABLE_BAR,
+    &SHADER_CACHE,
     &COMPETITORS,
     &ANANICY,
     &SCX_SERVICE,
     &BACKGROUND_LOAD,
     &BATTERY,
+    // last: the smallest effect of all
+    &NMI_WATCHDOG,
     #[cfg(feature = "measure")]
     &MEASURING,
     #[cfg(feature = "measure")]
@@ -600,14 +743,18 @@ pub fn check(
         (&NTSYNC, ntsync),
         (&FD_LIMIT, fd_limit(user, ntsync_usable, &distribution)),
         (&MAX_MAP_COUNT, max_map_count(roots, &distribution)),
+        (&DIRTY_WRITEBACK, dirty_writeback(roots, &distribution)),
+        (&ZRAM_TUNING, zram_tuning(roots, &distribution)),
         (&CPUFREQ_DRIVER, cpufreq_driver(roots, &distribution)),
         (&NVIDIA_MODESET, nvidia_modeset(roots, user, &distribution)),
         (&RESIZABLE_BAR, resizable_bar(roots)),
+        (&SHADER_CACHE, shader_cache(roots, games, &distribution)),
         (&COMPETITORS, competitors(roots, &distribution)),
         (&ANANICY, ananicy(roots, games, &distribution)),
         (&SCX_SERVICE, scx_service(roots, &distribution)),
         (&BACKGROUND_LOAD, background_load(roots)),
         (&BATTERY, battery(roots, performance)),
+        (&NMI_WATCHDOG, nmi_watchdog(roots)),
         #[cfg(feature = "measure")]
         (&MEASURING, measuring(user, &distribution)),
         #[cfg(feature = "measure")]
@@ -1061,6 +1208,639 @@ fn max_map_count(roots: &Roots, distribution: &Distribution) -> Check {
     )
 }
 
+/// How to set kernel settings (sysctl) on this distribution: one configuration line each on
+/// NixOS, else a file in /etc/sysctl.d. `before` leads the text and ends with a space.
+fn sysctl_remedy(
+    distribution: &Distribution,
+    settings: &[(&str, &str)],
+    file: &str,
+    before: &str,
+) -> Remedy {
+    let them = if settings.len() == 1 { "it" } else { "them" };
+    match distribution.family {
+        Family::Nixos => remedy(
+            format!("{before}Set {them} in your configuration and rebuild:"),
+            Some(
+                settings
+                    .iter()
+                    .map(|(key, value)| format!("boot.kernel.sysctl.\"{key}\" = {value};"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        ),
+        _ => remedy(
+            format!("{before}Set {them} now and at every boot:"),
+            Some(format!(
+                "printf '{}' | sudo tee /etc/sysctl.d/{file} && sudo sysctl --system",
+                settings
+                    .iter()
+                    .map(|(key, value)| format!("{key} = {value}\\n"))
+                    .collect::<String>()
+            )),
+        ),
+    }
+}
+
+fn read_number(path: &Path) -> Option<u64> {
+    read_trimmed(path)?.parse().ok()
+}
+
+/// `MemTotal` of /proc/meminfo, in bytes.
+fn memory_total(roots: &Roots) -> Option<u64> {
+    fs::read_to_string(roots.proc.join("meminfo"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|kib| kib << 10)
+}
+
+/// `bytes` in GiB with one decimal, for amounts that are rarely whole.
+fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+/// From this much memory on (MemTotal in GiB: a machine with 32 GiB shows a little less, as the
+/// firmware and the graphics keep some) the default ratios let more than 6 GiB of unwritten data
+/// collect. That is more than ten seconds of writing for a SATA SSD, whose link carries at most
+/// 600 MB/s.
+const MANY_GIB: u64 = 30;
+/// What GLF OS sets: 256 MiB, and 64 MiB to start writing in the background.
+const DIRTY_BYTES: &str = "268435456";
+const DIRTY_BACKGROUND_BYTES: &str = "67108864";
+
+fn dirty_writeback(roots: &Roots, distribution: &Distribution) -> Check {
+    let Some(total) = memory_total(roots) else {
+        return Check::not_applicable("the size of the memory could not be read (/proc/meminfo)");
+    };
+    let vm = roots.proc.join("sys/vm");
+    let read = |name: &str| read_number(&vm.join(name));
+    let (Some(bytes), Some(ratio), Some(background_bytes), Some(background_ratio)) = (
+        read("dirty_bytes"),
+        read("dirty_ratio"),
+        read("dirty_background_bytes"),
+        read("dirty_background_ratio"),
+    ) else {
+        return Check::not_applicable("vm.dirty_bytes and vm.dirty_ratio could not be read");
+    };
+    let memory = gib(total);
+    if total < MANY_GIB << 30 {
+        return Check::not_applicable(format!(
+            "{memory} of memory: the tip is for machines with 32 GiB or more, where the default \
+             ratios come to many gigabytes"
+        ));
+    }
+    // the kernel reads the one of each pair that is not 0
+    let describe = |name: &str, bytes: u64, ratio_name: &str, ratio: u64| {
+        if bytes != 0 {
+            format!("{name} is {}", size(bytes))
+        } else {
+            format!(
+                "{ratio_name} is {ratio} % (up to {} of {memory})",
+                gib(total / 100 * ratio)
+            )
+        }
+    };
+    let found = format!(
+        "{}, {}",
+        describe("vm.dirty_bytes", bytes, "vm.dirty_ratio", ratio),
+        describe(
+            "vm.dirty_background_bytes",
+            background_bytes,
+            "vm.dirty_background_ratio",
+            background_ratio
+        )
+    );
+    if bytes != 0 && background_bytes != 0 {
+        return Check::fine(found);
+    }
+    let Some(unshielded) = unshielded_disks(roots) else {
+        return Check::not_applicable(format!(
+            "unknown: no disk could be read in /sys/block; {found}"
+        ));
+    };
+    if unshielded.is_empty() {
+        return Check::fine(format!(
+            "{found}; writeback throttling lets reads pass on every disk"
+        ));
+    }
+    Check::hint(
+        format!(
+            "{found}; reads are not shielded on {}",
+            unshielded.join(", ")
+        ),
+        sysctl_remedy(
+            distribution,
+            &[
+                ("vm.dirty_bytes", DIRTY_BYTES),
+                ("vm.dirty_background_bytes", DIRTY_BACKGROUND_BYTES),
+            ],
+            "99-dirty-bytes.conf",
+            "Limit the unwritten data to 256 MiB and start writing it in the background at 64 \
+             MiB, as GLF OS does; the ratios then read 0. ",
+        ),
+    )
+}
+
+/// The disks whose reads writeback throttling does not shield, each with the reason: the BFQ
+/// scheduler switches it off (block/bfq-iosched.c), `wbt_lat_usec` 0 or missing means it is
+/// off, and on a rotating disk it aims at 75 ms (block/blk-wbt.c). None: no disk could be
+/// read. Loop, RAM, zram, device-mapper, RAID and optical devices are not disks of their own.
+fn unshielded_disks(roots: &Roots) -> Option<Vec<String>> {
+    const NOT_DISKS: [&str; 7] = ["loop", "ram", "zram", "dm-", "md", "sr", "nbd"];
+    let mut names: Vec<String> = fs::read_dir(roots.sys.join("block"))
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| !NOT_DISKS.iter().any(|prefix| name.starts_with(prefix)))
+        .collect();
+    names.sort();
+    let mut read = 0;
+    let mut unshielded = Vec::new();
+    for name in names {
+        let queue = roots.sys.join("block").join(&name).join("queue");
+        let Some(scheduler) = read_trimmed(&queue.join("scheduler")) else {
+            continue;
+        };
+        read += 1;
+        let why = if scheduler.contains("[bfq]") {
+            "BFQ scheduler"
+        } else if read_number(&queue.join("wbt_lat_usec")).unwrap_or(0) == 0 {
+            "writeback throttling off"
+        } else if read_trimmed(&queue.join("rotational")).as_deref() == Some("1") {
+            "rotating disk"
+        } else {
+            continue;
+        };
+        unshielded.push(format!("{name} ({why})"));
+    }
+    (read > 0).then_some(unshielded)
+}
+
+/// From here on the kernel documentation counts swap as in memory, cheaper than the files.
+const SWAPPINESS_IN_MEMORY: u64 = 100;
+
+fn zram_tuning(roots: &Roots, distribution: &Distribution) -> Check {
+    let Ok(swaps) = fs::read_to_string(roots.proc.join("swaps")) else {
+        return Check::not_applicable("/proc/swaps could not be read");
+    };
+    // the first line names the columns
+    let (zram, other): (Vec<&str>, Vec<&str>) = swaps
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next())
+        .partition(|device| device.starts_with("/dev/zram"));
+    if zram.is_empty() {
+        return Check::not_applicable(if other.is_empty() {
+            "no swap is in use".to_string()
+        } else {
+            format!("swap is not on zram ({})", other.join(", "))
+        });
+    }
+    let zram = zram.join(", ");
+    if !other.is_empty() {
+        return Check::not_applicable(format!(
+            "swap is on zram ({zram}) and on {}: the values of this tip are for zram alone",
+            other.join(", ")
+        ));
+    }
+    let vm = roots.proc.join("sys/vm");
+    let mut seen = Vec::new();
+    let mut off = Vec::new();
+    let mut fix = Vec::new();
+    for (key, file, wanted) in [
+        ("vm.swappiness", "swappiness", "180"),
+        ("vm.page-cluster", "page-cluster", "0"),
+        ("vm.watermark_boost_factor", "watermark_boost_factor", "0"),
+    ] {
+        let Some(value) = read_number(&vm.join(file)) else {
+            continue;
+        };
+        let differs = if file == "swappiness" {
+            value < SWAPPINESS_IN_MEMORY
+        } else {
+            value != 0
+        };
+        seen.push(format!("{key} is {value}"));
+        if differs {
+            off.push(if file == "swappiness" {
+                format!("{key} is {value}, below {SWAPPINESS_IN_MEMORY}")
+            } else {
+                format!("{key} is {value}")
+            });
+            fix.push((key, wanted));
+        }
+    }
+    if seen.is_empty() {
+        return Check::not_applicable(format!(
+            "swap is on zram ({zram}), but its settings could not be read"
+        ));
+    }
+    // watermark_boost_factor 0 is Pop!_OS's choice, without a measurement behind it: named
+    // with the others, never a hint of its own
+    if fix
+        .iter()
+        .all(|(key, _)| *key == "vm.watermark_boost_factor")
+    {
+        return Check::fine(format!("swap is on zram ({zram}); {}", seen.join(", ")));
+    }
+    Check::hint(
+        format!("swap is on zram ({zram}), but {}", off.join(", ")),
+        sysctl_remedy(
+            distribution,
+            &fix,
+            "99-zram.conf",
+            "Use the values Pop!_OS sets with zram: vm.swappiness 180 (above 100 tells the \
+             kernel that swapping costs less than reading files back), vm.page-cluster 0 and, \
+             without a measurement behind it, vm.watermark_boost_factor 0. Only the ones that \
+             differ here are listed. ",
+        ),
+    )
+}
+
+/// The maker of a display controller by its PCI vendor id.
+fn graphics_vendor(id: &str) -> Option<&'static str> {
+    match id {
+        "0x10de" => Some("NVIDIA"),
+        "0x1002" => Some("AMD"),
+        "0x8086" => Some("Intel"),
+        _ => None,
+    }
+}
+
+/// The makers of the display controllers (PCI class 0x03) in /sys/bus/pci/devices.
+fn graphics_vendors(roots: &Roots) -> BTreeSet<&'static str> {
+    fs::read_dir(roots.sys.join("bus/pci/devices"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            read_trimmed(&entry.path().join("class")).is_some_and(|class| class.starts_with("0x03"))
+        })
+        .filter_map(|entry| graphics_vendor(&read_trimmed(&entry.path().join("vendor"))?))
+        .collect()
+}
+
+/// The parent of a process, from `/proc/<pid>/stat` (the field after the name in brackets).
+fn parent_pid(proc_root: &Path, pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    stat[stat.rfind(')')? + 1..]
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+/// The games running now, by key, with their processes: Steam's reaper of a game
+/// (`SteamLaunch AppId=`, not its install scripts) or a program a game profile names, each
+/// with every process started below it – the game itself runs further down than the reaper,
+/// and a variable from Steam's launch options is only set there.
+fn running_games(roots: &Roots, games: &[String]) -> Vec<(String, Vec<u32>)> {
+    use crate::scanner;
+    let procs = scanner::read_procs(&roots.proc, 0);
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for proc in &procs {
+        if let Some(parent) = parent_pid(&roots.proc, proc.pid) {
+            children.entry(parent).or_default().push(proc.pid);
+        }
+    }
+    let mut taken = BTreeSet::new();
+    let mut found = Vec::new();
+    for proc in &procs {
+        if taken.contains(&proc.pid) {
+            continue;
+        }
+        let key = match scanner::steam_appid(&proc.argv) {
+            Some(_) if scanner::steam_install(&proc.argv) => continue,
+            Some(id) => id.to_string(),
+            None => {
+                let name = scanner::process_name(&proc.argv);
+                if !games.contains(&name) {
+                    continue;
+                }
+                name
+            }
+        };
+        let mut pids = vec![proc.pid];
+        let mut next = 0;
+        while let Some(pid) = pids.get(next).copied() {
+            for child in children.get(&pid).into_iter().flatten() {
+                if !pids.contains(child) {
+                    pids.push(*child);
+                }
+            }
+            next += 1;
+        }
+        taken.extend(pids.iter().copied());
+        found.push((key, pids));
+    }
+    found
+}
+
+/// Mesa's default size, and NVIDIA's since driver 460 (1024 MB): a limit up to this one
+/// changes nothing.
+const SHADER_CACHE_DEFAULT: u64 = 1 << 30;
+const MESA_CACHE_SIZE: &str = "MESA_SHADER_CACHE_MAX_SIZE";
+const NVIDIA_CACHE_SIZE: &str = "__GL_SHADER_DISK_CACHE_SIZE";
+const NVIDIA_SKIP_CLEANUP: &str = "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP";
+/// Asks Proton-CachyOS and Proton-GE for a shader cache per game, as Steam's Pre-Caching keeps.
+const PROTON_LOCAL: &str = "PROTON_LOCAL_SHADER_CACHE";
+/// Mesa's single-file cache, which Steam can choose per game: it has no size limit.
+const MESA_SINGLE_FILE: &str = "MESA_DISK_CACHE_SINGLE_FILE";
+/// What GLF OS sets, in each driver's notation.
+const MESA_SIZE_SET: &str = "12G";
+const NVIDIA_SIZE_SET: &str = "12000000000";
+
+/// Mesa's notation: a number with `K`, `M` or `G` after it; without one, gigabytes.
+fn mesa_size(value: &str) -> Option<u64> {
+    let value = value.trim();
+    let (number, shift) = match value.char_indices().last()? {
+        (at, 'K' | 'k') => (&value[..at], 10),
+        (at, 'M' | 'm') => (&value[..at], 20),
+        (at, 'G' | 'g') => (&value[..at], 30),
+        _ => (value, 30),
+    };
+    number.trim().parse::<u64>().ok()?.checked_mul(1 << shift)
+}
+
+/// NVIDIA's notation: bytes.
+fn nvidia_size(value: &str) -> Option<u64> {
+    value.trim().parse().ok()
+}
+
+/// How one cache size variable stands in a game's processes: the largest size any of them
+/// has (where it was set, every process below has it too), else the first value as written.
+/// `Ok` when it raises the default.
+fn cache_size(
+    environs: &[std::collections::HashMap<String, String>],
+    name: &str,
+    parse: fn(&str) -> Option<u64>,
+) -> Result<String, String> {
+    let values: Vec<&String> = environs.iter().filter_map(|env| env.get(name)).collect();
+    let largest = values
+        .iter()
+        .filter_map(|value| Some((parse(value)?, *value)))
+        .max_by_key(|(bytes, _)| *bytes);
+    match (largest, values.first()) {
+        (Some((bytes, value)), _) if bytes > SHADER_CACHE_DEFAULT => {
+            Ok(format!("{name} is {value}"))
+        }
+        (Some((_, value)), _) => Err(format!("{name} is {value}, no more than the default")),
+        (None, Some(value)) => Err(format!("{name} is \"{value}\", which is not a size")),
+        (None, None) => Err(format!("{name} is not set")),
+    }
+}
+
+fn shader_cache(roots: &Roots, games: &[String], distribution: &Distribution) -> Check {
+    let vendors = graphics_vendors(roots);
+    let mesa = vendors.contains("AMD") || vendors.contains("Intel");
+    let nvidia = vendors.contains("NVIDIA");
+    if !mesa && !nvidia {
+        return Check::not_applicable(
+            "no graphics by AMD, Intel or NVIDIA was found in /sys/bus/pci/devices",
+        );
+    }
+    let running = running_games(roots, games);
+    let Some((key, pids)) = running.first() else {
+        return Check::not_applicable(
+            "unknown while no game runs: the limit is read from the environment of a running \
+             game, so ask again while one runs",
+        );
+    };
+    // only the user's own processes can be read; a game is theirs
+    let environs: Vec<_> = pids
+        .iter()
+        .map(|pid| crate::scanner::read_environ(&roots.proc, *pid))
+        .filter(|env| !env.is_empty())
+        .collect();
+    let game = format!(
+        "game {key} (pid {}{})",
+        pids[0],
+        match pids.len() {
+            1 => String::new(),
+            2 => " and 1 process below it".to_string(),
+            count => format!(" and {} processes below it", count - 1),
+        }
+    );
+    if environs.is_empty() {
+        return Check::not_applicable(format!(
+            "unknown: the environment of the running {game} could not be read"
+        ));
+    }
+    let mut seen = Vec::new();
+    let mut small = Vec::new();
+    if mesa {
+        // Mesa reads a boolean option as 1, true, yes or y
+        let single_file = environs.iter().any(|env| {
+            env.get(MESA_SINGLE_FILE).is_some_and(|value| {
+                ["1", "true", "yes", "y"].contains(&value.trim().to_lowercase().as_str())
+            })
+        });
+        if single_file {
+            seen.push(format!(
+                "{MESA_SINGLE_FILE} is set (Mesa's single-file cache has no size limit)"
+            ));
+        } else {
+            match cache_size(&environs, MESA_CACHE_SIZE, mesa_size) {
+                Ok(text) => seen.push(text),
+                Err(text) => {
+                    seen.push(text);
+                    small.push(MESA_CACHE_SIZE);
+                }
+            }
+        }
+    }
+    if nvidia {
+        let unlimited = environs.iter().any(|env| {
+            env.get(NVIDIA_SKIP_CLEANUP)
+                .is_some_and(|value| value == "1")
+        });
+        if unlimited {
+            seen.push(format!("{NVIDIA_SKIP_CLEANUP} is 1 (no limit)"));
+        } else {
+            match cache_size(&environs, NVIDIA_CACHE_SIZE, nvidia_size) {
+                Ok(text) => seen.push(text),
+                Err(text) => {
+                    seen.push(text);
+                    small.push(NVIDIA_CACHE_SIZE);
+                }
+            }
+        }
+    }
+    // the Proton that runs the game, and whether it keeps a cache per game on request
+    let proton = proton_of(roots, pids, &environs);
+    let mut found = format!("in the running {game}: {}", seen.join("; "));
+    if let Some(proton) = &proton {
+        found.push_str(&format!("; Proton: {}", proton.name));
+    }
+    if small.is_empty() {
+        return Check::fine(found);
+    }
+    let steam = environs.iter().any(|env| env.contains_key("SteamAppId"))
+        || crate::scanner::read_proc(&roots.proc, pids[0], 0)
+            .is_some_and(|proc| crate::scanner::steam_appid(&proc.argv).is_some());
+    let asked = environs.iter().any(|env| {
+        env.get(PROTON_LOCAL)
+            .is_some_and(|value| value.trim() == "1")
+    });
+    let fix = match &proton {
+        // a cache per game, as Steam's Shader Pre-Caching keeps one
+        Some(proton) if proton.local_cache && !asked => {
+            let mut text = format!(
+                "{} keeps a shader cache per game when {PROTON_LOCAL}=1 is set, as Steam's \
+                 Shader Pre-Caching does: NVIDIA's limit there is 10 GiB, Mesa's single-file \
+                 cache has none, and values already set win. It works the same under umu and \
+                 Faugus.",
+                proton.name
+            );
+            if steam {
+                text.push_str(
+                    " In Steam, turning on Shader Pre-Caching (Settings, Downloads) gives each \
+                     game its cache as well.",
+                );
+            }
+            session_variables(
+                distribution,
+                &text,
+                &[(PROTON_LOCAL, "1")],
+                "90-proton-shader-cache.conf",
+            )
+        }
+        // official Proton, a native game, or the cache per game already asked for
+        _ => {
+            let mut text = String::new();
+            if steam && !asked {
+                text.push_str(
+                    "Turning on Steam's Shader Pre-Caching (Settings, Downloads) gives each game \
+                     a cache of its own. ",
+                );
+            }
+            text.push_str(
+                "Or raise the limit for the whole session to 12 GB, the value of GLF OS; the \
+                 cache only takes the space its shaders need.",
+            );
+            if small.contains(&NVIDIA_CACHE_SIZE) {
+                text.push_str(&format!(
+                    " For NVIDIA, {NVIDIA_SKIP_CLEANUP}=1 removes the limit altogether, as an \
+                     NVIDIA engineer wrote; NVIDIA's README does not document it."
+                ));
+            }
+            let settings: Vec<(&str, &str)> = small
+                .iter()
+                .map(|name| {
+                    let value = if *name == MESA_CACHE_SIZE {
+                        MESA_SIZE_SET
+                    } else {
+                        NVIDIA_SIZE_SET
+                    };
+                    (*name, value)
+                })
+                .collect();
+            session_variables(distribution, &text, &settings, "90-shader-cache.conf")
+        }
+    };
+    Check::hint(found, fix)
+}
+
+/// How to set variables for the desktop session: `environment.sessionVariables` on NixOS,
+/// else a file of its own in systemd's environment.d, written whole on every run.
+fn session_variables(
+    distribution: &Distribution,
+    text: &str,
+    settings: &[(&str, &str)],
+    file: &str,
+) -> Remedy {
+    let them = if settings.len() == 1 { "it" } else { "them" };
+    match distribution.family {
+        Family::Nixos => remedy(
+            format!(
+                "{text} Set {them} for your session in your configuration, rebuild, log in \
+                 again and restart Steam or the launcher:"
+            ),
+            Some(format!(
+                "environment.sessionVariables = {{\n{}}};",
+                settings
+                    .iter()
+                    .map(|(name, value)| format!("  {name} = \"{value}\";\n"))
+                    .collect::<String>()
+            )),
+        ),
+        _ => remedy(
+            format!(
+                "{text} Set {them} for your desktop session in systemd's environment.d, log \
+                 out and in again and restart Steam or the launcher:"
+            ),
+            Some(format!(
+                "sudo mkdir -p /etc/environment.d && printf '{}' | sudo tee \
+                 /etc/environment.d/{file}",
+                settings
+                    .iter()
+                    .map(|(name, value)| format!("{name}={value}\\n"))
+                    .collect::<String>()
+            )),
+        ),
+    }
+}
+
+/// A Proton found for a running game.
+struct Proton {
+    /// The name of its folder: "Proton-CachyOS Latest", "GE-Proton10-27", "Proton 10.0".
+    name: String,
+    /// Its `proton` script knows PROTON_LOCAL_SHADER_CACHE (Proton-CachyOS, Proton-GE).
+    local_cache: bool,
+}
+
+/// The Proton of a game: the folder Steam or umu names in `STEAM_COMPAT_TOOL_PATHS` or
+/// `PROTONPATH`, or the `proton` script on a command line below the reaper, if it holds a
+/// `proton` script. That script is read to see whether it knows PROTON_LOCAL_SHADER_CACHE.
+fn proton_of(
+    roots: &Roots,
+    pids: &[u32],
+    environs: &[std::collections::HashMap<String, String>],
+) -> Option<Proton> {
+    let from_env = environs.iter().flat_map(|env| {
+        let tools = env
+            .get("STEAM_COMPAT_TOOL_PATHS")
+            .map(|paths| paths.split(':').map(PathBuf::from).collect::<Vec<_>>())
+            .unwrap_or_default();
+        tools
+            .into_iter()
+            .chain(env.get("PROTONPATH").map(PathBuf::from))
+    });
+    let from_argv = pids
+        .iter()
+        .filter_map(|pid| crate::scanner::read_proc(&roots.proc, *pid, 0))
+        .flat_map(|proc| proc.argv)
+        .filter(|arg| arg.ends_with("/proton"))
+        .filter_map(|arg| Path::new(&arg).parent().map(Path::to_path_buf));
+    from_env.chain(from_argv).find_map(|dir| {
+        let script = fs::read_to_string(dir.join("proton")).ok()?;
+        Some(Proton {
+            name: dir.file_name()?.to_string_lossy().into_owned(),
+            local_cache: script.contains(PROTON_LOCAL),
+        })
+    })
+}
+
+/// Information only, never a hint: no source shows a gain in games, which design.md point 20
+/// asks of a tip; turning it off only frees a performance counter for profiling.
+fn nmi_watchdog(roots: &Roots) -> Check {
+    match read_trimmed(&roots.proc.join("sys/kernel/nmi_watchdog")).as_deref() {
+        None => Check::not_applicable(
+            "this kernel has no NMI watchdog to switch (no kernel.nmi_watchdog)",
+        ),
+        Some("0") => Check::fine("kernel.nmi_watchdog is 0: the hard lockup detector is off"),
+        Some(value) => Check::fine(format!(
+            "kernel.nmi_watchdog is {value}: the hard lockup detector runs, which costs games \
+             nothing known; 0 frees a performance counter for profiling"
+        )),
+    }
+}
+
 fn cpufreq_driver(roots: &Roots, distribution: &Distribution) -> Check {
     let vendor = fs::read_to_string(roots.proc.join("cpuinfo"))
         .unwrap_or_default()
@@ -1225,12 +2005,9 @@ fn resizable_bar(roots: &Roots) -> Check {
         let Some((bar, largest)) = resizable else {
             continue;
         };
-        let vendor = match read_trimmed(&device.join("vendor")).as_deref() {
-            Some("0x10de") => "NVIDIA",
-            Some("0x1002") => "AMD",
-            Some("0x8086") => "Intel",
-            _ => "graphics card",
-        };
+        let vendor = read_trimmed(&device.join("vendor"))
+            .and_then(|id| graphics_vendor(&id))
+            .unwrap_or("graphics card");
         cards.push(Card {
             slot: device
                 .file_name()
@@ -1975,12 +2752,16 @@ mod tests {
                 ("ntsync", Fine),
                 ("fd-limit", NotApplicable),
                 ("max-map-count", Fine),
+                ("dirty-writeback", Fine),
+                ("zram-tuning", Fine),
                 ("cpufreq-driver", Fine),
                 ("nvidia-modeset", Fine),
                 ("resizable-bar", Fine),
+                ("shader-cache", Fine),
                 ("competitors", Fine),
                 ("background-load", Fine),
                 ("battery", NotApplicable),
+                ("nmi-watchdog", Fine),
                 #[cfg(feature = "measure")]
                 ("measuring", Fine),
                 #[cfg(feature = "measure")]
@@ -2009,12 +2790,16 @@ mod tests {
                 ("ntsync", Fine),
                 ("fd-limit", NotApplicable),
                 ("max-map-count", Fine),
+                ("dirty-writeback", NotApplicable),
+                ("zram-tuning", NotApplicable),
                 ("cpufreq-driver", Fine),
                 ("nvidia-modeset", NotApplicable),
                 ("resizable-bar", Fine),
+                ("shader-cache", Fine),
                 ("competitors", Fine),
                 ("background-load", Fine),
                 ("battery", NotApplicable),
+                ("nmi-watchdog", Fine),
                 #[cfg(feature = "measure")]
                 ("measuring", Fine),
                 #[cfg(feature = "measure")]
@@ -2050,13 +2835,15 @@ mod tests {
         };
         let advice = advice(&tree, &user);
         assert_eq!(advice.distribution.family, Family::Arch);
+        // all but nmi-watchdog, which is information only
+        let tips = || advice.tips.iter().filter(|tip| tip.id != "nmi-watchdog");
         assert!(
-            advice.tips.iter().all(|tip| tip.outcome == Outcome::Hint),
+            tips().all(|tip| tip.outcome == Outcome::Hint),
             "{:#?}",
             outcomes(&advice)
         );
-        assert_eq!(advice.hints(), CATALOGUE.len());
-        assert!(advice.tips.iter().all(|tip| tip.remedy.is_some()));
+        assert_eq!(advice.hints(), CATALOGUE.len() - 1);
+        assert!(tips().all(|tip| tip.remedy.is_some()));
 
         let found = |id| tip(&advice, id).found.clone();
         assert!(found("ntsync").contains("/dev/ntsync is missing"));
@@ -2156,12 +2943,16 @@ mod tests {
                 ("ntsync", NotApplicable),
                 ("fd-limit", Fine),
                 ("max-map-count", Fine),
+                ("dirty-writeback", NotApplicable),
+                ("zram-tuning", NotApplicable),
                 ("cpufreq-driver", NotApplicable),
                 ("nvidia-modeset", NotApplicable),
                 ("resizable-bar", NotApplicable),
+                ("shader-cache", NotApplicable),
                 ("competitors", Fine),
                 ("background-load", NotApplicable),
                 ("battery", NotApplicable),
+                ("nmi-watchdog", NotApplicable),
                 #[cfg(feature = "measure")]
                 ("measuring", Fine),
                 #[cfg(feature = "measure")]
@@ -2476,17 +3267,17 @@ mod tests {
         let advice = check(&Roots::under(tree.path()), &user, &hidden, &DEFAULT, &[]);
         assert!(tip(&advice, "ntsync").hidden);
         assert_eq!(tip(&advice, "ntsync").outcome, Outcome::Hint);
-        // eleven hints there (ananicy-cpp runs: one, with or without games it names), the two
-        // about measuring are none for this player
-        assert_eq!(advice.hints(), 9);
+        // fourteen hints there (ananicy-cpp runs: one, with or without games it names; the
+        // Steam game is one without a profile), the two about measuring are none for this player
+        assert_eq!(advice.hints(), 12);
 
         let text = advice.describe(false);
-        assert!(text.contains("9 hints:"), "{text}");
+        assert!(text.contains("12 hints:"), "{text}");
         assert!(!text.contains("\nmeasuring – "), "{text}");
         assert!(!text.contains("\nntsync – "));
         assert!(text.contains("Hidden: ntsync, fd-limit"));
         let all = advice.describe(true);
-        assert!(all.contains("11 hints:"));
+        assert!(all.contains("14 hints:"));
         assert!(
             all.contains("\nntsync – Fast synchronisation for Wine and Proton (ntsync) (hidden)")
         );
@@ -2584,5 +3375,556 @@ mod tests {
         assert_eq!(size(256 << 20), "256 MiB");
         assert_eq!(size(32 << 30), "32 GiB");
         assert_eq!(size(16 << 20), "16 MiB");
+    }
+
+    /// A process in a fake /proc: its command line, its parent and its environment.
+    fn process(proc: &Path, pid: u32, parent: u32, argv: &[&str], environ: &[&str]) {
+        crate::testutil::fake_proc(proc, pid, argv);
+        let dir = proc.join(pid.to_string());
+        fs::write(
+            dir.join("stat"),
+            format!("{pid} (x y) S {parent} {pid} {pid} 0 -1 4194560 0 0\n"),
+        )
+        .unwrap();
+        let mut bytes = environ.join("\0").into_bytes();
+        bytes.push(0);
+        fs::write(dir.join("environ"), bytes).unwrap();
+    }
+
+    const REAPER: &[&str] = &[
+        "/home/alice/.local/share/Steam/ubuntu12_32/reaper",
+        "SteamLaunch",
+        "AppId=427520",
+        "--",
+        "/home/alice/.local/share/Steam/steamapps/common/Game/bin/game",
+    ];
+
+    #[test]
+    fn every_new_tip_has_its_hint_on_the_machine_that_lacks_everything() {
+        let tree = copy_of("cachyos-hints");
+        let advice = advice(&tree, &player());
+        let found = |id| tip(&advice, id).found.clone();
+        assert_eq!(
+            found("dirty-writeback"),
+            "vm.dirty_ratio is 20 % (up to 6.2 GiB of 31.2 GiB), vm.dirty_background_ratio is \
+             10 % (up to 3.1 GiB of 31.2 GiB); reads are not shielded on sda (BFQ scheduler)"
+        );
+        assert_eq!(
+            copied(tip(&advice, "dirty-writeback")),
+            "printf 'vm.dirty_bytes = 268435456\\nvm.dirty_background_bytes = 67108864\\n' | \
+             sudo tee /etc/sysctl.d/99-dirty-bytes.conf && sudo sysctl --system"
+        );
+        assert_eq!(
+            found("zram-tuning"),
+            "swap is on zram (/dev/zram0), but vm.swappiness is 60, below 100, vm.page-cluster \
+             is 3, vm.watermark_boost_factor is 15000"
+        );
+        assert_eq!(
+            found("shader-cache"),
+            "in the running game 427520 (pid 2200 and 1 process below it): \
+             __GL_SHADER_DISK_CACHE_SIZE is not set"
+        );
+        assert_eq!(
+            copied(tip(&advice, "shader-cache")),
+            "sudo mkdir -p /etc/environment.d && printf '__GL_SHADER_DISK_CACHE_SIZE=12000000000\\n' \
+             | sudo tee /etc/environment.d/90-shader-cache.conf"
+        );
+        let text = &tip(&advice, "shader-cache").remedy.as_ref().unwrap().text;
+        assert!(
+            text.contains("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1"),
+            "{text}"
+        );
+        // information only: running, but no hint
+        let nmi = tip(&advice, "nmi-watchdog");
+        assert_eq!(nmi.outcome, Outcome::Fine);
+        assert!(nmi
+            .found
+            .starts_with("kernel.nmi_watchdog is 1: the hard lockup detector runs"));
+        assert!(nmi.remedy.is_none());
+    }
+
+    #[test]
+    fn on_nixos_the_new_tips_are_configuration_lines() {
+        let tree = copy_of("cachyos-hints");
+        fs::write(tree.path().join("etc/os-release"), "ID=nixos\nNAME=NixOS\n").unwrap();
+        let advice = advice(&tree, &player());
+        assert_eq!(
+            copied(tip(&advice, "dirty-writeback")),
+            "boot.kernel.sysctl.\"vm.dirty_bytes\" = 268435456;\n\
+             boot.kernel.sysctl.\"vm.dirty_background_bytes\" = 67108864;"
+        );
+        assert_eq!(
+            copied(tip(&advice, "zram-tuning")),
+            "boot.kernel.sysctl.\"vm.swappiness\" = 180;\n\
+             boot.kernel.sysctl.\"vm.page-cluster\" = 0;\n\
+             boot.kernel.sysctl.\"vm.watermark_boost_factor\" = 0;"
+        );
+        assert_eq!(
+            copied(tip(&advice, "shader-cache")),
+            "environment.sessionVariables = {\n  __GL_SHADER_DISK_CACHE_SIZE = \"12000000000\";\n};"
+        );
+    }
+
+    #[test]
+    fn the_shader_cache_is_read_from_a_running_game_and_never_guessed() {
+        let tree = copy_of("cachyos-hints");
+        let roots = Roots::under(tree.path());
+        let proc = tree.path().join("proc");
+        let distribution = Distribution::read(&roots);
+        let games = ["wow.exe".to_string()];
+        // no game: unknown, no hint
+        fs::remove_dir_all(proc.join("2200")).unwrap();
+        fs::remove_dir_all(proc.join("2201")).unwrap();
+        let check = shader_cache(&roots, &games, &distribution);
+        assert_eq!(check.outcome, Outcome::NotApplicable);
+        assert!(
+            check.found.starts_with("unknown while no game runs"),
+            "{}",
+            check.found
+        );
+        // the install scripts of a game are no game
+        let install = [&REAPER[..3], &["Install=1"], &REAPER[3..]].concat();
+        process(&proc, 3000, 1, &install, &["HOME=/home/alice"]);
+        assert_eq!(
+            shader_cache(&roots, &games, &distribution).outcome,
+            Outcome::NotApplicable
+        );
+        fs::remove_dir_all(proc.join("3000")).unwrap();
+        // set in Steam's launch options: only the game below the reaper has it
+        process(&proc, 3100, 1, REAPER, &["HOME=/home/alice"]);
+        process(
+            &proc,
+            3101,
+            3100,
+            &["/bin/sh", "-c", "x"],
+            &["HOME=/home/alice"],
+        );
+        process(
+            &proc,
+            3102,
+            3101,
+            &["/home/alice/game"],
+            &[
+                "HOME=/home/alice",
+                "__GL_SHADER_DISK_CACHE_SIZE=12000000000",
+            ],
+        );
+        let check = shader_cache(&roots, &games, &distribution);
+        assert_eq!(check.outcome, Outcome::Fine);
+        assert_eq!(
+            check.found,
+            "in the running game 427520 (pid 3100 and 2 processes below it): \
+             __GL_SHADER_DISK_CACHE_SIZE is 12000000000"
+        );
+        // the default size, or the cleanup switched off
+        process(
+            &proc,
+            3102,
+            3101,
+            &["/home/alice/game"],
+            &["__GL_SHADER_DISK_CACHE_SIZE=1073741824"],
+        );
+        let check = shader_cache(&roots, &games, &distribution);
+        assert_eq!(check.outcome, Outcome::Hint);
+        assert!(
+            check
+                .found
+                .ends_with("__GL_SHADER_DISK_CACHE_SIZE is 1073741824, no more than the default"),
+            "{}",
+            check.found
+        );
+        process(
+            &proc,
+            3102,
+            3101,
+            &["/home/alice/game"],
+            &["__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1"],
+        );
+        let check = shader_cache(&roots, &games, &distribution);
+        assert_eq!(check.outcome, Outcome::Fine);
+        assert!(check
+            .found
+            .ends_with("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP is 1 (no limit)"));
+        // an environment that cannot be read (another user's process) is unknown
+        for pid in [3100, 3101, 3102] {
+            fs::write(proc.join(format!("{pid}/environ")), "").unwrap();
+        }
+        let check = shader_cache(&roots, &games, &distribution);
+        assert_eq!(check.outcome, Outcome::NotApplicable);
+        assert!(
+            check.found.starts_with("unknown: the environment"),
+            "{}",
+            check.found
+        );
+    }
+
+    #[test]
+    fn mesa_and_nvidia_are_both_asked_on_a_machine_with_both() {
+        let tree = copy_of("cachyos-hints");
+        let roots = Roots::under(tree.path());
+        let proc = tree.path().join("proc");
+        // an Intel graphics next to the NVIDIA card, as in many laptops
+        let intel = tree.path().join("sys/bus/pci/devices/0000:00:02.0");
+        fs::create_dir_all(&intel).unwrap();
+        fs::write(intel.join("class"), "0x030000\n").unwrap();
+        fs::write(intel.join("vendor"), "0x8086\n").unwrap();
+        process(
+            &proc,
+            2201,
+            2200,
+            &["C:\\Games\\WoW\\Wow.exe"],
+            &["MESA_SHADER_CACHE_MAX_SIZE=1G"],
+        );
+        let check = shader_cache(&roots, &[], &Distribution::parse("ID=fedora\n"));
+        assert_eq!(check.outcome, Outcome::Hint);
+        assert!(
+            check.found.ends_with(
+                ": MESA_SHADER_CACHE_MAX_SIZE is 1G, no more than the default; \
+                 __GL_SHADER_DISK_CACHE_SIZE is not set"
+            ),
+            "{}",
+            check.found
+        );
+        assert_eq!(
+            check.remedy.unwrap().copy.unwrap(),
+            "sudo mkdir -p /etc/environment.d && printf \
+             'MESA_SHADER_CACHE_MAX_SIZE=12G\\n__GL_SHADER_DISK_CACHE_SIZE=12000000000\\n' | sudo \
+             tee /etc/environment.d/90-shader-cache.conf"
+        );
+        // Mesa's single-file cache, which Steam can choose for a game, knows no limit
+        process(
+            &proc,
+            2201,
+            2200,
+            &["C:\\Games\\WoW\\Wow.exe"],
+            &[
+                "MESA_DISK_CACHE_SINGLE_FILE=1",
+                "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1",
+            ],
+        );
+        let check = shader_cache(&roots, &[], &Distribution::parse("ID=fedora\n"));
+        assert_eq!(check.outcome, Outcome::Fine, "{}", check.found);
+        assert!(
+            check.found.contains(
+                "MESA_DISK_CACHE_SINGLE_FILE is set (Mesa's single-file cache has no size limit)"
+            ),
+            "{}",
+            check.found
+        );
+        // a program a game profile names, without Steam
+        fs::remove_dir_all(proc.join("2200")).unwrap();
+        let games = ["wow.exe".to_string()];
+        let check = shader_cache(&roots, &games, &Distribution::parse("ID=fedora\n"));
+        assert!(
+            check
+                .found
+                .starts_with("in the running game wow.exe (pid 2201)"),
+            "{}",
+            check.found
+        );
+        // no graphics GameCore knows
+        for slot in ["0000:00:02.0", "0000:0b:00.0"] {
+            fs::write(
+                tree.path()
+                    .join(format!("sys/bus/pci/devices/{slot}/vendor")),
+                "0x1234\n",
+            )
+            .unwrap();
+        }
+        let check = shader_cache(&roots, &games, &Distribution::parse("ID=fedora\n"));
+        assert_eq!(check.outcome, Outcome::NotApplicable);
+    }
+
+    #[test]
+    fn a_proton_that_keeps_a_cache_per_game_is_named_first() {
+        let tree = copy_of("cachyos-hints");
+        let roots = Roots::under(tree.path());
+        let proc = tree.path().join("proc");
+        let arch = Distribution::parse("ID=arch\n");
+        // a Proton whose script knows the option, and one that does not
+        let tools = tree.path().join("compatibilitytools.d");
+        let cachyos = tools.join("Proton-CachyOS Latest");
+        let valve = tools.join("Proton 10.0");
+        for (dir, script) in [
+            (
+                &cachyos,
+                "check_environment(\"PROTON_LOCAL_SHADER_CACHE\", \"localshadercache\")\n",
+            ),
+            (&valve, "g_session.init_session()\n"),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("proton"), script).unwrap();
+        }
+        let script = cachyos.join("proton").display().to_string();
+        // Steam: the proton script runs below the reaper
+        process(
+            &proc,
+            2201,
+            2200,
+            &["python3", &script, "waitforexitandrun", "game.exe"],
+            &["SteamAppId=427520"],
+        );
+        let check = shader_cache(&roots, &[], &arch);
+        assert_eq!(check.outcome, Outcome::Hint);
+        assert!(
+            check.found.ends_with("; Proton: Proton-CachyOS Latest"),
+            "{}",
+            check.found
+        );
+        let remedy = check.remedy.unwrap();
+        assert!(
+            remedy
+                .text
+                .starts_with("Proton-CachyOS Latest keeps a shader cache per game"),
+            "{}",
+            remedy.text
+        );
+        assert!(
+            remedy
+                .text
+                .contains("Shader Pre-Caching (Settings, Downloads)"),
+            "{}",
+            remedy.text
+        );
+        assert_eq!(
+            remedy.copy.unwrap(),
+            "sudo mkdir -p /etc/environment.d && printf 'PROTON_LOCAL_SHADER_CACHE=1\\n' | sudo \
+             tee /etc/environment.d/90-proton-shader-cache.conf"
+        );
+        // on NixOS a configuration line
+        let check = shader_cache(&roots, &[], &Distribution::parse("ID=nixos\n"));
+        assert_eq!(
+            check.remedy.unwrap().copy.unwrap(),
+            "environment.sessionVariables = {\n  PROTON_LOCAL_SHADER_CACHE = \"1\";\n};"
+        );
+        // asked for, and the game got its cache: fine
+        process(
+            &proc,
+            2201,
+            2200,
+            &["python3", &script, "waitforexitandrun", "game.exe"],
+            &[
+                "PROTON_LOCAL_SHADER_CACHE=1",
+                "__GL_SHADER_DISK_CACHE_SIZE=10737418240",
+            ],
+        );
+        let check = shader_cache(&roots, &[], &arch);
+        assert_eq!(check.outcome, Outcome::Fine, "{}", check.found);
+        // umu and Faugus: no reaper, the Proton named in PROTONPATH, no word on Steam
+        fs::remove_dir_all(proc.join("2200")).unwrap();
+        process(
+            &proc,
+            2201,
+            1,
+            &["C:\\Games\\WoW\\Wow.exe"],
+            &[
+                &format!("PROTONPATH={}", cachyos.display()),
+                "UMU_ID=umu-default",
+            ],
+        );
+        let check = shader_cache(&roots, &["wow.exe".to_string()], &arch);
+        let remedy = check.remedy.unwrap();
+        assert!(
+            remedy.text.contains("under umu and Faugus"),
+            "{}",
+            remedy.text
+        );
+        assert!(
+            !remedy.text.contains("Pre-Caching (Settings"),
+            "{}",
+            remedy.text
+        );
+        assert!(remedy.copy.unwrap().contains("PROTON_LOCAL_SHADER_CACHE=1"));
+        // official Proton knows no such option: Steam's Pre-Caching or the session's limit
+        process(
+            &proc,
+            2201,
+            1,
+            &["C:\\Games\\WoW\\Wow.exe"],
+            &[
+                &format!("STEAM_COMPAT_TOOL_PATHS={}:/runtime", valve.display()),
+                "SteamAppId=427520",
+            ],
+        );
+        let check = shader_cache(&roots, &["wow.exe".to_string()], &arch);
+        assert!(
+            check.found.ends_with("; Proton: Proton 10.0"),
+            "{}",
+            check.found
+        );
+        let remedy = check.remedy.unwrap();
+        assert!(
+            remedy
+                .text
+                .starts_with("Turning on Steam's Shader Pre-Caching"),
+            "{}",
+            remedy.text
+        );
+        assert!(remedy
+            .copy
+            .unwrap()
+            .contains("__GL_SHADER_DISK_CACHE_SIZE=12000000000"));
+    }
+
+    #[test]
+    fn sizes_are_read_in_each_driver_s_notation() {
+        assert_eq!(mesa_size("12G"), Some(12 << 30));
+        assert_eq!(mesa_size("12"), Some(12 << 30));
+        assert_eq!(mesa_size("512M"), Some(512 << 20));
+        assert_eq!(mesa_size("1048576k"), Some(1 << 30));
+        assert_eq!(mesa_size("big"), None);
+        assert_eq!(nvidia_size("12000000000"), Some(12_000_000_000));
+        assert_eq!(nvidia_size("1G"), None);
+    }
+
+    #[test]
+    fn unwritten_data_matters_from_32_gib_on_and_bytes_count_as_set() {
+        let tree = copy_of("cachyos-hints");
+        let roots = Roots::under(tree.path());
+        let distribution = Distribution::read(&roots);
+        let vm = tree.path().join("proc/sys/vm");
+        // 16 GiB: the defaults stay small
+        fs::write(
+            tree.path().join("proc/meminfo"),
+            "MemTotal:       16314880 kB\n",
+        )
+        .unwrap();
+        let check = dirty_writeback(&roots, &distribution);
+        assert_eq!(check.outcome, Outcome::NotApplicable);
+        assert!(
+            check.found.starts_with("15.6 GiB of memory"),
+            "{}",
+            check.found
+        );
+        // 64 GiB with one of the two in bytes: still a hint, the other is named
+        fs::write(
+            tree.path().join("proc/meminfo"),
+            "MemTotal:       65461412 kB\n",
+        )
+        .unwrap();
+        fs::write(vm.join("dirty_bytes"), "268435456\n").unwrap();
+        fs::write(vm.join("dirty_ratio"), "0\n").unwrap();
+        let check = dirty_writeback(&roots, &distribution);
+        assert_eq!(check.outcome, Outcome::Hint);
+        assert_eq!(
+            check.found,
+            "vm.dirty_bytes is 256 MiB, vm.dirty_background_ratio is 10 % (up to 6.2 GiB of \
+             62.4 GiB); reads are not shielded on sda (BFQ scheduler)"
+        );
+        // writeback throttling on every disk: the ratios are fine
+        let sda = tree.path().join("sys/block/sda/queue");
+        fs::write(sda.join("scheduler"), "[mq-deadline] kyber bfq none\n").unwrap();
+        fs::write(sda.join("wbt_lat_usec"), "2000\n").unwrap();
+        let check = dirty_writeback(&roots, &distribution);
+        assert_eq!(check.outcome, Outcome::Fine);
+        assert!(
+            check
+                .found
+                .ends_with("; writeback throttling lets reads pass on every disk"),
+            "{}",
+            check.found
+        );
+        // throttling switched off, or a rotating disk with its 75 ms
+        fs::write(sda.join("wbt_lat_usec"), "0\n").unwrap();
+        assert!(dirty_writeback(&roots, &distribution)
+            .found
+            .ends_with("on sda (writeback throttling off)"));
+        fs::write(sda.join("wbt_lat_usec"), "75000\n").unwrap();
+        fs::write(sda.join("rotational"), "1\n").unwrap();
+        assert!(dirty_writeback(&roots, &distribution)
+            .found
+            .ends_with("on sda (rotating disk)"));
+        // no disk to read: unknown, never a hint
+        fs::remove_dir_all(tree.path().join("sys/block")).unwrap();
+        let check = dirty_writeback(&roots, &distribution);
+        assert_eq!(check.outcome, Outcome::NotApplicable);
+        assert!(check.found.starts_with("unknown: "), "{}", check.found);
+        fs::write(vm.join("dirty_background_bytes"), "67108864\n").unwrap();
+        fs::write(vm.join("dirty_background_ratio"), "0\n").unwrap();
+        let check = dirty_writeback(&roots, &distribution);
+        assert_eq!(check.outcome, Outcome::Fine);
+        assert_eq!(
+            check.found,
+            "vm.dirty_bytes is 256 MiB, vm.dirty_background_bytes is 64 MiB"
+        );
+    }
+
+    #[test]
+    fn zram_settings_are_only_about_swap_on_zram_and_name_what_differs() {
+        let tree = copy_of("cachyos-hints");
+        let roots = Roots::under(tree.path());
+        let distribution = Distribution::read(&roots);
+        let vm = tree.path().join("proc/sys/vm");
+        let swaps = tree.path().join("proc/swaps");
+        let header = "Filename\tType\tSize\tUsed\tPriority\n";
+        // CachyOS's own swappiness of 100 is fine; only the other two are named
+        fs::write(vm.join("swappiness"), "100\n").unwrap();
+        let check = zram_tuning(&roots, &distribution);
+        assert_eq!(
+            check.found,
+            "swap is on zram (/dev/zram0), but vm.page-cluster is 3, vm.watermark_boost_factor \
+             is 15000"
+        );
+        assert_eq!(
+            check.remedy.unwrap().copy.unwrap(),
+            "printf 'vm.page-cluster = 0\\nvm.watermark_boost_factor = 0\\n' | sudo tee \
+             /etc/sysctl.d/99-zram.conf && sudo sysctl --system"
+        );
+        // watermark_boost_factor alone is no hint: only Pop!_OS's choice
+        fs::write(vm.join("page-cluster"), "0\n").unwrap();
+        let check = zram_tuning(&roots, &distribution);
+        assert_eq!(check.outcome, Outcome::Fine, "{}", check.found);
+        assert!(
+            check.found.ends_with("vm.watermark_boost_factor is 15000"),
+            "{}",
+            check.found
+        );
+        // a swap partition next to zram: the values are not for it
+        fs::write(
+            &swaps,
+            format!("{header}/dev/zram0 partition 8388604 0 100\n/dev/nvme0n1p3 partition 8388604 0 -2\n"),
+        )
+        .unwrap();
+        let check = zram_tuning(&roots, &distribution);
+        assert_eq!(check.outcome, Outcome::NotApplicable);
+        assert!(
+            check.found.contains("and on /dev/nvme0n1p3"),
+            "{}",
+            check.found
+        );
+        // only a disk, or no swap at all
+        fs::write(&swaps, format!("{header}/swapfile file 8388604 0 -2\n")).unwrap();
+        assert_eq!(
+            zram_tuning(&roots, &distribution).found,
+            "swap is not on zram (/swapfile)"
+        );
+        fs::write(&swaps, header).unwrap();
+        assert_eq!(
+            zram_tuning(&roots, &distribution).found,
+            "no swap is in use"
+        );
+    }
+
+    #[test]
+    fn the_nmi_watchdog_is_information_never_a_hint() {
+        let tree = copy_of("cachyos-hints");
+        let roots = Roots::under(tree.path());
+        let file = tree.path().join("proc/sys/kernel/nmi_watchdog");
+        assert_eq!(nmi_watchdog(&roots).outcome, Outcome::Fine);
+        fs::write(&file, "0\n").unwrap();
+        assert_eq!(
+            nmi_watchdog(&roots).found,
+            "kernel.nmi_watchdog is 0: the hard lockup detector is off"
+        );
+        fs::remove_file(&file).unwrap();
+        assert_eq!(nmi_watchdog(&roots).outcome, Outcome::NotApplicable);
+        // listed last: the smallest effect of all the tips
+        let ids: Vec<&str> = CATALOGUE.iter().map(|about| about.id).collect();
+        let last = if cfg!(feature = "measure") {
+            ids.len() - 3
+        } else {
+            ids.len() - 1
+        };
+        assert_eq!(ids[last], "nmi-watchdog");
     }
 }
