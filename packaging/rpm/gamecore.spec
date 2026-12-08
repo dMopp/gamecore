@@ -17,7 +17,7 @@
 Name:           gamecore
 Version:        0.2.1
 Release:        1%{?dist}
-Summary:        Per-game system tuning: X3D mode, power profile, sched_ext, priorities
+Summary:        Per-game system tuning for Linux
 
 # GameCore itself is MIT. LICENSE.dependencies (made by %%cargo_license during the build) lists
 # the licences of the crates linked into each program, THIRD-PARTY-LICENSES has their texts;
@@ -35,6 +35,7 @@ BuildRequires:  pkgconfig(gtk4) >= 4.12
 BuildRequires:  pkgconfig(libadwaita-1) >= 1.5
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  desktop-file-utils
+BuildRequires:  appstream
 
 # busctl (power profile) and systemd-run (start/stop commands) are part of systemd. The
 # program looks for them when it needs them and reports a missing one.
@@ -107,6 +108,7 @@ install -d %{buildroot}%{_sharedstatedir}/gamecore
 
 %check
 desktop-file-validate %{buildroot}%{_datadir}/applications/io.github.dmopp.GameCore.desktop
+appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.dmopp.GameCore.metainfo.xml
 # the configuration the package installs must be one the program accepts
 target/rpm/gamecore check --no-hardware %{buildroot}%{_sysconfdir}/gamecore/config.toml
 %if %{with check}
@@ -141,6 +143,7 @@ popd
 %license LICENSE ui/THIRD-PARTY-LICENSES ui/LICENSE.dependencies ui/cargo-vendor.txt
 %{_bindir}/gamecore-ui
 %{_datadir}/applications/io.github.dmopp.GameCore.desktop
+%{_metainfodir}/io.github.dmopp.GameCore.metainfo.xml
 %{_datadir}/icons/hicolor/scalable/apps/io.github.dmopp.GameCore.svg
 %{_datadir}/icons/hicolor/symbolic/apps/io.github.dmopp.GameCore-symbolic.svg
 

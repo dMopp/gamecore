@@ -15,7 +15,7 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../Cargo.lock;
 
   meta = {
-    description = "Per-game system tuning daemon: X3D cache mode, power profile, sched_ext scheduler, priorities, core pinning and more";
+    description = "Per-game system tuning for Linux";
     homepage = "https://github.com/dMopp/gamecore";
     license = lib.licenses.mit;
     mainProgram = "gamecore";

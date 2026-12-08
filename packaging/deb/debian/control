@@ -12,6 +12,7 @@ Build-Depends:
  libgtk-4-dev (>= 4.12),
  libadwaita-1-dev (>= 1.5),
  desktop-file-utils,
+ appstream,
 Standards-Version: 4.7.2
 Homepage: https://github.com/dMopp/gamecore
 
@@ -27,7 +28,7 @@ Recommends:
  power-profiles-daemon | tuned-ppd,
 Suggests:
  gamecore-ui,
-Description: per-game system tuning: X3D mode, power profile, sched_ext, priorities
+Description: per-game system tuning for Linux
  GameCore is a small system service that recognises running games (everything
  Steam starts, and what the configuration names or matches) and tunes the
  system for as long as they run: the AMD X3D cache or frequency mode, the

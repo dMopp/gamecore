@@ -68,8 +68,9 @@ call it. [`default-config.sh`](default-config.sh) makes the installed configurat
   `/etc/gamecore/config.toml` is kept as `.pacsave` / `.rpmsave` unless removed with
   `pacman -Rn` or purged.
 - **Versions.** Upstream `0.1.0-alpha.1` is `0.1.0alpha.1` for pacman and `0.1.0~alpha.1`
-  for RPM and DEB; each sorts before `0.1.0`. `ci/check-versions.sh` fails when the five
-  places that name the version disagree.
+  for RPM and DEB; each sorts before `0.1.0`. `ci/check-versions.sh` fails when the six
+  places that name the version disagree, or when a package's short description is not the
+  one of the AppStream file (`summary`) or of the window (`ui/Cargo.toml`).
 
 ## Building and checking
 
@@ -116,7 +117,9 @@ the tag, builds the three formats from it, installs and checks them (Arch, Cachy
 and 44, Debian 13, Ubuntu 26.04 and 24.04) and attaches the packages, the PKGBUILD with the checksum of that tarball
 filled in, and `SHA256SUMS` to the release of the tag – a draft, if there is none yet. Before
 tagging, set the version in `Cargo.toml`, `ui/Cargo.toml`, `arch/PKGBUILD` (`_pkgver`),
-`rpm/gamecore.spec` (`upstream_version`, `Version`, `%changelog`) and `deb/debian/changelog`.
+`rpm/gamecore.spec` (`upstream_version`, `Version`, `%changelog`), `deb/debian/changelog` and
+`data/io.github.dmopp.GameCore.metainfo.xml` (a new `<release>` on top, a sentence or two that
+software centres show).
 
 The same run builds the Nix packages from the tarball and pushes them to the Cachix cache
 (job `cachix`), when the repository has the secret `CACHIX_AUTH_TOKEN`; without it the job

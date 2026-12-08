@@ -2,7 +2,7 @@
 name = "gamecore"
 version = "0.2.1"
 edition = "2021"
-description = "Per-game system tuning daemon for Linux: X3D cache mode, split-lock mitigation, power profile, sched_ext scheduler, priorities and core pinning, sysfs and sysctl settings, paused systemd units"
+description = "Per-game system tuning for Linux"
 license = "MIT"
 repository = "https://github.com/dMopp/gamecore"
 readme = "README.md"

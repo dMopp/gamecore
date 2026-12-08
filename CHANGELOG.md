@@ -10,6 +10,23 @@ change behaviour, the configuration format (`version` in the file) and the socke
 
 Pull requests add their entry here.
 
+### Added
+
+- **A page in software centres.** The window's package installs an AppStream file
+  (`/usr/share/metainfo/io.github.dmopp.GameCore.metainfo.xml`), so GNOME Software, KDE
+  Discover and other stores show GameCore with a description, screenshots, its releases and
+  links. The packages check it while they are built.
+
+### Changed
+
+- **One short description in every package:** "Per-game system tuning for Linux" for the
+  service, and "Window for GameCore: what the daemon does, and its profiles" for the window –
+  in `Cargo.toml`, the Nix packages, RPM, DEB and both PKGBUILDs. `check-versions.sh` fails
+  when one differs.
+- **Dependabot:** on Mondays; minor and patch updates as one pull request per program, a new
+  major version on its own; new versions wait three days (a major version seven) before they
+  are proposed.
+
 ## [0.2.1] - 2026-12-03
 
 Four more tips in `gamecore advice`. The configuration format (version 1) and the socket

@@ -56,6 +56,8 @@ verify_installed() {
     gamecore-ui --help > /dev/null
     echo "== files of the window"
     test -f /usr/share/applications/io.github.dmopp.GameCore.desktop
+    # what software centres show (AppStream); its newest release is this version
+    grep -qF "<release version=\"$1\"" /usr/share/metainfo/io.github.dmopp.GameCore.metainfo.xml
     test -f /usr/share/icons/hicolor/scalable/apps/io.github.dmopp.GameCore.svg
     test -f /usr/share/icons/hicolor/symbolic/apps/io.github.dmopp.GameCore-symbolic.svg
     echo "== active lines in /etc/gamecore/config.toml before the template (none, or what the package sets)"

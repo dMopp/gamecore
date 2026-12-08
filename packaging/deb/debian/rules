@@ -34,6 +34,7 @@ override_dh_auto_install:
 	# the configuration the package installs must be one the program accepts
 	target/release/gamecore check --no-hardware debian/gamecore/etc/gamecore/config.toml
 	desktop-file-validate debian/gamecore-ui/usr/share/applications/io.github.dmopp.GameCore.desktop
+	appstreamcli validate --no-net debian/gamecore-ui/usr/share/metainfo/io.github.dmopp.GameCore.metainfo.xml
 
 override_dh_auto_clean:
 	rm -rf target ui/target debian/cargo-home

@@ -13,7 +13,7 @@ pkgname=(gamecore gamecore-ui)
 _pkgver=0.1.0-alpha.1
 pkgver=${_pkgver//-/}
 pkgrel=1
-pkgdesc='Per-game system tuning: AMD X3D cache mode, split-lock mitigation, power profile'
+pkgdesc='Per-game system tuning for Linux'
 arch=(x86_64)
 url='https://github.com/dMopp/gamecore'
 license=(MIT)
@@ -73,7 +73,7 @@ package_gamecore() {
 }
 
 package_gamecore-ui() {
-  pkgdesc='Window for GameCore: what the daemon does for the running games, and its profiles'
+  pkgdesc='Window for GameCore: what the daemon does, and its profiles'
   depends=("gamecore=$pkgver-$pkgrel" glib2 glibc gtk4 hicolor-icon-theme libadwaita libgcc pango)
 
   _env

@@ -2,7 +2,7 @@
 name = "gamecore-ui"
 version = "0.2.1"
 edition = "2021"
-description = "GTK4/libadwaita interface for the GameCore daemon"
+description = "Window for GameCore: what the daemon does, and its profiles"
 license = "MIT"
 repository = "https://github.com/dMopp/gamecore"
 readme = "../README.md"

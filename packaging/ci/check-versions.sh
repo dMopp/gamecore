@@ -1,5 +1,6 @@
 #!/bin/sh
-# The version is written down in five places; they must agree. Run from the top of the tree.
+# The version is written down in six places, and the two short descriptions (the service and
+# the window) in each package format; they must agree. Run from the top of the tree.
 set -eu
 
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
@@ -22,5 +23,27 @@ check packaging/arch/PKGBUILD "$arch" "$version"
 check "packaging/rpm/gamecore.spec (upstream_version)" "$rpm" "$version"
 check "packaging/rpm/gamecore.spec (Version)" "$rpm_tag" "$tilde"
 check packaging/deb/debian/changelog "$deb" "$tilde"
-[ "$fail" = 0 ] && echo "all name version $version"
+
+# What software centres show (AppStream): its newest release is this version
+metainfo=data/io.github.dmopp.GameCore.metainfo.xml
+appstream=$(sed -n 's/^ *<release version="\([^"]*\)".*/\1/p' "$metainfo" | head -n 1)
+check "$metainfo (newest release)" "$appstream" "$version"
+
+# One short description everywhere: the <summary> of the AppStream file, for the daemon and
+# for the stores, and one for the window. Debian's synopsis starts in lower case.
+summary=$(sed -n 's|^ *<summary>\(.*\)</summary>$|\1|p' "$metainfo")
+window=$(sed -n 's/^description = "\(.*\)"$/\1/p' ui/Cargo.toml)
+lower() { printf '%s%s' "$(printf '%s' "$1" | cut -c1 | tr '[:upper:]' '[:lower:]')" "$(printf '%s' "$1" | cut -c2-)"; }
+check "Cargo.toml (description)" "$(sed -n 's/^description = "\(.*\)"$/\1/p' Cargo.toml)" "$summary"
+check "nix/package.nix (description)" "$(sed -n 's/^ *description = "\(.*\)";$/\1/p' nix/package.nix)" "$summary"
+check "nix/ui-package.nix (description)" "$(sed -n 's/^ *description = "\(.*\)";$/\1/p' nix/ui-package.nix)" "$window"
+check "packaging/rpm/gamecore.spec (Summary)" "$(sed -n '1,/^%description/s/^Summary: *//p' packaging/rpm/gamecore.spec)" "$summary"
+check "packaging/rpm/gamecore.spec (Summary of ui)" "$(sed -n '/^%package *ui/,/^%description/s/^Summary: *//p' packaging/rpm/gamecore.spec)" "$window"
+check "packaging/deb/debian/control (gamecore)" "$(sed -n 's/^Description: //p' packaging/deb/debian/control | sed -n 1p)" "$(lower "$summary")"
+check "packaging/deb/debian/control (gamecore-ui)" "$(sed -n 's/^Description: //p' packaging/deb/debian/control | sed -n 2p)" "$(lower "$window")"
+for pkgbuild in packaging/arch/PKGBUILD packaging/aur/PKGBUILD; do
+    check "$pkgbuild (pkgdesc)" "$(sed -n "s/^pkgdesc='\(.*\)'$/\1/p" "$pkgbuild")" "$summary"
+    check "$pkgbuild (pkgdesc of gamecore-ui)" "$(sed -n "s/^  pkgdesc='\(.*\)'$/\1/p" "$pkgbuild")" "$window"
+done
+[ "$fail" = 0 ] && echo "all name version $version and the same short description"
 exit "$fail"

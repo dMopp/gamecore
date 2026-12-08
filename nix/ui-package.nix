@@ -30,6 +30,7 @@ rustPlatform.buildRustPackage {
       # the results file of gamecore measure, as the daemon writes it
       ../tests/fixtures/measure
       ../data/io.github.dmopp.GameCore.desktop
+      ../data/io.github.dmopp.GameCore.metainfo.xml
       ../data/icons
     ];
   };
@@ -42,12 +43,13 @@ rustPlatform.buildRustPackage {
 
   postInstall = ''
     install -Dm644 ../data/io.github.dmopp.GameCore.desktop -t $out/share/applications
+    install -Dm644 ../data/io.github.dmopp.GameCore.metainfo.xml -t $out/share/metainfo
     mkdir -p $out/share/icons
     cp -r ../data/icons/hicolor $out/share/icons/
   '';
 
   meta = {
-    description = "GTK4/libadwaita window for the GameCore daemon";
+    description = "Window for GameCore: what the daemon does, and its profiles";
     homepage = "https://github.com/dMopp/gamecore";
     license = lib.licenses.mit;
     mainProgram = "gamecore-ui";

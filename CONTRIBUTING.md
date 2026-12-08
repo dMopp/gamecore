@@ -99,11 +99,14 @@ Versions follow [Semantic Versioning](https://semver.org/). The version stands i
 and `ui/Cargo.toml` (and both `Cargo.lock`) and in the three package definitions under
 `packaging/`; the tag is `v` plus that version. Before tagging:
 
-1. **Dependencies are current.** Every open Dependabot pull request is merged or answered, and
+1. **Dependencies are current.** Every open Dependabot pull request is taken in or answered, and
    `cargo outdated --root-deps-only` (in the top directory and in `ui/`) lists nothing – or
    the release notes say why an older major version stays. Dependabot only proposes updates
    once a week; this catches what it has not proposed yet.
-2. **One version everywhere:** `packaging/ci/check-versions.sh`.
+2. **One version everywhere:** `packaging/ci/check-versions.sh`. That includes a new
+   `<release>` on top of `data/io.github.dmopp.GameCore.metainfo.xml`, with a sentence or two
+   for software centres; `appstreamcli validate --pedantic` on that file reports only that its
+   ID has capital letters (it has to match the desktop file).
 3. **The changelog and the release text.** *Unreleased* becomes the section
    `## [VERSION] - YYYY-MM-DD`, with an empty *Unreleased* above it again, and the link
    references at the bottom get the new version. `docs/releases/vVERSION.md` says what the

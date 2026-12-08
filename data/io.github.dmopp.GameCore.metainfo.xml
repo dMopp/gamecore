@@ -1,0 +1,131 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  What software centres (GNOME Software, KDE Discover) and other stores show for GameCore:
+  installed with the window (packaging/Makefile install-ui, nix/ui-package.nix) to
+  /usr/share/metainfo. packaging/ci/check-versions.sh checks that the newest <release> is the
+  version in Cargo.toml and that <summary> is the one short description used everywhere.
+  Check with: appstreamcli validate &#45;-pedantic data/io.github.dmopp.GameCore.metainfo.xml
+-->
+<component type="desktop-application">
+  <id>io.github.dmopp.GameCore</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <name>GameCore</name>
+  <summary>Per-game system tuning for Linux</summary>
+  <developer id="io.github.dmopp">
+    <name>dMopp</name>
+  </developer>
+
+  <description>
+    <p>
+      GameCore notices when a game is running and tunes the system for exactly that game, and
+      puts everything back when the game ends. No launch options in Steam, no wrapper scripts:
+      a small system service watches the running processes and applies a profile per game.
+    </p>
+    <p>While a game runs, a profile can:</p>
+    <ul>
+      <li>prefer the cache or the frequency cores of an AMD X3D processor with two CCDs</li>
+      <li>turn off the kernel's split-lock mitigation</li>
+      <li>switch the power profile</li>
+      <li>start a sched_ext scheduler through scx_loader</li>
+      <li>raise the CPU and I/O priority of the game, or pin it to cores</li>
+      <li>write sysfs files and sysctls, and pause systemd units such as a scrub</li>
+      <li>keep the screen from blanking while you play with a gamepad</li>
+    </ul>
+    <p>
+      The window shows what GameCore does for the running game and why, edits the profiles,
+      lists the games seen starting, shows what the hardware offers, checks the system for
+      common problems and measures a setting against the frame times MangoHud logs.
+    </p>
+    <p>
+      Settings a machine does not have are skipped. GameCore needs its system service, which
+      the packages install as gamecore.service.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">io.github.dmopp.GameCore.desktop</launchable>
+  <provides>
+    <binary>gamecore-ui</binary>
+  </provides>
+
+  <categories>
+    <category>Game</category>
+    <category>Utility</category>
+  </categories>
+  <keywords>
+    <keyword>game</keyword>
+    <keyword>gaming</keyword>
+    <keyword>x3d</keyword>
+    <keyword>profile</keyword>
+    <keyword>performance</keyword>
+    <keyword>steam</keyword>
+    <keyword>sched_ext</keyword>
+  </keywords>
+
+  <url type="homepage">https://github.com/dMopp/gamecore</url>
+  <url type="bugtracker">https://github.com/dMopp/gamecore/issues</url>
+  <url type="vcs-browser">https://github.com/dMopp/gamecore</url>
+
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+
+  <content_rating type="oars-1.1"/>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>The running game and what GameCore set for it</caption>
+      <image type="source" width="1920" height="980">https://raw.githubusercontent.com/dMopp/gamecore/main/docs/images/overview.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Profiles: the general and regex profiles, and a card for each game</caption>
+      <image type="source" width="1920" height="1080">https://raw.githubusercontent.com/dMopp/gamecore/main/docs/images/profiles.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>The editor, with where each inherited value comes from</caption>
+      <image type="source" width="1920" height="1080">https://raw.githubusercontent.com/dMopp/gamecore/main/docs/images/editor.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>What the hardware offers, and which settings work here</caption>
+      <image type="source" width="1920" height="750">https://raw.githubusercontent.com/dMopp/gamecore/main/docs/images/hardware.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Games seen starting that have no profile yet</caption>
+      <image type="source" width="1920" height="1080">https://raw.githubusercontent.com/dMopp/gamecore/main/docs/images/detected.png</image>
+    </screenshot>
+  </screenshots>
+
+  <releases>
+    <release version="0.2.1" date="2026-12-03">
+      <url type="details">https://github.com/dMopp/gamecore/releases/tag/v0.2.1</url>
+      <description>
+        <p>
+          Four more checks in the advice: the shader cache limit of a running game, limits for
+          unwritten data on machines with much memory, settings for swap on zram, and whether
+          the NMI watchdog runs.
+        </p>
+      </description>
+    </release>
+    <release version="0.2.0" date="2026-12-02">
+      <url type="details">https://github.com/dMopp/gamecore/releases/tag/v0.2.0</url>
+      <description>
+        <p>
+          The end of a game is noticed at once and watching costs less, a detected game can be
+          ignored, GameCore steps aside where scx.service manages the sched_ext schedulers, and
+          the window is calmer.
+        </p>
+      </description>
+    </release>
+    <release version="0.1.0" date="2026-12-02">
+      <url type="details">https://github.com/dMopp/gamecore/releases/tag/v0.1.0</url>
+      <description>
+        <p>The first stable version, with a new window.</p>
+      </description>
+    </release>
+  </releases>
+</component>

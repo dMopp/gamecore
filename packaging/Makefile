@@ -61,6 +61,7 @@ install-daemon:
 install-ui:
 	install -Dm755 $(UI_TARGET)/gamecore-ui $(DESTDIR)$(BINDIR)/gamecore-ui
 	install -Dm644 data/$(APP_ID).desktop -t $(DESTDIR)$(DATADIR)/applications
+	install -Dm644 data/$(APP_ID).metainfo.xml -t $(DESTDIR)$(DATADIR)/metainfo
 	install -Dm644 data/icons/hicolor/scalable/apps/$(APP_ID).svg \
 	    -t $(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps
 	install -Dm644 data/icons/hicolor/symbolic/apps/$(APP_ID)-symbolic.svg \

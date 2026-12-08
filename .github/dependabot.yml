@@ -1,37 +1,68 @@
-# Dependabot version updates
-# https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
+# Dependabot version updates: once a week for the daemon, the window and the GitHub Actions.
+# https://docs.github.com/code-security/dependabot/working-with-dependabot/dependabot-options-reference
+#
+# How its pull requests are taken in: the GitHub repository is an export of the development
+# repository, so a Dependabot pull request is not merged on GitHub. Its change is made in the
+# development repository, tested there, and comes back with the next export – which closes the
+# pull request, because the update is then on main. Before a release every open one is taken in
+# or answered (CONTRIBUTING.md, Releasing).
+#
+# Minor and patch updates come as one pull request per program; a new major version comes on
+# its own, so that what may break is looked at by itself. New versions wait a few days first
+# (cooldown), so that one withdrawn soon after its release is never proposed. Security updates
+# ignore the schedule and the cooldown. The Nix inputs (flake.lock) are not covered: Dependabot
+# has no Nix support, they are moved on by hand.
 
 version: 2
+
 updates:
-  # The daemon (Cargo.toml + Cargo.lock)
+  # The daemon: Cargo.toml and Cargo.lock
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "monday"
+      time: "05:00"
+    cooldown:
+      default-days: 3
+      semver-major-days: 7
+    open-pull-requests-limit: 5
     commit-message:
-      prefix: "deps"
+      prefix: "Dependencies (daemon)"
     groups:
       daemon:
-        patterns: ["*"]
+        update-types: ["minor", "patch"]
 
-  # The window (ui/Cargo.toml + ui/Cargo.lock)
+  # The window: ui/Cargo.toml and ui/Cargo.lock
   - package-ecosystem: "cargo"
     directory: "/ui"
     schedule:
       interval: "weekly"
+      day: "monday"
+      time: "05:00"
+    cooldown:
+      default-days: 3
+      semver-major-days: 7
+    open-pull-requests-limit: 5
     commit-message:
-      prefix: "deps"
+      prefix: "Dependencies (window)"
     groups:
-      ui:
-        patterns: ["*"]
+      window:
+        update-types: ["minor", "patch"]
 
-  # GitHub Actions used in .github/workflows/
+  # The actions in .github/workflows, pinned to a commit with the version as a comment beside
+  # it: Dependabot moves both together
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "monday"
+      time: "05:00"
+    cooldown:
+      default-days: 3
+    open-pull-requests-limit: 5
     commit-message:
-      prefix: "ci"
+      prefix: "CI"
     groups:
       actions:
         patterns: ["*"]
