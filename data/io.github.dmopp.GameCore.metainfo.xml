@@ -101,6 +101,15 @@
   </screenshots>
 
   <releases>
+    <release version="0.2.2" date="2026-12-08">
+      <url type="details">https://github.com/dMopp/gamecore/releases/tag/v0.2.2</url>
+      <description>
+        <p>
+          A maintenance release: GameCore now has a page in software centres, and every package
+          carries the same short description. Its behaviour is unchanged.
+        </p>
+      </description>
+    </release>
     <release version="0.2.1" date="2026-12-03">
       <url type="details">https://github.com/dMopp/gamecore/releases/tag/v0.2.1</url>
       <description>

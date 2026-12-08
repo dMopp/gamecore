@@ -101,7 +101,7 @@ After a connection was closed a client connects again and reads the state anew.
 `hello` returns `protocol`, a whole number, now `2`. Within one version only things are
 added: methods, keys in results, events, error codes. A client must ignore keys and events it
 does not know. Anything that would break a client that follows this document raises the number.
-0.2.1 keeps the socket protocol (version 2) of 0.1.0 and only adds to it.
+0.2.2 keeps the socket protocol (version 2) of 0.1.0 and only adds to it.
 
 ### What version 2 changed
 
@@ -170,7 +170,7 @@ No parameters. Who the daemon is and what this connection may do.
 {"jsonrpc":"2.0","id":1,"method":"hello"}
 {"jsonrpc":"2.0","id":1,"result":{
   "protocol": 2,
-  "version": "0.2.1",
+  "version": "0.2.2",
   "pid": 1234,
   "started": 1764412800,
   "dry_run": false,

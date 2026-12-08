@@ -10,6 +10,11 @@ change behaviour, the configuration format (`version` in the file) and the socke
 
 Pull requests add their entry here.
 
+## [0.2.2] - 2026-12-08
+
+A maintenance release; GameCore behaves as in 0.2.1. The configuration format (version 1) and
+the socket protocol (version 2) stay as they are.
+
 ### Added
 
 - **A page in software centres.** The window's package installs an AppStream file
@@ -26,6 +31,7 @@ Pull requests add their entry here.
 - **Dependabot:** on Mondays; minor and patch updates as one pull request per program, a new
   major version on its own; new versions wait three days (a major version seven) before they
   are proposed.
+- The release workflow uses cachix-action 18.0.0, and serde_json is 1.0.157 in both programs.
 
 ## [0.2.1] - 2026-12-03
 
@@ -608,7 +614,8 @@ Ryzen 9 9950X3D; the README says what was tested where.
 - **NixOS module and flake** (`services.gamecore`), a plain unit file for other distributions
   (`data/gamecore.service`), and packages for Arch-, Fedora- and Debian-based systems.
 
-[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/dMopp/gamecore/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/dMopp/gamecore/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/dMopp/gamecore/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/dMopp/gamecore/compare/v0.1.0-beta.3...v0.1.0

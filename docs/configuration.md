@@ -135,7 +135,7 @@ An unknown key or value is an error (`gamecore check FILE`), not silently ignore
 
 `version` names the format of the file. A file written for a newer GameCore than the one
 reading it is refused with a message that says so; a file in an older format is migrated in
-memory when it is loaded. Version 1 is the only format so far. 0.2.1 keeps the configuration
+memory when it is loaded. Version 1 is the only format so far. 0.2.2 keeps the configuration
 format (version 1) of 0.1.0 and only adds to it.
 
 ## Profiles made while the daemon runs

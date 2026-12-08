@@ -24,6 +24,7 @@ test "$(vercmp 0.1.0alpha.1-1 0.1.0-1)" = -1
 test "$(vercmp 0.1.0beta.3-1 0.1.0-1)" = -1
 test "$(vercmp 0.1.0-1 0.2.0-1)" = -1
 test "$(vercmp 0.2.0-1 0.2.1-1)" = -1
+test "$(vercmp 0.2.1-1 0.2.2-1)" = -1
 pacman -U --noconfirm "${sandbox[@]}" "$dir"/gamecore-[0-9]*.pkg.tar.zst "$dir"/gamecore-ui-[0-9]*.pkg.tar.zst
 echo "== dependencies"
 pacman -Qi gamecore gamecore-ui | grep -E '^(Name|Version|Depends On|Optional Deps)'

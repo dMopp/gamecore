@@ -913,7 +913,7 @@ impl State {
                     PowerForm::Switch => 1,
                     PowerForm::Named => 2,
                 },
-                "version": "0.2.1", "pid": std::process::id(), "started": 1764412800u64,
+                "version": "0.2.2", "pid": std::process::id(), "started": 1764412800u64,
                 "dry_run": false, "write": self.write, "write_group": "wheel", "revision": self.revision,
             })),
             "status" => Ok(self.status.clone()),

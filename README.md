@@ -90,7 +90,7 @@ binary cache for NixOS and what each package sets up are in
 
 ```nix
 inputs.gamecore = {
-  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.2.1.tar.gz";
+  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.2.2.tar.gz";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 
@@ -105,23 +105,23 @@ services.gamecore = {
 **Arch-based** (CachyOS, Garuda, EndeavourOS):
 
 ```bash
-sudo pacman -U https://github.com/dMopp/gamecore/releases/download/v0.2.1/gamecore-0.2.1-1-x86_64.pkg.tar.zst https://github.com/dMopp/gamecore/releases/download/v0.2.1/gamecore-ui-0.2.1-1-x86_64.pkg.tar.zst
+sudo pacman -U https://github.com/dMopp/gamecore/releases/download/v0.2.2/gamecore-0.2.2-1-x86_64.pkg.tar.zst https://github.com/dMopp/gamecore/releases/download/v0.2.2/gamecore-ui-0.2.2-1-x86_64.pkg.tar.zst
 sudo systemctl enable --now gamecore
 ```
 
 **Fedora-based** (Fedora, Nobara; Bazzite: [layered](docs/installation.md#fedora-based-fedora-nobara-bazzite)):
 
 ```bash
-sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.2.1/gamecore-0.2.1-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.2.1/gamecore-ui-0.2.1-1.fc45.x86_64.rpm
+sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.2.2/gamecore-0.2.2-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.2.2/gamecore-ui-0.2.2-1.fc45.x86_64.rpm
 sudo systemctl enable --now gamecore
 ```
 
 **Debian-based** (Debian 13, Ubuntu 24.04 or newer, PikaOS); the package starts the service:
 
 ```bash
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.2.1/gamecore_0.2.1-1_amd64.deb
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.2.1/gamecore-ui_0.2.1-1_amd64.deb
-sudo apt install ./gamecore_0.2.1-1_amd64.deb ./gamecore-ui_0.2.1-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.2.2/gamecore_0.2.2-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.2.2/gamecore-ui_0.2.2-1_amd64.deb
+sudo apt install ./gamecore_0.2.2-1_amd64.deb ./gamecore-ui_0.2.2-1_amd64.deb
 ```
 
 **From source**, on any distribution with systemd: `cargo build --release` here and in

@@ -1,6 +1,6 @@
 [package]
 name = "gamecore"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Per-game system tuning for Linux"
 license = "MIT"
