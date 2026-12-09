@@ -1,5 +1,7 @@
 # GameCore
 
+[![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.gg/zHqg7uDzJZ)
+
 A small Linux daemon that notices when a game is running and tunes the system for exactly that
 game – and puts everything back when the game ends. No launch options in Steam, no wrapper
 scripts: GameCore watches the running processes and applies a profile per game.
