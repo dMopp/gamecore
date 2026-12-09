@@ -1,5 +1,11 @@
 # GameCore
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-B7410E?logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![GTK4](https://img.shields.io/badge/GTK-4%20%2B%20libadwaita-4A90D9?logo=gnome&logoColor=white)](https://gtk.org)
+[![Release](https://img.shields.io/github/v/release/dMopp/gamecore)](https://github.com/dMopp/gamecore/releases)
+[![CI](https://github.com/dMopp/gamecore/actions/workflows/ci.yml/badge.svg)](https://github.com/dMopp/gamecore/actions/workflows/ci.yml)
+[![Nix flake](https://img.shields.io/badge/Nix-flake-5277C3?logo=nixos&logoColor=white)](flake.nix)
 [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.gg/zHqg7uDzJZ)
 
 A small Linux daemon that notices when a game is running and tunes the system for exactly that
