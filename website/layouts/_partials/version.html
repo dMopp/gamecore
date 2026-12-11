@@ -1,0 +1,8 @@
+{{- /* The version of Cargo.toml (mounted as assets/Cargo.toml), e.g. "0.2.2". The release
+       branch sets it, so the site follows releases. */ -}}
+{{- $v := "" }}
+{{- with resources.Get "Cargo.toml" }}
+  {{- $v = (. | transform.Unmarshal).package.version }}
+{{- end }}
+{{- if not $v }}{{ errorf "website: no [package] version found in Cargo.toml" }}{{ end }}
+{{- return $v }}

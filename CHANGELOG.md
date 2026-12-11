@@ -10,6 +10,20 @@ change behaviour, the configuration format (`version` in the file) and the socke
 
 Pull requests add their entry here.
 
+### Added
+
+- **A project website** at <https://dmopp.github.io/gamecore/>: an overview, the documentation
+  of `docs/` as pages of their own, and the screenshots. It is built with Hugo from the
+  repository itself – the pages are `docs/`; the summary, the first paragraph and the picture
+  captions of the overview come from the AppStream file, the version from `Cargo.toml` – and
+  published by `.github/workflows/pages.yml`.
+  `nix develop .#website -c scripts/website.py check` builds and checks it locally.
+
+### Changed
+
+- The AppStream file names the website as GameCore's homepage; the repository stays the link
+  to the source code.
+
 ## [0.2.2] - 2026-12-08
 
 A maintenance release; GameCore behaves as in 0.2.1. The configuration format (version 1) and

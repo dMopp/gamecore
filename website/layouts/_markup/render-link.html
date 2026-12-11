@@ -1,0 +1,33 @@
+{{- /* Links in Markdown. The documentation in docs/ links the way GitHub shows it, and the
+       same links work here:
+         hardware.md#power-profile, README.md  → the page on this site (/gamecore/docs/…)
+         images/overview.png                   → the picture on this site
+         releases/                             → docs/releases on GitHub
+         ../README.md#status, ../src/knobs.rs  → the file in the repository on GitHub
+       The home page links site pages as "/docs/installation". A page that does not exist
+       stops the build; anything with a scheme or only an #anchor is left as it is. */ -}}
+{{- $u := urls.Parse .Destination }}
+{{- $href := .Destination }}
+{{- $repo := site.Params.repo }}
+{{- $p := $u.Path }}
+{{- if and (not $u.IsAbs) $p }}
+  {{- $target := "" }}
+  {{- if strings.HasPrefix $p "../" }}
+    {{- $file := strings.TrimPrefix "../" $p }}
+    {{- $target = printf "%s/%s/main/%s" $repo (cond (or (strings.HasSuffix $file "/") (not (strings.Contains (path.Base $file) "."))) "tree" "blob") $file }}
+  {{- else if strings.HasPrefix $p "images/" }}
+    {{- with resources.Get $p }}{{ $target = .RelPermalink }}{{ else }}{{ errorf "%s: picture %q not found in docs/images" $.PageInner.Path $p }}{{ end }}
+  {{- else if strings.HasPrefix $p "releases/" }}
+    {{- $target = printf "%s/tree/main/docs/%s" $repo $p }}
+  {{- else }}
+    {{- $ref := $p }}
+    {{- if strings.HasSuffix $p ".md" }}
+      {{- $ref = cond (eq $p "README.md") "/docs" (printf "/docs/%s" (strings.TrimSuffix ".md" $p)) }}
+    {{- end }}
+    {{- with site.GetPage $ref }}{{ $target = .RelPermalink }}{{ else }}{{ errorf "%s: link to a page that does not exist: %q" $.PageInner.Path .Destination }}{{ end }}
+  {{- end }}
+  {{- $href = $target }}
+  {{- with $u.Fragment }}{{ $href = printf "%s#%s" $href . }}{{ end }}
+{{- end -}}
+<a href="{{ $href }}"{{ with .Title }} title="{{ . }}"{{ end }}>{{ .Text }}</a>
+{{- /* no trailing newline */ -}}

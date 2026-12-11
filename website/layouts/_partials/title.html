@@ -1,0 +1,9 @@
+{{- /* A page's title: the "# Title" its text starts with – the documentation in docs/ has no
+       front matter – otherwise its front matter title. */ -}}
+{{- $t := "" }}
+{{- with .Fragments.Headings }}
+  {{- with index . 0 }}{{ if eq .Level 1 }}{{ $t = .Title | plainify | htmlUnescape }}{{ end }}{{ end }}
+{{- end }}
+{{- $t = $t | default .Title }}
+{{- if not $t }}{{ errorf "website: %s has no title" .Path }}{{ end }}
+{{- return $t }}

@@ -1,0 +1,115 @@
+{{ define "main" }}
+{{- $repo := site.Params.repo }}
+{{- $version := partial "version.html" . }}
+{{- $meta := partial "metainfo.html" . }}
+{{- $alts := .Params.alts }}
+{{- $shots := $meta.screenshots }}
+<section class="hero">
+  <div class="wrap hero-inner">
+    <div class="hero-text">
+      <h1>
+        {{- with resources.Get "icon.svg" }}<img class="hero-icon" src="{{ .RelPermalink }}" alt="" width="96" height="96">{{ end -}}
+        <span>GameCore</span>
+      </h1>
+      <p class="hero-summary">{{ $meta.summary }}</p>
+      <p class="hero-lede">{{ index $meta.paragraphs 0 }}</p>
+      <p class="actions">
+        <a class="button suggested" href="{{ (site.GetPage "/docs/installation").RelPermalink }}">Install</a>
+        <a class="button" href="{{ (site.GetPage "/docs").RelPermalink }}">Documentation</a>
+        <a class="button" href="{{ $repo }}">Source on GitHub</a>
+      </p>
+      <p class="release-line">
+        Version {{ $version }} · <a href="{{ $repo }}/releases">Releases</a> ·
+        <a href="{{ $repo }}/blob/main/CHANGELOG.md">What changed</a> · MIT licence
+      </p>
+    </div>
+    {{- with index $shots 0 }}
+    {{- $img := resources.Get (printf "images/%s" .file) }}
+    {{- if not $img }}{{ errorf "website: docs/images/%s not found" .file }}{{ end }}
+    {{- $alt := index $alts .file }}
+    {{- if not $alt }}{{ errorf "website: content/_index.md has no alt text for %s" .file }}{{ end }}
+    <figure class="showcase">
+      <a href="{{ $img.RelPermalink }}">
+        <img src="{{ $img.RelPermalink }}" alt="{{ $alt }}" width="{{ $img.Width }}" height="{{ $img.Height }}" fetchpriority="high">
+      </a>
+      <figcaption>{{ .caption }}</figcaption>
+    </figure>
+    {{- end }}
+  </div>
+</section>
+
+<section class="wrap band" aria-labelledby="how-it-works">
+  <h2 id="how-it-works">How it works</h2>
+  <ol class="cards steps" role="list">
+    {{- range $i, $s := .Params.steps }}
+    <li class="card">
+      <p class="step-number" aria-hidden="true">{{ add $i 1 }}</p>
+      <h3>{{ $s.title }}</h3>
+      <p>{{ $s.text | $.RenderString }}</p>
+    </li>
+    {{- end }}
+  </ol>
+</section>
+
+<section class="wrap band" aria-labelledby="while-a-game-runs">
+  <h2 id="while-a-game-runs">While a game runs</h2>
+  <p class="band-lede">{{ .Params.features_lede | $.RenderString }}</p>
+  <ul class="cards" role="list">
+    {{- range .Params.features }}
+    <li class="card">
+      <h3>{{ .title }}</h3>
+      <p>{{ .text | $.RenderString }}</p>
+    </li>
+    {{- end }}
+  </ul>
+</section>
+
+<section class="wrap band" aria-labelledby="measure-and-advise">
+  <h2 id="measure-and-advise">Measure, then decide</h2>
+  <ul class="cards" role="list">
+    {{- range .Params.tools }}
+    <li class="card">
+      <h3>{{ .title }}</h3>
+      <p>{{ .text | $.RenderString }}</p>
+    </li>
+    {{- end }}
+  </ul>
+</section>
+
+<section class="wrap band window" aria-labelledby="the-window">
+  <div class="prose">
+    {{ .Content }}
+  </div>
+  <ul class="gallery" role="list">
+    {{- range after 1 $shots }}
+    {{- $img := resources.Get (printf "images/%s" .file) }}
+    {{- if not $img }}{{ errorf "website: docs/images/%s not found" .file }}{{ end }}
+    {{- $alt := index $alts .file }}
+    {{- if not $alt }}{{ errorf "website: content/_index.md has no alt text for %s" .file }}{{ end }}
+    <li>
+      <figure>
+        <a href="{{ $img.RelPermalink }}">
+          <img src="{{ $img.RelPermalink }}" alt="{{ $alt }}" width="{{ $img.Width }}" height="{{ $img.Height }}" loading="lazy" decoding="async">
+        </a>
+        <figcaption>{{ .caption }}</figcaption>
+      </figure>
+    </li>
+    {{- end }}
+  </ul>
+  <p class="more">The pictures in full size open with a click.</p>
+</section>
+
+<section class="wrap band" aria-labelledby="status">
+  <h2 id="status">Status</h2>
+  <p class="band-lede">{{ .Params.status | $.RenderString }}</p>
+</section>
+
+<section class="wrap band closing" aria-labelledby="get-it">
+  <h2 id="get-it">Get GameCore</h2>
+  <p>{{ .Params.closing | $.RenderString }}</p>
+  <p class="actions">
+    <a class="button suggested" href="{{ (site.GetPage "/docs/installation").RelPermalink }}">Installation</a>
+    <a class="button" href="{{ $repo }}/releases/latest">Latest release</a>
+  </p>
+</section>
+{{ end }}

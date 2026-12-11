@@ -45,6 +45,17 @@
             grim # screenshots of the headless compositor
           ];
         };
+        # The project website (website/): `nix develop .#website -c scripts/website.py check`
+        # builds it with Hugo and checks links and HTML (vnu); .github/workflows/pages.yml
+        # runs the same. Versions come from flake.lock.
+        website = pkgs.mkShell {
+          packages = with pkgs; [
+            git # links into the repository: scripts/website.py checks them against git ls-files
+            hugo
+            python3
+            validator-nu
+          ];
+        };
       });
     };
 }

@@ -2,7 +2,8 @@
 //! leads to a file that exists, every `#anchor` to a heading of its page, and no public page
 //! links to a file that stays private (`export-ignore` in `.gitattributes`). Links to
 //! `https://github.com/dMopp/gamecore/blob/main/…` and `…/tree/main/…` are held to the same
-//! rules, since they point at this tree once it is public.
+//! rules, since they point at this tree once it is public. The pages of the website
+//! (`website/content`) link the documentation as `/docs/NAME`, which is `docs/NAME.md`.
 //!
 //! The rule for anchors is GitHub's: the heading in lower case, every character that is not a
 //! letter, a digit, a space, `-` or `_` left out, spaces turned into hyphens, and `-1`, `-2` …
@@ -224,6 +225,16 @@ fn every_link_of_the_documentation_leads_somewhere() {
                     None
                 } else if path.is_empty() {
                     Some(relative.clone())
+                } else if let Some(page) = path
+                    .strip_prefix("/docs")
+                    .filter(|_| relative.starts_with("website"))
+                {
+                    // the website links its pages as /docs/NAME, which are docs/NAME.md
+                    // (website/layouts/_markup/render-link.html); /docs is docs/README.md
+                    match page.trim_matches('/') {
+                        "" => Some(PathBuf::from("docs/README.md")),
+                        name => Some(PathBuf::from(format!("docs/{name}.md"))),
+                    }
                 } else {
                     match normalise(&relative.parent().unwrap().join(&path)) {
                         Some(path) => Some(path),

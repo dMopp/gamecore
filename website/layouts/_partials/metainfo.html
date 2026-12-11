@@ -1,0 +1,61 @@
+{{- /* What the AppStream metainfo (data/io.github.dmopp.GameCore.metainfo.xml, mounted as
+       assets/metainfo.xml) says – the text software centres show, so the site says the same:
+       the summary, the paragraphs and the list items of the description, and the screenshots
+       with their captions (file name → caption).
+       transform.Unmarshal gives an element that occurs once as a value and one that repeats as
+       a list, an element with attributes or inline markup as a map ("-type", "#text", "em" …):
+       everything is made a list first, translations (xml:lang) are left out, and inline markup
+       in the description stops the build instead of losing words. */ -}}
+{{- $m := dict }}
+{{- with resources.Get "metainfo.xml" }}
+  {{- $c := . | transform.Unmarshal }}
+  {{- $squash := `\s+` }}
+  {{- $paras := slice }}
+  {{- $ps := $c.description.p }}
+  {{- if not (reflect.IsSlice $ps) }}{{ $ps = slice $ps }}{{ end }}
+  {{- range $ps }}
+    {{- if reflect.IsMap . }}
+      {{- if or (index . "-xml:lang") (index . "-lang") }}{{ continue }}{{ end }}
+      {{- errorf "website: a <p> of the metainfo description has inline markup, which the site does not show; keep it plain text" }}
+    {{- end }}
+    {{- $paras = $paras | append (replaceRE $squash " " . | strings.TrimSpace) }}
+  {{- end }}
+  {{- $items := slice }}
+  {{- with $c.description.ul }}
+    {{- $lis := .li }}
+    {{- if not (reflect.IsSlice $lis) }}{{ $lis = slice $lis }}{{ end }}
+    {{- range $lis }}
+      {{- if reflect.IsMap . }}{{ if or (index . "-xml:lang") (index . "-lang") }}{{ continue }}{{ end }}{{ errorf "website: a <li> of the metainfo description has inline markup; keep it plain text" }}{{ end }}
+      {{- $items = $items | append (replaceRE $squash " " . | strings.TrimSpace) }}
+    {{- end }}
+  {{- end }}
+  {{- $shots := slice }}
+  {{- $list := $c.screenshots.screenshot }}
+  {{- if not (reflect.IsSlice $list) }}{{ $list = slice $list }}{{ end }}
+  {{- range $list }}
+    {{- /* the source image (type="source", or the only one), and the caption without xml:lang */}}
+    {{- $images := .image }}
+    {{- if not (reflect.IsSlice $images) }}{{ $images = slice $images }}{{ end }}
+    {{- $url := "" }}
+    {{- range $images }}
+      {{- if reflect.IsMap . }}
+        {{- if and (not $url) (in (slice "" "source") (index . "-type" | default "")) }}{{ $url = index . "#text" }}{{ end }}
+      {{- else if not $url }}{{ $url = . }}{{ end }}
+    {{- end }}
+    {{- $captions := .caption }}
+    {{- if not (reflect.IsSlice $captions) }}{{ $captions = slice $captions }}{{ end }}
+    {{- $caption := "" }}
+    {{- range $captions }}
+      {{- if reflect.IsMap . }}
+        {{- if and (not $caption) (not (or (index . "-xml:lang") (index . "-lang"))) }}{{ $caption = index . "#text" }}{{ end }}
+      {{- else if not $caption }}{{ $caption = . }}{{ end }}
+    {{- end }}
+    {{- if not $url }}{{ errorf "website: a metainfo screenshot has no source image" }}{{ end }}
+    {{- $shots = $shots | append (dict "file" (path.Base (strings.TrimSpace $url)) "caption" (replaceRE $squash " " ($caption | default "") | strings.TrimSpace)) }}
+  {{- end }}
+  {{- $m = dict "summary" $c.summary "paragraphs" $paras "items" $items "screenshots" $shots }}
+{{- end }}
+{{- if not $m.summary }}{{ errorf "website: no <summary> found in the AppStream metainfo" }}{{ end }}
+{{- if not $m.paragraphs }}{{ errorf "website: no <p> found in the description of the AppStream metainfo" }}{{ end }}
+{{- if not $m.screenshots }}{{ errorf "website: no screenshots found in the AppStream metainfo" }}{{ end }}
+{{- return $m }}

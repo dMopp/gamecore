@@ -1,0 +1,19 @@
+{{ define "main" }}
+{{- /* The documentation pages bring their own "# Title"; a page with a front matter title
+       and no heading of its own gets it here. Also the layout of the docs section, whose
+       page is docs/README.md. */}}
+<div class="wrap doc-layout">
+  {{ partial "sidenav.html" . }}
+  <article class="prose">
+    {{- $hasH1 := false }}
+    {{- with .Fragments.Headings }}{{ with index . 0 }}{{ $hasH1 = eq .Level 1 }}{{ end }}{{ end }}
+    {{- if not $hasH1 }}
+    <h1>{{ .Title }}</h1>
+    {{- end }}
+    {{ .Content }}
+    {{- if and (eq .Section "docs") .File }}
+    <p class="source-link"><a href="{{ site.Params.repo }}/blob/main/docs/{{ cond .IsSection "README.md" .File.LogicalName }}">This page in the repository</a></p>
+    {{- end }}
+  </article>
+</div>
+{{ end }}

@@ -1,2 +1,8 @@
 /target
 /result
+
+# The project website (scripts/website.py build)
+/website/public/
+/website/resources/
+/website/.hugo_build.lock
+__pycache__/

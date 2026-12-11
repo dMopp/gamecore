@@ -1,0 +1,14 @@
+{{- $repo := site.Params.repo }}
+<footer class="footer">
+  <div class="wrap">
+    <p>
+      GameCore v{{ partial "version.html" . }} · MIT licence ·
+      <a href="{{ $repo }}">Source code</a> ·
+      <a href="{{ $repo }}/releases">Releases</a> ·
+      <a href="{{ $repo }}/blob/main/CHANGELOG.md">Changelog</a> ·
+      <a href="{{ $repo }}/issues">Issues</a> ·
+      <a href="{{ $repo }}/blob/main/SECURITY.md">Security</a>
+    </p>
+    <p>GameCore is an independent project, not affiliated with AMD or Valve.</p>
+  </div>
+</footer>

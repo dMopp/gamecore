@@ -65,6 +65,12 @@ nix build .#checks.x86_64-linux.vm -L        # also: systemd, gamemode, socket, 
   [`docs/protocol.md`](docs/protocol.md) say what GameCore does.
   A change of behaviour changes them in the same pull request; if it goes against what they
   say on purpose – who may do what, when commands run, what is restored – open an issue first.
+- The pages in `docs/` are also the pages of the [website](https://dmopp.github.io/gamecore/)
+  (`website/`). A new page needs its row in [`docs/README.md`](docs/README.md), and a link
+  between pages is written as GitHub shows it (`hardware.md#power-profile`).
+  `nix develop .#website -c scripts/website.py check` builds the site and checks the links
+  between its pages and their anchors, and that links into the repository lead to public
+  files; a pull request that touches the site or `docs/` runs the same.
 - Nothing may tie the program to one distribution: no Nix store paths or NixOS-only paths in
   the program, and every system tool it relies on (`systemd-run`, `busctl`,
   power-profiles-daemon) is looked for at run time and reported when missing, not assumed.

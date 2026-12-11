@@ -1,0 +1,12 @@
+{{- /* The documentation pages in the order of the table in docs/README.md, so the side
+       navigation follows the overview. A page in docs/ that the table does not name stops
+       the build: add it there. */ -}}
+{{- $docs := site.GetPage "/docs" }}
+{{- $pages := slice }}
+{{- range findRESubmatch `\]\(([a-z0-9-]+)\.md\)` $docs.RawContent }}
+  {{- with $docs.GetPage (index . 1) }}{{ if not (in $pages .) }}{{ $pages = $pages | append . }}{{ end }}{{ end }}
+{{- end }}
+{{- range $docs.RegularPages }}
+  {{- if not (in $pages .) }}{{ errorf "website: docs/%s is not in the table of docs/README.md" .File.LogicalName }}{{ end }}
+{{- end }}
+{{- return $pages }}
