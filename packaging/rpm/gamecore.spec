@@ -5,17 +5,17 @@
 # describe for projects whose dependencies are not packaged ("Using vendor tarballs"):
 # Source1 is made with
 #   cargo vendor --locked --versioned-dirs --sync ui/Cargo.toml vendor
-#   tar -cJf gamecore-0.2.2-vendor.tar.xz vendor
+#   tar -cJf gamecore-0.2.3-vendor.tar.xz vendor
 # so the build needs no network (mock, COPR). packaging/ci/build-rpm.sh does both steps.
 
 %bcond check 1
 
 # The upstream version; a pre-release such as 0.1.0-beta.3 is 0.1.0~beta.3 here, as the tilde
 # makes it sort before 0.1.0
-%global upstream_version 0.2.2
+%global upstream_version 0.2.3
 
 Name:           gamecore
-Version:        0.2.2
+Version:        0.2.3
 Release:        1%{?dist}
 Summary:        Per-game system tuning for Linux
 
@@ -23,8 +23,8 @@ Summary:        Per-game system tuning for Linux
 # the licences of the crates linked into each program, THIRD-PARTY-LICENSES has their texts;
 # this tag is their sum, as %%cargo_license_summary prints it, for both packages.
 License:        MIT AND (Apache-2.0 OR MIT) AND (Unlicense OR MIT)
-URL:            https://github.com/dMopp/gamecore
-Source0:        %{url}/archive/v%{upstream_version}/gamecore-%{upstream_version}.tar.gz
+URL:            https://dmopp.github.io/gamecore/
+Source0:        https://github.com/dMopp/gamecore/archive/v%{upstream_version}/gamecore-%{upstream_version}.tar.gz
 Source1:        gamecore-%{upstream_version}-vendor.tar.xz
 
 BuildRequires:  cargo-rpm-macros >= 25
@@ -149,6 +149,9 @@ popd
 
 
 %changelog
+* Tue Dec 15 2026 Daniel Quolke <5166587+dMopp@users.noreply.github.com> - 0.2.3-1
+- The project website as homepage
+
 * Tue Dec 08 2026 Daniel Quolke <5166587+dMopp@users.noreply.github.com> - 0.2.2-1
 - AppStream file, one short description everywhere
 

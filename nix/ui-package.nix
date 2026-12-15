@@ -50,7 +50,7 @@ rustPlatform.buildRustPackage {
 
   meta = {
     description = "Window for GameCore: what the daemon does, and its profiles";
-    homepage = "https://github.com/dMopp/gamecore";
+    homepage = "https://dmopp.github.io/gamecore/";
     license = lib.licenses.mit;
     mainProgram = "gamecore-ui";
     platforms = lib.platforms.linux;

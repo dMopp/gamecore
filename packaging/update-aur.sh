@@ -22,7 +22,7 @@ arch=arch
 aur=aur
 pkgver_of() { sed -n 's/^_pkgver=//p' "$1"; }
 version=$(pkgver_of "$arch/PKGBUILD")
-url=$(sed -n "s/^url='\(.*\)'$/\1/p" "$arch/PKGBUILD")
+repo=$(sed -n "s/^_repo='\(.*\)'$/\1/p" "$arch/PKGBUILD")
 
 if [ "${1:-}" = --check ]; then
     have=$(pkgver_of "$aur/PKGBUILD")
@@ -71,7 +71,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 if [ -z "${tarball:-}" ]; then
     tarball=$work/gamecore-$version.tar.gz
-    curl -fsSL --retry 3 -o "$tarball" "$url/archive/refs/tags/v$version.tar.gz"
+    curl -fsSL --retry 3 -o "$tarball" "$repo/archive/refs/tags/v$version.tar.gz"
 fi
 # the PKGBUILD expects this directory inside
 test "$(tar -tzf "$tarball" | head -n 1)" = "gamecore-$version/" || {

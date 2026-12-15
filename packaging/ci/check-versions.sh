@@ -1,6 +1,6 @@
 #!/bin/sh
 # The version is written down in six places, and the two short descriptions (the service and
-# the window) in each package format; they must agree. Run from the top of the tree.
+# the window) and the homepage in each package format; they must agree. Run from the top of the tree.
 set -eu
 
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
@@ -45,5 +45,20 @@ for pkgbuild in packaging/arch/PKGBUILD packaging/aur/PKGBUILD; do
     check "$pkgbuild (pkgdesc)" "$(sed -n "s/^pkgdesc='\(.*\)'$/\1/p" "$pkgbuild")" "$summary"
     check "$pkgbuild (pkgdesc of gamecore-ui)" "$(sed -n "s/^  pkgdesc='\(.*\)'$/\1/p" "$pkgbuild")" "$window"
 done
-[ "$fail" = 0 ] && echo "all name version $version and the same short description"
+
+# One homepage everywhere: the <url type="homepage"> of the AppStream file (the website). The
+# repository stays the place of the source code (Cargo's repository, Debian's Vcs-*, and the
+# tarball the Arch and RPM packages download).
+homepage=$(sed -n 's|^ *<url type="homepage">\(.*\)</url>$|\1|p' "$metainfo")
+check "Cargo.toml (homepage)" "$(sed -n 's/^homepage = "\(.*\)"$/\1/p' Cargo.toml)" "$homepage"
+check "ui/Cargo.toml (homepage)" "$(sed -n 's/^homepage = "\(.*\)"$/\1/p' ui/Cargo.toml)" "$homepage"
+check "nix/package.nix (homepage)" "$(sed -n 's/^ *homepage = "\(.*\)";$/\1/p' nix/package.nix)" "$homepage"
+check "nix/ui-package.nix (homepage)" "$(sed -n 's/^ *homepage = "\(.*\)";$/\1/p' nix/ui-package.nix)" "$homepage"
+check "packaging/rpm/gamecore.spec (URL)" "$(sed -n 's/^URL: *//p' packaging/rpm/gamecore.spec)" "$homepage"
+check "packaging/deb/debian/control (Homepage)" "$(sed -n 's/^Homepage: //p' packaging/deb/debian/control)" "$homepage"
+for pkgbuild in packaging/arch/PKGBUILD packaging/aur/PKGBUILD; do
+    check "$pkgbuild (url)" "$(sed -n "s/^url='\(.*\)'$/\1/p" "$pkgbuild")" "$homepage"
+done
+check "packaging/aur/.SRCINFO (url)" "$(sed -n 's/^\turl = //p' packaging/aur/.SRCINFO)" "$homepage"
+[ "$fail" = 0 ] && echo "all name version $version, the same short description and the homepage $homepage"
 exit "$fail"

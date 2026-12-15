@@ -10,6 +10,11 @@ change behaviour, the configuration format (`version` in the file) and the socke
 
 Pull requests add their entry here.
 
+## [0.2.3] - 2026-12-15
+
+A maintenance release; GameCore behaves as in 0.2.2. The configuration format (version 1) and
+the socket protocol (version 2) stay as they are.
+
 ### Added
 
 - **A project website** at <https://dmopp.github.io/gamecore/>: an overview, the documentation
@@ -21,8 +26,11 @@ Pull requests add their entry here.
 
 ### Changed
 
-- The AppStream file names the website as GameCore's homepage; the repository stays the link
-  to the source code.
+- **The website is the homepage everywhere:** in the AppStream file, the Nix packages, the
+  Arch, Fedora and Debian packages and both `Cargo.toml`; the repository stays the link to the
+  source code (Debian's `Vcs-*` fields, the tarball the Arch and RPM packages download).
+  `packaging/ci/check-versions.sh` checks that every package names the same homepage.
+- serde 1.0.230.
 
 ## [0.2.2] - 2026-12-08
 
@@ -628,7 +636,8 @@ Ryzen 9 9950X3D; the README says what was tested where.
 - **NixOS module and flake** (`services.gamecore`), a plain unit file for other distributions
   (`data/gamecore.service`), and packages for Arch-, Fedora- and Debian-based systems.
 
-[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/dMopp/gamecore/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/dMopp/gamecore/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/dMopp/gamecore/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/dMopp/gamecore/compare/v0.1.0...v0.2.0

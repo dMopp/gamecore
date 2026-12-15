@@ -16,7 +16,7 @@ rustPlatform.buildRustPackage {
 
   meta = {
     description = "Per-game system tuning for Linux";
-    homepage = "https://github.com/dMopp/gamecore";
+    homepage = "https://dmopp.github.io/gamecore/";
     license = lib.licenses.mit;
     mainProgram = "gamecore";
     platforms = lib.platforms.linux;

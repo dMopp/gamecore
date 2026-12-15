@@ -1,10 +1,11 @@
 [package]
 name = "gamecore"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 description = "Per-game system tuning for Linux"
 license = "MIT"
 repository = "https://github.com/dMopp/gamecore"
+homepage = "https://dmopp.github.io/gamecore/"
 readme = "README.md"
 
 [features]

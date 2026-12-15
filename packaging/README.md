@@ -70,7 +70,9 @@ call it. [`default-config.sh`](default-config.sh) makes the installed configurat
 - **Versions.** Upstream `0.1.0-alpha.1` is `0.1.0alpha.1` for pacman and `0.1.0~alpha.1`
   for RPM and DEB; each sorts before `0.1.0`. `ci/check-versions.sh` fails when the six
   places that name the version disagree, or when a package's short description is not the
-  one of the AppStream file (`summary`) or of the window (`ui/Cargo.toml`).
+  one of the AppStream file (`summary`) or of the window (`ui/Cargo.toml`), or when a package
+  names another homepage than the AppStream file (the website); the repository is only where
+  the source comes from.
 
 ## Building and checking
 
@@ -167,7 +169,7 @@ Bazzite is an image-based system: `/usr` is read-only and packages are layered o
 with `rpm-ostree`.
 
 ```sh
-rpm-ostree install "$PWD"/gamecore-0.2.2-1.fc45.x86_64.rpm "$PWD"/gamecore-ui-0.2.2-1.fc45.x86_64.rpm
+rpm-ostree install "$PWD"/gamecore-0.2.3-1.fc45.x86_64.rpm "$PWD"/gamecore-ui-0.2.3-1.fc45.x86_64.rpm
 systemctl reboot
 sudo systemctl enable --now gamecore
 ```

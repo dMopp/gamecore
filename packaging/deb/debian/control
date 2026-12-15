@@ -14,7 +14,9 @@ Build-Depends:
  desktop-file-utils,
  appstream,
 Standards-Version: 4.7.2
-Homepage: https://github.com/dMopp/gamecore
+Homepage: https://dmopp.github.io/gamecore/
+Vcs-Browser: https://github.com/dMopp/gamecore
+Vcs-Git: https://github.com/dMopp/gamecore.git
 
 Package: gamecore
 Architecture: linux-any
