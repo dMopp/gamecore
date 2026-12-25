@@ -101,6 +101,16 @@
   </screenshots>
 
   <releases>
+    <release version="0.2.4" date="2026-12-25">
+      <url type="details">https://github.com/dMopp/gamecore/releases/tag/v0.2.4</url>
+      <description>
+        <p>
+          Corrections after a review of the whole code: a paused service that could not be started
+          again after a game is tried again instead of forgotten, and unsaved changes in the
+          profile editor are kept. The window asks nothing while it cannot be seen.
+        </p>
+      </description>
+    </release>
     <release version="0.2.3" date="2026-12-15">
       <url type="details">https://github.com/dMopp/gamecore/releases/tag/v0.2.3</url>
       <description>

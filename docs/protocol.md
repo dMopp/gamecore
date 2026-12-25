@@ -93,6 +93,8 @@ The daemon's scan loop never waits for a client. What a client can rely on:
 | unsent answers and events of one connection | 4 MiB | closed without a message |
 | time spent on requests | about 0.2 s per second, all clients together | answers are delayed, never refused |
 | `regex.test`: pattern / compiled / matching | 4096 bytes / 1 MiB / 100 ms | `invalid_pattern` / `invalid_pattern` / `truncated: true` |
+| `regex.test`: command line of a process | the first 32 KiB | the rest is not looked at |
+| `profiles.import`: regex profiles / compiling their patterns | 500 / 500 ms | `invalid_profile` |
 
 After a connection was closed a client connects again and reads the state anew.
 
@@ -101,7 +103,7 @@ After a connection was closed a client connects again and reads the state anew.
 `hello` returns `protocol`, a whole number, now `2`. Within one version only things are
 added: methods, keys in results, events, error codes. A client must ignore keys and events it
 does not know. Anything that would break a client that follows this document raises the number.
-0.2.3 keeps the socket protocol (version 2) of 0.1.0 and only adds to it.
+0.2.4 keeps the socket protocol (version 2) of 0.1.0 and only adds to it.
 
 ### What version 2 changed
 
@@ -170,7 +172,7 @@ No parameters. Who the daemon is and what this connection may do.
 {"jsonrpc":"2.0","id":1,"method":"hello"}
 {"jsonrpc":"2.0","id":1,"result":{
   "protocol": 2,
-  "version": "0.2.3",
+  "version": "0.2.4",
   "pid": 1234,
   "started": 1764412800,
   "dry_run": false,

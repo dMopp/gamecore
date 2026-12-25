@@ -1023,6 +1023,8 @@ struct Ui {
     hardware_details: gtk::Box,
     /// The profile chosen in the table of profiles, kept across a new table.
     chosen_profile: RefCell<Option<gamecore_ui::model::Origin>>,
+    /// What the profiles are filtered by, kept when the page is made anew.
+    profile_filter: RefCell<String>,
     /// Where the chosen profile is edited, beside the table.
     beside: adw::Bin,
     /// The table of profiles as shown: its selection and the profile of each line.
@@ -1106,11 +1108,14 @@ pub fn open(app: &adw::Application, source: Source, trace: bool) {
             next_step: RefCell::new(None),
             choose: RefCell::new(None),
             leave: RefCell::new(None),
+            beside: RefCell::new(None),
+            question: glib::WeakRef::new(),
         }),
         sidebar: gtk::ListBox::new(),
         overview_details: details_box(),
         hardware_details: details_box(),
         chosen_profile: RefCell::new(None),
+        profile_filter: RefCell::default(),
         beside: adw::Bin::new(),
         profiles_selection: RefCell::new(Vec::new()),
         profiles_list: RefCell::new(None),
@@ -1549,6 +1554,35 @@ pub fn open(app: &adw::Application, source: Source, trace: bool) {
         }
     ));
     window.add_action(&editor_choose);
+    // Save in the editor beside the profiles, and answer its question about changes ("keep",
+    // "discard"), as their buttons do: for tests.
+    let editor_save = gio::SimpleAction::new("editor-save", None);
+    editor_save.connect_activate(glib::clone!(
+        #[weak]
+        ui,
+        move |_, _| {
+            let beside = ui.shared.beside.borrow().clone();
+            if let Some(beside) = beside {
+                beside.save();
+            }
+        }
+    ));
+    window.add_action(&editor_save);
+    let editor_answer = gio::SimpleAction::new("editor-answer", Some(glib::VariantTy::STRING));
+    editor_answer.connect_activate(glib::clone!(
+        #[weak]
+        ui,
+        move |_, answer| {
+            if let (Some(question), Some(answer)) = (
+                ui.shared.question.upgrade(),
+                answer.and_then(|answer| answer.str()),
+            ) {
+                question.set_close_response(answer);
+                question.close();
+            }
+        }
+    ));
+    window.add_action(&editor_answer);
     let add_game = gio::SimpleAction::new("add-game", Some(glib::VariantTy::STRING));
     add_game.connect_activate(glib::clone!(
         #[weak]
@@ -1820,12 +1854,29 @@ pub fn open(app: &adw::Application, source: Source, trace: bool) {
         glib::clone!(
             #[strong]
             worker,
+            #[weak]
+            window,
+            #[upgrade_or]
+            glib::ControlFlow::Break,
             move || {
-                worker.ask();
+                // nobody sees it - minimised, on another workspace -, and every question costs
+                // the daemon and this program computing time beside the game
+                if !window.is_suspended() {
+                    worker.ask();
+                }
                 glib::ControlFlow::Continue
             }
         ),
     );
+    window.connect_suspended_notify(glib::clone!(
+        #[strong]
+        worker,
+        move |window| {
+            if !window.is_suspended() {
+                worker.ask();
+            }
+        }
+    ));
     if trace {
         // proof for the smoke test that the main loop keeps turning
         glib::timeout_add_local(Duration::from_millis(250), || {
@@ -3302,8 +3353,8 @@ impl Ui {
                 (rules.2.clone(), rules.3.clone()),
                 (everything.2.clone(), everything.3.clone()),
             ];
-            filter.connect_search_changed(move |entry| {
-                let text = entry.text().to_lowercase();
+            let apply = move |text: &str| {
+                let text = text.to_lowercase();
                 for (card, words) in &cards {
                     card.set_visible(text.is_empty() || words.contains(&text));
                 }
@@ -3318,7 +3369,20 @@ impl Ui {
                             || words.get(index).is_some_and(|words| words.contains(&text))
                     })));
                 }
-            });
+            };
+            let before = self.profile_filter.borrow().clone();
+            if !before.is_empty() {
+                filter.set_text(&before);
+                apply(&before);
+            }
+            filter.connect_search_changed(glib::clone!(
+                #[weak(rename_to = ui)]
+                self,
+                move |entry| {
+                    *ui.profile_filter.borrow_mut() = entry.text().to_string();
+                    apply(&entry.text());
+                }
+            ));
         }
 
         // keep the profile that was chosen, also when the page is made anew
@@ -4111,6 +4175,35 @@ impl Ui {
         chosen: &gamecore_ui::model::Origin,
         editing_allowed: bool,
     ) {
+        // what is not saved beside the table stays: when the page is made anew, and when
+        // another profile is chosen until the user says that it may go
+        let beside = self.shared.beside.borrow().clone();
+        let unsaved = beside.and_then(|beside| Some((beside.unsaved()?, beside)));
+        if let Some((edited, beside)) = unsaved {
+            let (lines, chosen) = (lines.to_vec(), chosen.clone());
+            let ui = Rc::downgrade(self);
+            if edited == chosen {
+                *self.chosen_profile.borrow_mut() = Some(chosen.clone());
+                beside.open_when_saved(move || {
+                    if let Some(ui) = ui.upgrade() {
+                        ui.choose_profile(&lines, &chosen, editing_allowed);
+                    }
+                });
+                return;
+            }
+            // chosen while it is asked, too: the page may be made anew meanwhile
+            *self.chosen_profile.borrow_mut() = Some(edited);
+            beside.ask_to_discard(move |discard| {
+                let Some(ui) = ui.upgrade() else { return };
+                if discard {
+                    *ui.shared.beside.borrow_mut() = None;
+                    *ui.chosen_profile.borrow_mut() = Some(chosen);
+                }
+                // the page made anew marks the profile chosen now, and opens it
+                ui.repaint();
+            });
+            return;
+        }
         *self.chosen_profile.borrow_mut() = Some(chosen.clone());
         if let Some(line) = lines.iter().find(|line| line.profile.reference == *chosen) {
             if editing_allowed {
@@ -4139,7 +4232,10 @@ impl Ui {
             self.toast("The profile is gone.");
             return;
         };
-        self.stack.set_visible_child_name("profiles");
+        // beside the table it is also opened anew while another page is shown
+        if beside.is_none() {
+            self.stack.set_visible_child_name("profiles");
+        }
         // what the profile would inherit, from what the daemon said about its game
         let below = self
             .snapshot

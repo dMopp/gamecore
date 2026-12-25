@@ -16,6 +16,13 @@ echo "== daemon, without the feature measure"
 cargo clippy --all-targets --locked --no-default-features -- -D warnings
 cargo test --locked --no-default-features
 
+# The last build above was without `measure`; the window is tested against the daemon as released
+# (ui/tests/real_daemon.rs, which passes without looking when GAMECORE_BIN is not set).
+cargo build --locked
+GAMECORE_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/gamecore"
+export GAMECORE_BIN
+[ -x "$GAMECORE_BIN" ]
+
 echo "== window"
 (
     cd ui

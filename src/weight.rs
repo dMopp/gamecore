@@ -24,7 +24,7 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
-use crate::knobs::{Changed, Skipped};
+use crate::knobs::{Changed, Retry, Skipped};
 use crate::log;
 use crate::tasks::GameSetting;
 
@@ -233,6 +233,17 @@ pub struct Weights {
     said: BTreeSet<String>,
     /// A running ananicy-cpp: a process it puts into a cgroup of its own keeps that.
     ananicy: Option<crate::ananicy::Ananicy>,
+    /// Units whose weight could not be put back: when to try again.
+    retries: BTreeMap<Unit, Retry>,
+}
+
+/// What came of putting a weight back.
+enum Back {
+    Written,
+    /// There was nothing to do: the unit is gone, or someone else changed the weight.
+    Settled,
+    /// systemd did not do it, or did not answer: to be tried again.
+    Failed,
 }
 
 impl Weights {
@@ -265,6 +276,7 @@ impl Weights {
             saved: String::new(),
             said: BTreeSet::new(),
             ananicy: None,
+            retries: BTreeMap::new(),
         }
     }
 
@@ -319,11 +331,13 @@ impl Weights {
         };
         let left: Vec<Entry> = serde_json::from_str(&text).unwrap_or_default();
         for Entry { unit, changed } in left {
-            if self.put_back(&unit, &changed) {
-                log::warn(format!(
+            match self.put_back(&unit, &changed) {
+                Back::Written => log::warn(format!(
                     "{CPU_WEIGHT}: {unit} back to {} (left over from a previous run)",
                     changed.saved
-                ));
+                )),
+                Back::Settled => {}
+                Back::Failed => self.later(unit, changed, "a previous run".to_string()),
             }
         }
         self.saved = text;
@@ -420,16 +434,12 @@ impl Weights {
             .cloned()
             .collect();
         for unit in gone {
-            if let Some((changed, _)) = self.units.remove(&unit) {
-                if self.put_back(&unit, &changed) {
-                    log::info(format!(
-                        "{CPU_WEIGHT}: {unit} {} -> {} (restored)",
-                        changed.set, changed.saved
-                    ));
-                }
+            if self.retries.get(&unit).is_none_or(Retry::is_due) {
+                self.restore(unit);
             }
         }
         for (unit, (value, label)) in wanted {
+            self.retries.remove(&unit);
             let known = self.units.get(&unit).cloned();
             // set once: a weight changed by hand meanwhile stays
             if known
@@ -473,18 +483,45 @@ impl Weights {
         self.persist();
     }
 
-    /// Every unit back, as when the daemon stops or GameMode is in use.
+    /// Every unit back, as when the daemon stops.
     pub fn restore_all(&mut self) {
-        for (unit, (changed, _)) in std::mem::take(&mut self.units) {
-            if self.put_back(&unit, &changed) {
-                log::info(format!(
-                    "{CPU_WEIGHT}: {unit} {} -> {} (restored)",
-                    changed.set, changed.saved
-                ));
+        self.retries.clear();
+        self.step_aside();
+    }
+
+    /// Every unit back while GameMode is in use; one that cannot be put back waits until it is
+    /// not.
+    pub fn step_aside(&mut self) {
+        let units: Vec<Unit> = self.units.keys().cloned().collect();
+        for unit in units {
+            if !self.retries.contains_key(&unit) {
+                self.restore(unit);
             }
         }
         self.games.clear();
         self.persist();
+    }
+
+    fn restore(&mut self, unit: Unit) {
+        let Some((changed, label)) = self.units.remove(&unit) else {
+            return;
+        };
+        match self.put_back(&unit, &changed) {
+            Back::Written => log::info(format!(
+                "{CPU_WEIGHT}: {unit} {} -> {} (restored)",
+                changed.set, changed.saved
+            )),
+            Back::Settled => {}
+            Back::Failed => return self.later(unit, changed, label),
+        }
+        self.retries.remove(&unit);
+    }
+
+    /// The weight stays remembered as changed, and is tried again after a while.
+    fn later(&mut self, unit: Unit, changed: Changed, label: String) {
+        let retry = Retry::after(self.retries.get(&unit));
+        self.retries.insert(unit.clone(), retry);
+        self.units.insert(unit, (changed, label));
     }
 
     /// How many processes the unit's cgroup and the cgroups below it hold.
@@ -513,19 +550,31 @@ impl Weights {
             .is_dir()
     }
 
-    /// The value from before back, if the unit is still there and still has GameCore's. Says
-    /// whether it wrote.
-    fn put_back(&mut self, unit: &Unit, changed: &Changed) -> bool {
+    /// The value from before back, if the unit is still there and still has GameCore's.
+    fn put_back(&mut self, unit: &Unit, changed: &Changed) -> Back {
         if changed.saved == changed.set || !self.exists(unit) {
-            return false;
+            return Back::Settled;
         }
         if self.dry_run {
-            return true;
+            return Back::Written;
         }
-        match self.systemd.get(unit) {
+        let done = match self.systemd.get(unit) {
             Ok(current) if current == changed.set => self.write(unit, &changed.saved),
-            // changed by someone else, or the unit is gone with its game
-            _ => false,
+            Ok(_) => return Back::Settled,
+            Err(error) => {
+                self.say_once(format!(
+                    "{CPU_WEIGHT}: cannot read the weight of {unit}: {error}"
+                ));
+                false
+            }
+        };
+        if done {
+            Back::Written
+        } else if self.exists(unit) {
+            Back::Failed
+        } else {
+            // it went with its game meanwhile
+            Back::Settled
         }
     }
 
@@ -698,6 +747,54 @@ mod tests {
 
     const STEAM: &str = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-steam@1.scope";
     const STEAM_UNIT: &str = "app-steam@1.scope (user 1000)";
+
+    /// Units in memory whose systemd can stop answering.
+    struct Moody(Memory, std::rc::Rc<std::cell::Cell<bool>>);
+
+    impl Systemd for Moody {
+        fn get(&mut self, unit: &Unit) -> Result<String, String> {
+            Systemd::get(&mut self.0, unit)
+        }
+
+        fn set(&mut self, unit: &Unit, value: &str) -> Result<(), String> {
+            if self.1.get() {
+                return Err("Failed to connect to bus".to_string());
+            }
+            self.0.set(unit, value)
+        }
+    }
+
+    #[test]
+    fn a_weight_that_cannot_be_put_back_stays_remembered_and_goes_back_later() {
+        let dir = TempDir::new("weight-later");
+        place(&dir, 100, STEAM, 1);
+        let memory = Memory::default();
+        let silent = std::rc::Rc::new(std::cell::Cell::new(false));
+        let make = || {
+            Weights::with_systemd(
+                dir.path().join("proc"),
+                dir.path().join("cgroup"),
+                Box::new(Moody(memory.clone(), silent.clone())),
+                Some(dir.path().join("weights.json")),
+                false,
+            )
+        };
+        let mut first = make();
+        first.apply(&[game("1234", 100, Some("1000"))]);
+        silent.set(true);
+        first.apply(&[]);
+        first.restore_all();
+        assert_eq!(memory.get(STEAM_UNIT), "1000");
+        assert!(dir.path().join("weights.json").exists());
+        // nor does the next daemon lose it
+        let mut second = make();
+        second.recover();
+        assert!(dir.path().join("weights.json").exists());
+        silent.set(false);
+        second.restore_all();
+        assert_eq!(memory.get(STEAM_UNIT), NOT_SET);
+        assert!(!dir.path().join("weights.json").exists());
+    }
 
     #[test]
     fn the_unit_gets_the_weight_while_the_game_runs_and_its_own_back_after() {

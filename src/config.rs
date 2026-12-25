@@ -5,7 +5,7 @@
 //! amount to together.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -79,6 +79,11 @@ pub struct Document {
     pub other_keys: Vec<&'static str>,
 }
 
+/// Regex profiles in one import through the socket.
+const MAX_IMPORT_REGEX: usize = 500;
+/// How long their patterns may take to compile.
+const IMPORT_TIME: Duration = Duration::from_millis(500);
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub poll_interval: Duration,
@@ -112,6 +117,9 @@ pub struct Config {
     /// Free settings of the second layer that are not in use, because the declarative file
     /// does not offer them (any more): one line each, saying where and why.
     pub refused: Vec<String>,
+    /// Those settings, by the place of their profile: they stay in the file the daemon writes
+    /// (`with_set_aside`) and are in use again once the declarative file offers them again.
+    set_aside: BTreeMap<String, Layer>,
     /// The profiles of the file the daemon writes, as written.
     pub state: ProfileSet,
 }
@@ -445,7 +453,25 @@ impl Document {
         Document::parse_with(text, MIGRATIONS)
     }
 
+    /// The same for a text any local user may send: no more patterns than [`MAX_IMPORT_REGEX`]
+    /// and no longer than [`IMPORT_TIME`] to compile them, during which the daemon does
+    /// nothing else.
+    pub fn parse_import(text: &str) -> Result<Document, String> {
+        let raw = Document::raw(text, MIGRATIONS)?;
+        if raw.regex.len() > MAX_IMPORT_REGEX {
+            return Err(format!(
+                "{} regex profiles; at most {MAX_IMPORT_REGEX} are taken in one import",
+                raw.regex.len()
+            ));
+        }
+        Document::validate(raw, Some(Instant::now() + IMPORT_TIME))
+    }
+
     fn parse_with(text: &str, migrations: &[Migration]) -> Result<Document, String> {
+        Document::validate(Document::raw(text, migrations)?, None)
+    }
+
+    fn raw(text: &str, migrations: &[Migration]) -> Result<RawConfig, String> {
         let mut doc: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
         force_settings_free(&doc)?;
         let raw: RawConfig = if migrate(&mut doc, migrations)? {
@@ -454,10 +480,11 @@ impl Document {
             // straight from the text, so that a mistake is reported with its line
             toml::from_str(text).map_err(|e| e.to_string())?
         };
-        Document::validate(raw)
+        Ok(raw)
     }
 
-    fn validate(raw: RawConfig) -> Result<Document, String> {
+    /// `deadline`: when compiling the patterns must be done.
+    fn validate(raw: RawConfig, deadline: Option<Instant>) -> Result<Document, String> {
         let other_keys = [
             ("poll_interval", raw.poll_interval.is_some()),
             ("grace", raw.grace.is_some()),
@@ -531,6 +558,13 @@ impl Document {
                 return Err(format!(
                     "regex \"{}\": defined twice, every regex profile needs its own name",
                     table.name
+                ));
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(format!(
+                    "the patterns of the regex profiles take too long to compile (more than \
+                     {} ms)",
+                    IMPORT_TIME.as_millis()
                 ));
             }
             let layer = table.layer()?;
@@ -607,6 +641,22 @@ impl ProfileSet {
             .games
             .iter()
             .map(|(key, game)| (format!("games.{key}"), &game.layer));
+        general.chain(regex).chain(games)
+    }
+
+    fn tables_mut(&mut self) -> impl Iterator<Item = (String, &mut Layer)> {
+        let general = self
+            .general
+            .iter_mut()
+            .map(|layer| ("default".to_string(), layer));
+        let regex = self
+            .regex
+            .iter_mut()
+            .map(|rule| (format!("regex \"{}\"", rule.name), &mut rule.layer));
+        let games = self
+            .games
+            .iter_mut()
+            .map(|(key, game)| (format!("games.{key}"), &mut game.layer));
         general.chain(regex).chain(games)
     }
 
@@ -943,6 +993,7 @@ impl Config {
             declared: document.profiles,
             descriptions: document.descriptions,
             refused: Vec::new(),
+            set_aside: BTreeMap::new(),
             state: ProfileSet::default(),
         };
         config.overlay(state);
@@ -964,20 +1015,30 @@ impl Config {
     /// is the order they are handed to `RegexProfiles::new` in, which keeps it among equals.
     ///
     /// Free settings of `state` are only what the declarative file offers
-    /// ([`ProfileSet::free_choices`]); any other is taken out and named in `refused`, so that
+    /// ([`ProfileSet::free_choices`]); any other is set aside and named in `refused`, so that
     /// nothing but a declared value is ever written, whatever the daemon's file holds.
     fn overlay(&mut self, mut state: ProfileSet) {
         state.mark(Source::State);
         let choices = self.declared.free_choices();
         self.refused.clear();
+        self.set_aside.clear();
         let mut refuse = |place: String, layer: &mut Layer| {
             let wrong = unchosen(layer, &choices);
             if !wrong.is_empty() {
-                layer.free.retain(|name, value| {
-                    choices
-                        .get(name)
-                        .is_some_and(|values| value.as_ref().is_none_or(|v| values.contains(v)))
-                });
+                let (offered, aside) =
+                    std::mem::take(&mut layer.free)
+                        .into_iter()
+                        .partition(|(name, value)| {
+                            choices.get(name).is_some_and(|values| {
+                                value.as_ref().is_none_or(|v| values.contains(v))
+                            })
+                        });
+                layer.free = offered;
+                let aside = Layer {
+                    free: aside,
+                    ..Layer::default()
+                };
+                self.set_aside.insert(place.clone(), aside);
                 self.refused
                     .extend(wrong.into_iter().map(|why| format!("{place}: {why}")));
             }
@@ -1017,6 +1078,20 @@ impl Config {
         self.state = state;
     }
 
+    /// `state`, made from `self.state`, as it is to be written: with the free settings that were
+    /// set aside, in the profiles that are still there and do not name them anew.
+    pub fn with_set_aside(&self, mut state: ProfileSet) -> ProfileSet {
+        for (place, layer) in state.tables_mut() {
+            for (name, value) in self.set_aside.get(&place).iter().flat_map(|l| &l.free) {
+                layer
+                    .free
+                    .entry(name.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        state
+    }
+
     /// One name per file in every profile, on the machine `file` looks at (see
     /// [`same_files`]): a declarative profile that names a file twice is an error; in a
     /// profile of the daemon's own file the later names are taken out and named in `refused`,
@@ -1049,8 +1124,10 @@ impl Config {
         }
         if !dropped.is_empty() {
             let refused = std::mem::take(&mut self.refused);
+            let set_aside = std::mem::take(&mut self.set_aside);
             self.overlay(state);
             self.refused = refused;
+            self.set_aside = set_aside;
             self.refused.extend(dropped);
         }
         Ok(())

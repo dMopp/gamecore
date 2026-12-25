@@ -24,6 +24,21 @@ check "packaging/rpm/gamecore.spec (upstream_version)" "$rpm" "$version"
 check "packaging/rpm/gamecore.spec (Version)" "$rpm_tag" "$tilde"
 check packaging/deb/debian/changelog "$deb" "$tilde"
 
+# The commands to install: every address, and every package file they name, is of this version.
+# In a file's name pacman's version has no hyphen, and GitHub makes the "~" of RPM and DEB a dot.
+for doc in README.md docs/installation.md packaging/README.md; do
+    for named in $(grep -oE '(releases/download|refs/tags)/v[0-9][0-9A-Za-z.-]*|gamecore(-ui)?[-_][0-9][^ /]*\.(pkg\.tar\.zst|rpm|deb)' "$doc" | sort -u); do
+        file=${named#gamecore}
+        file=${file#-ui}
+        case $named in
+            "releases/download/v$version" | "refs/tags/v$version" | "refs/tags/v$version.tar.gz") ;;
+            *.pkg.tar.zst) case $file in "-$(printf '%s' "$version" | tr -d -)"-*) ;; *) check "$doc" "$named" "version $version" ;; esac ;;
+            *.rpm | *.deb) case $file in [-_]"$tilde"-* | [-_]"$(printf '%s' "$tilde" | tr '~' .)"-*) ;; *) check "$doc" "$named" "version $version" ;; esac ;;
+            *) check "$doc" "$named" "version $version" ;;
+        esac
+    done
+done
+
 # What software centres show (AppStream): its newest release is this version
 metainfo=data/io.github.dmopp.GameCore.metainfo.xml
 appstream=$(sed -n 's/^ *<release version="\([^"]*\)".*/\1/p' "$metainfo" | head -n 1)

@@ -119,8 +119,9 @@ services.gamecore.settings.default = {
   it does not name, or another value, is refused; whoever may change profiles there could
   otherwise have the daemon write any file below `/sys` and `/proc/sys` as root, or any value
   into one. A profile in the daemon's own file that holds something else – written by hand, or
-  from before the declarative file changed – has those free settings taken out when it is
-  loaded, with a warning in the log. As for every other field, a profile made in the window
+  from before the declarative file changed – has those free settings set aside when it
+  is loaded, with a warning in the log: they are not used, but stay in the file, and are in use
+  again once the declarative file offers them. As for every other field, a profile made in the window
   replaces the declarative one of the same name as a whole; the window starts from the
   declarative values. `profiles.export` writes free settings, so an export goes back in where
   the same values are offered.

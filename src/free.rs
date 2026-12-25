@@ -741,6 +741,11 @@ impl Knob for FreeKnob {
         file.write_all(value.as_bytes())
     }
 
+    /// The kernel writes some values its own way: a switch of a module set to `1` reads `Y`.
+    fn rewords(&self) -> bool {
+        true
+    }
+
     /// A file that offers a choice takes only its words, and one that cannot be written here
     /// is not available. The value is looked at first: a wrong one is wrong wherever
     /// GameCore runs, and `gamecore check` is to say so also when run by a user.

@@ -169,7 +169,7 @@ Bazzite is an image-based system: `/usr` is read-only and packages are layered o
 with `rpm-ostree`.
 
 ```sh
-rpm-ostree install "$PWD"/gamecore-0.2.3-1.fc45.x86_64.rpm "$PWD"/gamecore-ui-0.2.3-1.fc45.x86_64.rpm
+rpm-ostree install "$PWD"/gamecore-0.2.4-1.fc45.x86_64.rpm "$PWD"/gamecore-ui-0.2.4-1.fc45.x86_64.rpm
 systemctl reboot
 sudo systemctl enable --now gamecore
 ```

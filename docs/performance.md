@@ -26,6 +26,7 @@ them of regular users. **Version:** `main` after 0.1.0-beta.3, release builds as
 | Window: Profiles page built | 3 ms with 2 profiles, 20 ms with 100 | the same; the window's `timing profiles=` line |
 | Window: memory | 63 MB with 2 profiles, 96 MB with 100 and their pictures | the same; `VmRSS` 3 s and 23 s after the start, no growth in between |
 | Window: processor time with nothing to do | 0.1 % of one core | the same, over 20 s, with its look at the daemon every 2 s |
+| The same while the window cannot be seen | nothing asked: 0.02 % of one core for the window, no more than without a window for the daemon | another workspace of a headless Umbriel, `perf stat` over 20 s; only where the compositor tells a window that it is not seen (xdg-shell 6, state `suspended`), which Sway 1.12 does not |
 
 ## Why the daemon costs so little
 

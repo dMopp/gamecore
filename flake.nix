@@ -42,6 +42,7 @@
           buildInputs = with pkgs; [ gtk4 libadwaita ];
           packages = with pkgs; [
             weston # headless compositor for the smoke test (ui/tests)
+            dbus # a session bus of its own for the same test
             grim # screenshots of the headless compositor
           ];
         };

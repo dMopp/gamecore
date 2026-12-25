@@ -469,6 +469,25 @@ fn restore_leftovers(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// Hold the runtime directory for this daemon as long as the returned file lives. Two daemons
+/// would put back each other's settings, and the second would take the socket of the first.
+fn only_daemon(runtime: &Path) -> Result<std::fs::File, String> {
+    let busy = |why: String| format!("{}: {why}", runtime.display());
+    let dir = std::fs::File::open(runtime).map_err(|error| busy(error.to_string()))?;
+    match dir.try_lock() {
+        Ok(()) => Ok(dir),
+        Err(std::fs::TryLockError::WouldBlock) => Err(busy(
+            "a GameCore daemon is running already; stop it first (systemctl stop gamecore), or \
+             watch only with --dry-run"
+                .to_string(),
+        )),
+        Err(std::fs::TryLockError::Error(error)) => {
+            log::warn(busy(format!("cannot be locked: {error}")));
+            Ok(dir)
+        }
+    }
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let options = options(args)?;
     log::set_verbose(options.verbose);
@@ -499,6 +518,12 @@ fn run(args: &[String]) -> Result<(), String> {
 
     let runtime = runtime_dir();
     let writable = !options.dry_run && std::fs::create_dir_all(&runtime).is_ok() && root;
+    // before anything is put back: what is in the directory may belong to a daemon at work
+    let _only = if writable {
+        Some(only_daemon(&runtime)?)
+    } else {
+        None
+    };
     let mut tuner = Tuner::new(
         knobs::system_knobs(),
         writable.then(|| runtime.join("restore.json")),
@@ -1949,6 +1974,16 @@ fn join(pids: &[u32]) -> String {
 mod tests {
     use super::*;
     use crate::daemon::GameStatus;
+
+    #[test]
+    fn a_second_daemon_is_turned_away_while_the_first_one_lives() {
+        let dir = crate::testutil::TempDir::new("only");
+        let first = only_daemon(dir.path()).unwrap();
+        let why = only_daemon(dir.path()).unwrap_err();
+        assert!(why.contains("running already"), "{why}");
+        drop(first);
+        only_daemon(dir.path()).unwrap();
+    }
 
     fn setting(current: Option<&str>, set: Option<&str>, restore: Option<&str>) -> SettingStatus {
         SettingStatus {

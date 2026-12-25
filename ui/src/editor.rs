@@ -50,6 +50,48 @@ pub struct Shared {
     /// A choice of the open editor made as a click makes it, "scheduler=scx_lavd": for scripts,
     /// tests and the pictures of the window.
     pub choose: RefCell<Option<ChooseFn>>,
+    /// The editor beside the table of profiles, the last one opened there.
+    pub beside: RefCell<Option<Beside>>,
+    /// The question whether to discard changes, while it is asked: for tests, which answer it.
+    pub question: glib::WeakRef<adw::AlertDialog>,
+}
+
+/// The editor beside the table of profiles, as the window sees it.
+#[derive(Clone)]
+pub struct Beside(std::rc::Weak<Editor>);
+
+impl Beside {
+    /// The profile it edits, when something in it is not saved.
+    pub fn unsaved(&self) -> Option<Origin> {
+        let editor = self.0.upgrade()?;
+        editor
+            .is_changed()
+            .then(|| editor.initial.borrow().reference())
+    }
+
+    /// The page wanted to open this profile anew and left it, since it has changes. Are they
+    /// being saved right now, `open` is called once they are.
+    pub fn open_when_saved(&self, open: impl FnOnce() + 'static) {
+        if let Some(editor) = self.0.upgrade().filter(|editor| editor.saving.get()) {
+            *editor.when_saved.borrow_mut() = Some(Box::new(open));
+        }
+    }
+
+    /// Ask whether its changes go; `answer` gets true when they do.
+    pub fn ask_to_discard(&self, answer: impl FnOnce(bool) + 'static) {
+        if let Some(editor) = self.0.upgrade() {
+            editor.ask_to_discard(answer);
+        }
+    }
+
+    /// Save, as its button does.
+    pub fn save(&self) {
+        if let Some(editor) = self.0.upgrade() {
+            if editor.save.is_sensitive() {
+                editor.save();
+            }
+        }
+    }
 }
 
 /// What `Shared::choose` holds.
@@ -101,7 +143,9 @@ struct Editor {
     /// The section shown is the own settings.
     on_summary: Cell<bool>,
     /// The profile as the editor opened with it: leaving asks only when it was changed.
-    initial: gamecore_ui::protocol::Profile,
+    initial: RefCell<gamecore_ui::protocol::Profile>,
+    /// What to do once the changes being saved are saved.
+    when_saved: RefCell<Option<Box<dyn FnOnce()>>>,
     /// A line under the name, the key or the pattern saying what is wrong with it.
     hints: RefCell<Vec<(Input, gtk::Label)>>,
 }
@@ -519,7 +563,8 @@ pub fn open(
         seen,
         done: RefCell::default(),
         on_summary: Cell::new(false),
-        initial,
+        initial: RefCell::new(initial),
+        when_saved: RefCell::default(),
         hints: RefCell::default(),
     });
     // Change the draft, then look at it again.
@@ -1754,6 +1799,7 @@ pub fn open(
         // beside the table: the sections and rows take the place of what was there
         editor_page.set_child(None::<&gtk::Widget>);
         holder.set_child(Some(&bin));
+        *editor.shared.beside.borrow_mut() = Some(Beside(Rc::downgrade(&editor)));
         editor.changed();
         select_start(&editor, &sections, draft_is_new, kind, &sidebar);
         return;
@@ -1971,11 +2017,27 @@ impl Editor {
 
     /// Leave the editor: at once when nothing was changed, else after asking.
     fn leave(self: &Rc<Self>) {
-        let changed = self.draft.borrow().profile != self.initial;
-        if !changed {
+        if !self.is_changed() {
             self.shared.nav.pop();
             return;
         }
+        self.ask_to_discard(glib::clone!(
+            #[weak(rename_to = editor)]
+            self,
+            move |discard| {
+                if discard {
+                    editor.shared.nav.pop();
+                }
+            }
+        ));
+    }
+
+    fn is_changed(&self) -> bool {
+        self.draft.borrow().profile != *self.initial.borrow()
+    }
+
+    /// Ask whether the changes go; `answer` gets true when they do.
+    fn ask_to_discard(&self, answer: impl FnOnce(bool) + 'static) {
         let new = self.draft.borrow().intent == Intent::New;
         let dialog = adw::AlertDialog::new(
             Some(if new {
@@ -1994,16 +2056,13 @@ impl Editor {
         dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
         dialog.set_default_response(Some("keep"));
         dialog.set_close_response("keep");
-        dialog.connect_response(
-            Some("discard"),
-            glib::clone!(
-                #[weak(rename_to = editor)]
-                self,
-                move |_, _| {
-                    editor.shared.nav.pop();
-                }
-            ),
-        );
+        let answer = Cell::new(Some(answer));
+        dialog.connect_response(None, move |_, response| {
+            if let Some(answer) = answer.take() {
+                answer(response == "discard");
+            }
+        });
+        self.shared.question.set(Some(&dialog));
         dialog.present(Some(&self.shared.nav));
     }
 
@@ -2512,6 +2571,7 @@ impl Editor {
         }
         self.save.set_sensitive(false);
         let params = self.draft.borrow().params(true, self.list.power_form());
+        let sent = self.draft.borrow().profile.clone();
         let worker = self.shared.worker.clone();
         let answer = worker.call("profiles.set", params);
         glib::spawn_future_local(glib::clone!(
@@ -2523,8 +2583,11 @@ impl Editor {
                     Err(_) => Err(CallError::Broken("no answer".to_string())),
                 };
                 editor.saving.set(false);
+                let when_saved = editor.when_saved.take();
                 match answer {
                     Ok(_) => {
+                        // what was changed while it was saved is still a change
+                        *editor.initial.borrow_mut() = sent;
                         editor
                             .shared
                             .toasts
@@ -2532,6 +2595,8 @@ impl Editor {
                         // beside the table the editor stays; the new list brings it anew
                         if !editor.beside {
                             editor.shared.nav.pop();
+                        } else if let Some(open) = when_saved {
+                            open();
                         }
                     }
                     Err(error) => {

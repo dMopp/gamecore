@@ -51,12 +51,17 @@ install-daemon:
 	chmod 644 $(unit)
 	grep -qx 'ExecStart=$(BINDIR)/gamecore run' $(unit)
 	grep -qx 'ExecStopPost=$(BINDIR)/gamecore restore-leftovers' $(unit)
+ifneq ($(BINDIR),/usr/local/bin)
 	! grep -q /usr/local/bin $(unit)
+endif
 	grep -qx '\[Unit\]' $(unit)
 	install -d $(DESTDIR)$(SYSCONFDIR)/gamecore
-	sh packaging/default-config.sh -t $(CONFIG_TEMPLATE) config.example.toml $(CONFIG_SET) \
-	    > $(config)
-	chmod 644 $(config)
+	if [ -e $(config) ]; then \
+	    echo '$(config) is there already and stays as it is'; \
+	else \
+	    sh packaging/default-config.sh -t $(CONFIG_TEMPLATE) config.example.toml $(CONFIG_SET) \
+	        > $(config) && chmod 644 $(config); \
+	fi
 
 install-ui:
 	install -Dm755 $(UI_TARGET)/gamecore-ui $(DESTDIR)$(BINDIR)/gamecore-ui

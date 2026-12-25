@@ -240,8 +240,11 @@ impl UnitKnob {
 
     /// Run the systemd program with `args` and the unit's name, waiting [`CALL_TIMEOUT`] at
     /// most. What it printed; as the error what it complained about.
-    fn call(&self, args: &[&str]) -> Result<String, String> {
-        let (program, always) = self.command.split_first().ok_or("no program to call")?;
+    fn call(&self, args: &[&str]) -> io::Result<String> {
+        let (program, always) = self
+            .command
+            .split_first()
+            .ok_or_else(|| io::Error::other("no program to call"))?;
         let mut child = Command::new(program)
             .args(always)
             .args(args)
@@ -251,7 +254,7 @@ impl UnitKnob {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|error| format!("{program} cannot be started: {error}"))?;
+            .map_err(|error| io::Error::other(format!("{program} cannot be started: {error}")))?;
         let deadline = Instant::now() + CALL_TIMEOUT;
         // `systemctl show` is done in a few milliseconds: look again soon at first, then less
         // often, so that the daemon, which waits here, is not held up longer than the call
@@ -266,17 +269,20 @@ impl UnitKnob {
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!(
-                        "{program} {} did not finish within {} s; systemd goes on with it",
-                        args.first().unwrap_or(&""),
-                        CALL_TIMEOUT.as_secs()
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "{program} {} did not finish within {} s; systemd goes on with it",
+                            args.first().unwrap_or(&""),
+                            CALL_TIMEOUT.as_secs()
+                        ),
                     ));
                 }
             }
         }
         let output = child
             .wait_with_output()
-            .map_err(|error| format!("{program}: {error}"))?;
+            .map_err(|error| io::Error::other(format!("{program}: {error}")))?;
         if output.status.success() {
             return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }
@@ -287,9 +293,12 @@ impl UnitKnob {
             .filter(|line| !line.is_empty())
             .collect();
         if said.is_empty() {
-            Err(format!("{program} ended with {}", output.status))
+            Err(io::Error::other(format!(
+                "{program} ended with {}",
+                output.status
+            )))
         } else {
-            Err(said.join("; "))
+            Err(io::Error::other(said.join("; ")))
         }
     }
 
@@ -310,7 +319,8 @@ impl UnitKnob {
                     .filter_map(|line| line.split_once('='))
                     .map(|(key, value)| (key.to_string(), value.to_string()))
                     .collect()
-            });
+            })
+            .map_err(|error| error.to_string());
         if !self.fresh_for.is_zero() {
             self.seen = Some((Instant::now(), said.clone()));
         }
@@ -383,6 +393,12 @@ impl Knob for UnitKnob {
             .map(|(state, _)| state)
     }
 
+    fn look(&mut self) -> Result<Option<String>, String> {
+        // an error of `state` after systemd answered means that there is no such unit
+        self.properties()?;
+        Ok(self.read())
+    }
+
     fn write(&mut self, value: &str) -> io::Result<()> {
         // what is done to the unit is decided on what systemd says now, and changes it
         self.seen = None;
@@ -401,7 +417,7 @@ impl Knob for UnitKnob {
             other => return Err(io::Error::other(format!("'{other}' is no state of a unit"))),
         };
         self.seen = None;
-        self.call(action).map(|_| ()).map_err(io::Error::other)
+        self.call(action).map(|_| ())
     }
 
     /// Can the unit be brought to `value` here? Freezing needs cgroup v2 and a systemd that
@@ -574,11 +590,13 @@ verb=$1
 for unit; do :; done
 u="$d/units/$unit"
 [ -d "$u" ] || {{ [ "$verb" = show ] && printf 'LoadState=not-found\nActiveState=inactive\nFreezerState=running\nCanFreeze=no\nControlGroup=\n'; [ "$verb" = show ] && exit 0; echo "Unit $unit not loaded." >&2; exit 5; }}
+[ -e "$u/silent" ] && {{ echo "Failed to connect to bus" >&2; exit 1; }}
 [ -e "$u/fail" ] && [ "$verb" != show ] && {{ cat "$u/fail" >&2; exit 1; }}
 case $verb in
   show) printf 'LoadState=loaded\nActiveState=%s\nFreezerState=%s\nCanFreeze=%s\nControlGroup=%s\n' \
           "$(cat $u/active)" "$(cat $u/freezer)" "$(cat $u/canfreeze)" "$(cat $u/cgroup)";;
-  freeze) [ "$(cat $u/active)" = active ] || {{ echo "Unit $unit is not active." >&2; exit 1; }}; echo frozen > $u/freezer;;
+  freeze) [ "$(cat $u/active)" = active ] || {{ echo "Unit $unit is not active." >&2; exit 1; }}; echo frozen > $u/freezer
+          [ ! -e "$u/late" ] || {{ echo "Connection timed out" >&2; exit 1; }};;
   thaw) echo running > $u/freezer;;
   stop) echo running > $u/freezer; echo inactive > $u/active;;
   start) echo active > $u/active;;
@@ -894,6 +912,91 @@ esac
         assert_eq!(unit_value(dir.path(), SCRUB, "freezer"), "running");
         assert!(third.changed().is_empty());
         assert!(!dir.path().join("restore.json").exists());
+    }
+
+    #[test]
+    fn a_unit_that_cannot_be_put_back_after_the_game_is_tried_again() {
+        for trouble in ["fail", "silent"] {
+            let dir = TempDir::new("unit-tuner-later");
+            fake_unit(dir.path(), SCRUB, "active");
+            let mut tuner = tuner(dir.path());
+            tuner.set_free(BTreeSet::from([SCRUB.to_string()]));
+            tuner.apply(&wish(&[(SCRUB, FROZEN)]));
+            set_unit(dir.path(), SCRUB, trouble, "Failed to connect to bus");
+            tuner.apply(&BTreeMap::new());
+            assert_eq!(tuner.changed()[SCRUB].saved, RUNNING, "{trouble}");
+            assert!(dir.path().join("restore.json").exists());
+            // not at every scan: each try may hold up the daemon
+            let before = calls(dir.path()).len();
+            tuner.apply(&BTreeMap::new());
+            assert_eq!(calls(dir.path()).len(), before);
+            fs::remove_file(dir.path().join("units").join(SCRUB).join(trouble)).unwrap();
+            // the daemon ends
+            tuner.restore_all();
+            assert_eq!(unit_value(dir.path(), SCRUB, "freezer"), "running");
+            assert!(!dir.path().join("restore.json").exists());
+        }
+    }
+
+    #[test]
+    fn a_unit_systemd_says_nothing_about_stays_held_and_remembered() {
+        let dir = TempDir::new("unit-tuner-silent");
+        fake_unit(dir.path(), SCRUB, "active");
+        let mut first = tuner(dir.path());
+        first.set_free(BTreeSet::from([SCRUB.to_string()]));
+        let wanted = wish(&[(SCRUB, FROZEN)]);
+        first.apply(&wanted);
+        set_unit(dir.path(), SCRUB, "silent", "");
+        first.apply(&wanted);
+        assert_eq!(first.changed()[SCRUB].saved, RUNNING);
+        drop(first); // killed
+        let mut second = tuner(dir.path());
+        second.recover();
+        assert!(dir.path().join("restore.json").exists());
+        fs::remove_file(dir.path().join("units").join(SCRUB).join("silent")).unwrap();
+        second.restore_all();
+        assert_eq!(unit_value(dir.path(), SCRUB, "freezer"), "running");
+    }
+
+    #[test]
+    fn a_unit_that_is_gone_is_forgotten() {
+        let dir = TempDir::new("unit-tuner-gone");
+        fake_unit(dir.path(), SCRUB, "active");
+        let mut tuner = tuner(dir.path());
+        tuner.set_free(BTreeSet::from([SCRUB.to_string()]));
+        tuner.apply(&wish(&[(SCRUB, FROZEN)]));
+        fs::remove_dir_all(dir.path().join("units").join(SCRUB)).unwrap();
+        tuner.apply(&BTreeMap::new());
+        assert!(tuner.changed().is_empty());
+        assert!(!dir.path().join("restore.json").exists());
+    }
+
+    #[test]
+    fn a_pause_that_came_about_although_it_failed_is_taken_back() {
+        let dir = TempDir::new("unit-tuner-late");
+        fake_unit(dir.path(), SCRUB, "active");
+        set_unit(dir.path(), SCRUB, "late", "");
+        let mut tuner = tuner(dir.path());
+        tuner.set_free(BTreeSet::from([SCRUB.to_string()]));
+        let wanted = wish(&[(SCRUB, FROZEN)]);
+        tuner.apply(&wanted);
+        tuner.apply(&wanted);
+        assert_eq!(tuner.changed()[SCRUB].saved, RUNNING);
+        tuner.apply(&BTreeMap::new());
+        assert_eq!(unit_value(dir.path(), SCRUB, "freezer"), "running");
+    }
+
+    #[test]
+    fn a_stopped_unit_a_later_wish_would_freeze_is_started_again() {
+        let dir = TempDir::new("unit-tuner-stop-freeze");
+        fake_unit(dir.path(), NIX, "active");
+        let mut tuner = tuner(dir.path());
+        tuner.set_free(BTreeSet::from([NIX.to_string()]));
+        tuner.apply(&wish(&[(NIX, STOPPED)]));
+        tuner.apply(&wish(&[(NIX, FROZEN)]));
+        assert_eq!(unit_value(dir.path(), NIX, "active"), "inactive");
+        tuner.apply(&BTreeMap::new());
+        assert_eq!(unit_value(dir.path(), NIX, "active"), "active");
     }
 
     #[test]

@@ -1256,6 +1256,10 @@ impl RegexProfiles {
         self.profiles.get(index)
     }
 
+    pub fn index_of(&self, name: &str) -> Option<usize> {
+        self.profiles.iter().position(|rule| rule.name == name)
+    }
+
     /// The profiles in the order they are tried.
     pub fn in_order(&self) -> impl Iterator<Item = &RegexProfile> {
         self.order.iter().map(|&index| &self.profiles[index])

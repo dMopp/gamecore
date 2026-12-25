@@ -17,6 +17,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +27,12 @@ use crate::profile::ScxMode;
 pub trait Knob {
     /// Current value, or None when this machine does not have the setting.
     fn read(&mut self) -> Option<String>;
+    /// The same, told apart: `Ok(None)` when the setting is not there, Err when nobody could say
+    /// (systemd did not answer). A value to put back is kept in the second case.
+    fn look(&mut self) -> Result<Option<String>, String> {
+        Ok(self.read())
+    }
+    /// An error of the kind `TimedOut` means that the value may still come about.
     fn write(&mut self, value: &str) -> io::Result<()>;
     /// Re-apply on every scan? Cheap for files, and it survives suspend/resume resetting a value.
     fn enforce(&self) -> bool {
@@ -73,6 +80,11 @@ pub trait Knob {
     /// a unit someone stopped by hand is not started again. A file keeps the value found
     /// before the first game as the one to return to.
     fn follows_drift(&self) -> bool {
+        false
+    }
+    /// May the setting show another value than the one written, for the same thing (`Y` for a
+    /// `1`)? Then it is read once after a write, and what it shows counts as that value.
+    fn rewords(&self) -> bool {
         false
     }
 }
@@ -1069,6 +1081,40 @@ pub struct Tuner {
     /// Wishes the setting takes another value for (`Knob::instead`), by setting name and wish:
     /// that value and why. Asked once and kept while the setting is wanted.
     instead: BTreeMap<(String, String), Instead>,
+    /// Settings no game wants any more that could not be put back: when to try again.
+    retries: BTreeMap<String, Retry>,
+    /// The last write that failed ran out of time: what it asked for may still come about.
+    timed_out: bool,
+    /// What a setting shows after a value was written, where that is another text
+    /// (`Knob::rewords`), by setting name and value written.
+    shown: BTreeMap<(String, String), String>,
+}
+
+/// When a setting that could not be put back is tried again.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Retry {
+    at: Instant,
+    /// Time from the last try to `at`; doubles with every try, since a try may hold up the
+    /// daemon (a systemd that does not answer).
+    pause: Duration,
+}
+
+const FIRST_RETRY: Duration = Duration::from_secs(5);
+const LONGEST_RETRY: Duration = Duration::from_secs(300);
+
+impl Retry {
+    /// The next try after one that failed now; `before`: what was planned after the last one.
+    pub(crate) fn after(before: Option<&Retry>) -> Retry {
+        let pause = before.map_or(FIRST_RETRY, |retry| (retry.pause * 2).min(LONGEST_RETRY));
+        Retry {
+            at: Instant::now() + pause,
+            pause,
+        }
+    }
+
+    pub(crate) fn is_due(&self) -> bool {
+        Instant::now() >= self.at
+    }
 }
 
 /// The value written for a wish the setting takes another value for, and why.
@@ -1100,6 +1146,9 @@ impl Tuner {
             unavailable: BTreeSet::new(),
             skipped: BTreeMap::new(),
             instead: BTreeMap::new(),
+            retries: BTreeMap::new(),
+            timed_out: false,
+            shown: BTreeMap::new(),
         }
     }
 
@@ -1333,7 +1382,14 @@ impl Tuner {
             }
             if self.knobs[index].1.follows_drift() {
                 // a state is put back only from the one GameCore left it in
-                let current = self.knobs[index].1.read();
+                let current = match self.knobs[index].1.look() {
+                    Ok(current) => current,
+                    Err(error) => {
+                        self.say_unreadable(&name, &error);
+                        self.changed.insert(name, entry);
+                        continue;
+                    }
+                };
                 if current.as_deref() != Some(entry.set.as_str()) {
                     if current.as_deref() != Some(entry.saved.as_str()) {
                         log::info(format!(
@@ -1379,7 +1435,10 @@ impl Tuner {
             }
             match self.skipped.get(&name) {
                 // the same wish as at the last scan: the answer stands
-                Some(skipped) if skipped.value == want => continue,
+                Some(skipped) if skipped.value == want => {
+                    self.put_back(index);
+                    continue;
+                }
                 Some(_) => {
                     self.skipped.remove(&name);
                 }
@@ -1395,6 +1454,13 @@ impl Tuner {
                 && !self.knobs[index].1.enforce()
             {
                 continue;
+            }
+            // Nobody can say how a setting GameCore holds is now: it stays held until then
+            if entry.is_some() {
+                if let Err(error) = self.knobs[index].1.look() {
+                    self.say_unreadable(&name, &error);
+                    continue;
+                }
             }
             if let Err(reason) = self.knobs[index].1.offers(&want) {
                 // A remark, not a warning: one configuration is shared between machines.
@@ -1432,7 +1498,9 @@ impl Tuner {
                 continue;
             };
             self.unavailable.remove(&name);
-            let fits = self.knobs[index].1.fits(&current, &want);
+            self.retries.remove(&name);
+            let fits = self.knobs[index].1.fits(&current, &want)
+                || (entry.is_some() && self.shows(&name, &current, &want));
             match entry {
                 None => {
                     // Remembered before it is written: a daemon killed between the two must
@@ -1442,12 +1510,15 @@ impl Tuner {
                     self.changed.insert(
                         name.clone(),
                         Changed {
-                            saved: current,
+                            saved: current.clone(),
                             set: want.clone(),
                         },
                     );
                     self.persist();
-                    if !fits && !self.write(index, &want, Some(message)) {
+                    if !fits
+                        && !self.write(index, &want, Some(message))
+                        && self.unchanged(index, &current)
+                    {
                         self.changed.remove(&name);
                         self.persist();
                     }
@@ -1459,6 +1530,11 @@ impl Tuner {
                     } else {
                         current
                     };
+                    // A state that serves the new wish as it is was not brought about for it: the
+                    // entry keeps naming the state GameCore made, the one it puts back from.
+                    if fits && self.knobs[index].1.follows_drift() {
+                        continue;
+                    }
                     let enforce = self.knobs[index].1.enforce();
                     let drifted = enforce && !fits && !self.dry_run;
                     // A knob that is set once is left to whoever changes it by hand. That
@@ -1467,7 +1543,7 @@ impl Tuner {
                     if !enforce
                         && !self.dry_run
                         && entry.set != want
-                        && current != entry.set
+                        && !self.shows(&name, &current, &entry.set)
                         && current != want
                     {
                         log::info(format!(
@@ -1499,6 +1575,7 @@ impl Tuner {
                                 &want,
                                 Some(format!("{name}: {current} -> {want}")),
                             )
+                            && self.unchanged(index, &current)
                         {
                             self.changed.insert(name.clone(), entry);
                             self.persist();
@@ -1510,7 +1587,9 @@ impl Tuner {
         self.prune();
     }
 
+    /// Everything back now, what could not be put back before included.
     pub fn restore_all(&mut self) {
+        self.retries.clear();
         for index in 0..self.knobs.len() {
             self.restore(index);
         }
@@ -1540,7 +1619,12 @@ impl Tuner {
                 }
             }
         }
-        self.restore_all();
+        // what cannot be put back now waits until the other tool is done
+        for index in 0..self.knobs.len() {
+            if !self.retries.contains_key(&self.knobs[index].0) {
+                self.restore(index);
+            }
+        }
     }
 
     /// Is there anything left that `reclaim` would look at?
@@ -1568,7 +1652,8 @@ impl Tuner {
             let written_back = self
                 .handed_over
                 .get(&name)
-                .is_some_and(|entry| current.as_deref() == Some(entry.set.as_str()));
+                .zip(current.as_deref())
+                .is_some_and(|(entry, current)| self.shows(&name, current, &entry.set));
             if !written_back {
                 continue;
             }
@@ -1593,17 +1678,66 @@ impl Tuner {
     /// No game wants the setting any more: put it back and let its knob go.
     fn restore(&mut self, index: usize) {
         self.put_back(index);
+        // still to be put back: the knob keeps the way it was set
+        if self.changed.contains_key(&self.knobs[index].0) {
+            return;
+        }
         if self.wanted.remove(&self.knobs[index].0) {
             self.knobs[index].1.end();
         }
     }
 
+    /// Is the setting still what it was before a write that failed? Not when nobody can say, or
+    /// when what was asked for may still come about.
+    fn unchanged(&mut self, index: usize, before: &str) -> bool {
+        if !self.knobs[index].1.follows_drift() {
+            return true;
+        }
+        !self.timed_out && matches!(self.knobs[index].1.look(), Ok(Some(now)) if now == before)
+    }
+
+    /// Is `current` what the setting `name` shows for the value `written`?
+    fn shows(&self, name: &str, current: &str, written: &str) -> bool {
+        current == written
+            || self
+                .shown
+                .get(&(name.to_string(), written.to_string()))
+                .is_some_and(|shown| shown == current)
+    }
+
+    /// Say once that the state of a setting cannot be read.
+    fn say_unreadable(&mut self, name: &str, error: &str) {
+        if self.failed.insert((name.to_string(), String::new())) {
+            log::warn(format!(
+                "{name}: its state cannot be read, and is looked at again later: {error}"
+            ));
+        }
+    }
+
+    /// The setting stays remembered as changed, and is tried again after a while.
+    fn put_back_later(&mut self, name: String, entry: Changed) {
+        let retry = Retry::after(self.retries.get(&name));
+        self.changed.insert(name.clone(), entry);
+        self.retries.insert(name, retry);
+    }
+
     fn put_back(&mut self, index: usize) {
         let name = self.knobs[index].0.clone();
+        if self.retries.get(&name).is_some_and(|retry| !retry.is_due()) {
+            return;
+        }
         let Some(entry) = self.changed.remove(&name) else {
             return;
         };
-        let current = self.knobs[index].1.read();
+        let current = match self.knobs[index].1.look() {
+            Ok(current) => current,
+            Err(error) => {
+                self.say_unreadable(&name, &error);
+                self.put_back_later(name, entry);
+                return;
+            }
+        };
+        self.failed.remove(&(name.clone(), String::new()));
         if self.dry_run {
             if entry.saved != entry.set {
                 log::info(format!(
@@ -1613,22 +1747,23 @@ impl Tuner {
             }
         } else if current.as_deref() == Some(entry.saved.as_str()) {
             // already back
-        } else if current.as_deref() != Some(entry.set.as_str()) {
+        } else if !current
+            .as_deref()
+            .is_some_and(|current| self.shows(&name, current, &entry.set))
+        {
             // Someone else changed it meanwhile; their choice wins over our old snapshot
             let now = current.unwrap_or_else(|| "?".to_string());
             log::info(format!(
                 "{name}: left at '{now}' (changed by someone else while a game was running)"
             ));
         } else {
-            self.write(
-                index,
-                &entry.saved,
-                Some(format!(
-                    "{name}: {} -> {} (restored)",
-                    entry.set, entry.saved
-                )),
-            );
+            let message = format!("{name}: {} -> {} (restored)", entry.set, entry.saved);
+            if !self.write(index, &entry.saved, Some(message)) {
+                self.put_back_later(name, entry);
+                return;
+            }
         }
+        self.retries.remove(&name);
         self.persist();
     }
 
@@ -1643,13 +1778,21 @@ impl Tuner {
         let key = (name.clone(), value.to_string());
         match self.knobs[index].1.write(value) {
             Ok(()) => {
+                self.timed_out = false;
                 self.failed.remove(&key);
                 if let Some(message) = message {
                     log::info(message);
                 }
+                if self.knobs[index].1.rewords() {
+                    match self.knobs[index].1.read() {
+                        Some(shown) if shown != value => self.shown.insert(key, shown),
+                        _ => self.shown.remove(&key),
+                    };
+                }
                 true
             }
             Err(error) => {
+                self.timed_out = error.kind() == io::ErrorKind::TimedOut;
                 // Say it once, not on every scan
                 if self.failed.insert(key) {
                     log::warn(format!("{name}: cannot set '{value}': {error}"));
@@ -1693,6 +1836,47 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    /// A switch of a kernel module: takes `1` and `0`, shows `Y` and `N`.
+    struct Switch(std::rc::Rc<std::cell::RefCell<(String, usize)>>);
+
+    impl Knob for Switch {
+        fn read(&mut self) -> Option<String> {
+            Some(self.0.borrow().0.clone())
+        }
+
+        fn write(&mut self, value: &str) -> io::Result<()> {
+            let mut now = self.0.borrow_mut();
+            let shown = if matches!(value, "1" | "Y") { "Y" } else { "N" };
+            *now = (shown.to_string(), now.1 + 1);
+            Ok(())
+        }
+
+        fn rewords(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_value_the_kernel_shows_in_other_words_is_written_once_and_goes_back() {
+        let switch = std::rc::Rc::new(std::cell::RefCell::new(("N".to_string(), 0)));
+        let knobs: Vec<(String, Box<dyn Knob>)> =
+            vec![("switch".to_string(), Box::new(Switch(switch.clone())))];
+        let mut tuner = Tuner::new(knobs, None, false);
+        for _ in 0..3 {
+            tuner.apply(&wanted(&[("switch", "1")]));
+        }
+        assert_eq!(*switch.borrow(), ("Y".to_string(), 1));
+        tuner.apply(&BTreeMap::new());
+        assert_eq!(switch.borrow().0, "N");
+        // GameMode takes GameCore's value for the original and writes it back
+        tuner.apply(&wanted(&[("switch", "1")]));
+        tuner.step_aside();
+        switch.borrow_mut().0 = "Y".to_string();
+        tuner.reclaim();
+        tuner.apply(&BTreeMap::new());
+        assert_eq!(switch.borrow().0, "N");
     }
 
     fn file_tuner(dir: &TempDir, state: bool) -> Tuner {

@@ -252,6 +252,8 @@ impl Source {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 session.client = None;
+                // a daemon started anew counts its revisions from 1 again
+                session.effective = None;
                 match error {
                     CallError::NotRunning => self.fetch_command_line(),
                     CallError::Timeout => self.without_daemon(Daemon::NoAnswer {

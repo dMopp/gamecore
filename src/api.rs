@@ -27,6 +27,8 @@ const FRESH: Duration = Duration::from_secs(1);
 /// `regex.test`: longest pattern, and how long matching may take.
 const MAX_PATTERN: usize = 4096;
 const MATCH_TIME: Duration = Duration::from_millis(100);
+/// `regex.test`: how much of a command line is looked at.
+const MAX_TESTED: usize = 32 * 1024;
 /// A command line in an answer is cut after this many characters.
 const SHOWN_CMDLINE: usize = 1024;
 /// `processes.list` stops adding processes when the answer has about this many bytes.
@@ -982,7 +984,7 @@ impl Service {
             let name = scanner::process_name(&proc.argv);
             let cmdline = match target {
                 Target::Name => String::new(),
-                Target::Cmdline => proc.argv.join(" "),
+                Target::Cmdline => start_of(proc.argv.join(" ")),
             };
             if rule.matches(&name, &cmdline) {
                 total += 1;
@@ -999,6 +1001,17 @@ impl Service {
             "age_ms": age,
         }))
     }
+}
+
+/// As much of a command line as `regex.test` looks at: matching one process cannot be
+/// interrupted, and a command line may be megabytes long.
+fn start_of(mut cmdline: String) -> String {
+    let mut end = cmdline.len().min(MAX_TESTED);
+    while !cmdline.is_char_boundary(end) {
+        end -= 1;
+    }
+    cmdline.truncate(end);
+    cmdline
 }
 
 /// Turns processes into their JSON form under the configuration in effect.
@@ -1274,6 +1287,7 @@ impl Service {
         }
         let mut state = config.state.clone();
         let (reference, created) = put(&mut state, entry, replaces.as_ref())?;
+        let state = config.with_set_aside(state);
         let overrides = reference.is_in(&config.declared);
         let next = config.with_state(state.clone());
         let mut result = json!({
@@ -1345,6 +1359,7 @@ impl Service {
         }
         let mut state = config.state.clone();
         remove(&mut state, &reference);
+        let state = config.with_set_aside(state);
         self.adopt(
             cx,
             peer,
@@ -1441,7 +1456,7 @@ impl Service {
         let Some(text) = text else {
             return error(ErrorKind::InvalidParams, "'text' is missing");
         };
-        let document = crate::config::Document::parse(&text)
+        let document = crate::config::Document::parse_import(&text)
             .map_err(|reason| RpcError::new(ErrorKind::InvalidProfile, reason))?;
         let imported = document.profiles;
         imported
@@ -1474,7 +1489,7 @@ impl Service {
                 .collect();
             imported
         } else {
-            let mut state = before.clone();
+            let mut state = cx.daemon.config().with_set_aside(before.clone());
             if let Some(layer) = imported.general {
                 put(&mut state, Entry::General(layer), None)?;
             }
@@ -3641,6 +3656,76 @@ mod tests {
         let one = json!({"kind": "game", "key": "wow.exe",
             "sysfs": {"/sys/class/block/sda/queue/scheduler": "kyber"}});
         f.ok(&admin, "profiles.set", json!({"profile": one}));
+    }
+
+    #[test]
+    fn a_free_setting_not_offered_for_a_while_stays_in_the_file() {
+        let mut f = Fixture::new(FREE);
+        let admin = f.admin.clone();
+        let config = f.dir.path().join("config.toml");
+        let wow = json!({"kind": "game", "key": "wow.exe",
+            "sysctl": {"vm.compaction_proactiveness": "0"}});
+        let reload = |f: &mut Fixture, text: &str| {
+            fs::write(&config, text).unwrap();
+            let loaded = f.store.load().unwrap();
+            f.daemon.set_config(loaded);
+        };
+        let chosen = |f: &Fixture| f.daemon.config().state.games["wow.exe"].layer.free.len();
+        f.ok(&admin, "profiles.set", json!({"profile": wow}));
+        assert_eq!(chosen(&f), 1);
+        reload(&mut f, "");
+        assert_eq!(chosen(&f), 0, "not in use");
+        // another profile, this one, and one that comes and goes: each writes the file
+        for profile in [
+            json!({"kind": "game", "key": "other.exe"}),
+            json!({"kind": "game", "key": "wow.exe", "name": "WoW"}),
+        ] {
+            f.ok(&admin, "profiles.set", json!({"profile": profile}));
+            assert!(f.file().contains("compaction_proactiveness"));
+        }
+        let text = json!({"text": "[games.third]"});
+        f.ok(&admin, "profiles.import", text);
+        let third = json!({"profile": {"kind": "game", "key": "third"}});
+        f.ok(&admin, "profiles.delete", third);
+        assert_eq!(chosen(&f), 0, "still not in use");
+        reload(&mut f, FREE);
+        assert_eq!(chosen(&f), 1);
+        // what is replaced or deleted is gone for good
+        reload(&mut f, "");
+        let text = json!({"text": "[games.\"wow.exe\"]", "mode": "replace"});
+        f.ok(&admin, "profiles.import", text);
+        assert!(!f.file().contains("compaction_proactiveness"));
+    }
+
+    #[test]
+    fn an_import_that_would_hold_up_the_daemon_is_refused() {
+        let mut f = Fixture::new(DECLARED);
+        let user = f.user.clone();
+        let rules = |count: usize, pattern: &str| -> String {
+            (0..count)
+                .map(|n| format!("[[regex]]\nname = \"r{n}\"\npattern = '{pattern}'\n"))
+                .collect()
+        };
+        let began = Instant::now();
+        for text in [rules(1000, r"\w{9}"), rules(500, r"\w{35}\w{35}")] {
+            let params = json!({"text": text, "dry_run": true});
+            let error = f.call(&user, "profiles.import", params).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidProfile, "{}", error.message);
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
+        let params = json!({"text": rules(200, "^a$"), "dry_run": true});
+        f.ok(&user, "profiles.import", params);
+    }
+
+    #[test]
+    fn a_test_of_a_pattern_looks_at_the_start_of_a_command_line() {
+        assert_eq!(start_of("abc".to_string()), "abc");
+        let long = "ä".repeat(MAX_TESTED);
+        assert_eq!(start_of(format!("a{long}")).len(), MAX_TESTED - 1);
     }
 
     #[test]

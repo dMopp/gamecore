@@ -9,7 +9,7 @@
 # CHANGELOG section of this version (packaging/ci/changelog.sh notes). Without a section
 # "## [VERSION] - DATE" the run stops before anything is built. If the tag has no release yet,
 # a draft is made with that text; a draft that exists gets the text again; a published release
-# is left as it is. Publishing the draft is done by hand.
+# is left as it is, its files too. Publishing the draft is done by hand.
 #
 # Besides, the job `cachix` builds the Nix packages from the same tarball and pushes them to
 # the Cachix cache, so that a NixOS system that takes GameCore's packages downloads them
@@ -96,7 +96,7 @@ jobs:
           name: source
           path: dist
       - if: steps.token.outputs.push == 'true'
-        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       - if: steps.token.outputs.push == 'true'
         # pushes what the job builds, at its end
         uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
@@ -232,6 +232,8 @@ jobs:
           elif [ "$draft" = true ]; then
             gh release edit "$GITHUB_REF_NAME" --notes-file "$notes"
           else
-            echo "::notice::the release $GITHUB_REF_NAME is published already; its text is left as it is"
+            # its files may be downloaded, and their checksums written down, already
+            echo "::notice::the release $GITHUB_REF_NAME is published already; its text and files are left as they are"
+            exit 0
           fi
           gh release upload "$GITHUB_REF_NAME" --clobber -- *

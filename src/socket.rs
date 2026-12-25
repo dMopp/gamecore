@@ -25,7 +25,7 @@ const MAX_CONNECTIONS: usize = 64;
 /// Per user other than root, so that one user cannot take every place.
 const MAX_PER_USER: usize = 16;
 /// A connection that neither asks nor listens.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Answers and events a client has not collected.
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 /// Time for requests per `WINDOW`, all clients together.
@@ -466,14 +466,22 @@ impl Server {
         }];
         fds.extend(self.connections.iter().map(|connection| {
             let mut events = 0;
-            if may_work && !connection.has_line() && !connection.ended {
+            let closing = connection.close_by.is_some();
+            if may_work && !closing && !connection.has_line() && !connection.ended {
                 events |= libc::POLLIN;
             }
             if !connection.output.is_empty() {
                 events |= libc::POLLOUT;
             }
+            // A hang-up is reported whatever is asked for, over and over. Nothing can be done
+            // about it before there is time for requests again: poll passes over fd -1.
+            let fd = if events == 0 && !closing {
+                -1
+            } else {
+                connection.stream.as_raw_fd()
+            };
             libc::pollfd {
-                fd: connection.stream.as_raw_fd(),
+                fd,
                 events,
                 revents: 0,
             }
@@ -1125,6 +1133,62 @@ mod tests {
         // the socket file goes with the server
         drop(server);
         assert!(!path.exists());
+    }
+
+    /// Rounds of `serve` in `time`; each waits up to 20 ms where there is nothing to do.
+    fn rounds(server: &mut Server, handle: &mut Handler, time: Duration) -> usize {
+        let end = Instant::now() + time;
+        let mut rounds = 0;
+        while Instant::now() < end {
+            server.serve(Duration::from_millis(20), &[], handle);
+            rounds += 1;
+        }
+        rounds
+    }
+
+    #[test]
+    fn a_connection_that_waits_to_be_closed_is_waited_for_without_a_busy_loop() {
+        let dir = TempDir::new("socket");
+        let (mut server, path) = server(&dir);
+        let mut client = connect(&path);
+        // more than the socket holds, and the client does not read
+        let mut big = |_: &Peer, _: &str, _: Map<String, Value>| Ok(json!("x".repeat(1 << 21)));
+        client
+            .write_all(b"{\"id\":1,\"method\":\"big\"}\n")
+            .unwrap();
+        pump(&mut server, &mut big, Duration::from_millis(30));
+        client
+            .set_write_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        // a line that is too long, and more after it that is never read
+        let junk = vec![b'x'; 64 * 1024];
+        for _ in 0..64 {
+            let _ = client.write(&junk);
+            server.serve(Duration::from_millis(1), &[], &mut big);
+        }
+        assert!(server.connections[0].close_by.is_some());
+        let rounds = rounds(&mut server, &mut big, Duration::from_millis(200));
+        assert!(rounds < 50, "{rounds} rounds");
+    }
+
+    #[test]
+    fn a_client_that_hung_up_waits_for_its_turn_without_a_busy_loop() {
+        let dir = TempDir::new("socket");
+        let (mut server, path) = server(&dir);
+        let mut client = connect(&path);
+        client
+            .write_all(b"{\"id\":1,\"method\":\"echo\"}\n{\"id\":2,\"method\":\"echo\"}\n")
+            .unwrap();
+        server.serve(Duration::from_millis(20), &[], &mut echo);
+        server.serve(Duration::from_millis(20), &[], &mut echo);
+        assert!(server.connections[0].has_line());
+        drop(client);
+        // the time for requests is used up
+        server.window = Instant::now();
+        server.spent = BUDGET;
+        let rounds = rounds(&mut server, &mut echo, Duration::from_millis(200));
+        assert!(rounds < 50, "{rounds} rounds");
+        assert_eq!(server.connections(), 1);
     }
 
     #[test]

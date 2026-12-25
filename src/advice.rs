@@ -909,9 +909,28 @@ fn has_already(effective: &serde_json::Value, settings: &serde_json::Value) -> b
         .all(|(key, value)| match value {
             serde_json::Value::Object(table) => table
                 .iter()
-                .all(|(name, value)| effective[key][name] == *value),
+                // a free setting the profile keeps is left out of the effective profile
+                .all(|(name, value)| match &effective[key][name] {
+                    serde_json::Value::Null => value == "keep",
+                    has => has == value,
+                }),
             other => effective[key] == *other,
         })
+}
+
+/// Add `settings` to `all`, tables included; what is there already stays.
+#[cfg(feature = "measure")]
+fn add_settings(all: &mut serde_json::Value, settings: &serde_json::Value) {
+    if let (Some(all), Some(settings)) = (all.as_object_mut(), settings.as_object()) {
+        for (key, value) in settings {
+            match all.get_mut(key) {
+                Some(there) => add_settings(there, value),
+                None => {
+                    all.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
 }
 
 #[cfg(feature = "measure")]
@@ -926,7 +945,8 @@ fn measured(user: &User, distribution: &Distribution) -> Check {
     }
     let mut better = Vec::new();
     let mut said = Vec::new();
-    let mut copy = Vec::new();
+    // per game what to copy, so that each table and key is there once; the newest result first
+    let mut winners: Vec<(&str, serde_json::Value)> = Vec::new();
     for record in latest {
         let day = crate::day(record.when);
         let Some(side) = record.winner() else {
@@ -952,15 +972,22 @@ fn measured(user: &User, distribution: &Distribution) -> Check {
             }
             _ => {
                 better.push(line);
-                if distribution.family != Family::Nixos {
-                    copy.push(format!("[games.\"{}\"]", record.game));
+                match winners.iter_mut().find(|(game, _)| *game == record.game) {
+                    Some((_, all)) => add_settings(all, &winner.settings),
+                    None => winners.push((&record.game, winner.settings.clone())),
                 }
-                copy.extend(profile_lines(&record.game, &winner.settings, distribution));
             }
         }
     }
     if better.is_empty() {
         return Check::fine(said.join("; "));
+    }
+    let mut copy = Vec::new();
+    for (game, settings) in &winners {
+        if distribution.family != Family::Nixos {
+            copy.push(format!("[games.\"{game}\"]"));
+        }
+        copy.extend(profile_lines(game, settings, distribution));
     }
     let text = match distribution.family {
         Family::Nixos => {
@@ -3173,6 +3200,67 @@ mod tests {
         assert_eq!(bazzite.name, "Bazzite");
         assert!(Distribution::parse("ID=fedora\nVARIANT_ID=kinoite").atomic);
         assert!(!Distribution::parse("ID=fedora\nVARIANT_ID=workstation").atomic);
+    }
+
+    #[cfg(feature = "measure")]
+    #[test]
+    fn several_measured_winners_make_one_table_per_game() {
+        use measure::{Side, Verdict};
+        let won = |game: &str, setting: &str, settings: serde_json::Value, when: u64| {
+            let mut record = measurement(game, Verdict::Better(Side::B));
+            record.setting = setting.to_string();
+            record.b.settings = settings;
+            record.when = when;
+            record
+        };
+        let user = User {
+            measurements: Ok(vec![
+                won(
+                    "wow.exe",
+                    "x3d_mode",
+                    serde_json::json!({"x3d_mode": "frequency"}),
+                    1,
+                ),
+                won("7", "x3d_mode", serde_json::json!({"x3d_mode": "cache"}), 2),
+                won(
+                    "wow.exe",
+                    "scx_mode",
+                    serde_json::json!({"scx_scheduler": "scx_lavd", "scx_mode": "gaming"}),
+                    3,
+                ),
+                won(
+                    "wow.exe",
+                    "scx_scheduler",
+                    serde_json::json!({"scx_scheduler": "scx_lavd", "scx_mode": "auto"}),
+                    4,
+                ),
+            ]),
+            ..player()
+        };
+        let arch = Distribution::parse("ID=arch");
+        let check = measured(&user, &arch);
+        let copy = check.remedy.unwrap().copy.unwrap();
+        assert_eq!(copy.matches("[games.\"wow.exe\"]").count(), 1, "{copy}");
+        let config = crate::config::Config::parse(&copy).unwrap();
+        let wow = &config.games["wow.exe"].layer;
+        assert_eq!(
+            wow.scx_mode,
+            Some(crate::profile::ScxMode::Auto),
+            "the newest counts"
+        );
+        assert_eq!(wow.x3d_mode, Some(crate::config::X3dMode::Frequency));
+        assert!(config.games.contains_key("7"));
+    }
+
+    #[cfg(feature = "measure")]
+    #[test]
+    fn a_free_setting_measured_best_when_kept_is_no_hint() {
+        let keep = serde_json::json!({"units": {"nix-daemon.service": "keep"}});
+        assert!(has_already(&serde_json::json!({"units": {}}), &keep));
+        assert!(has_already(&serde_json::json!({}), &keep));
+        let frozen = serde_json::json!({"units": {"nix-daemon.service": "frozen"}});
+        assert!(!has_already(&frozen, &keep));
+        assert!(!has_already(&serde_json::json!({}), &frozen));
     }
 
     #[cfg(feature = "measure")]

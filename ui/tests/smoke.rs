@@ -40,6 +40,8 @@ esac
 struct Session {
     dir: PathBuf,
     weston: Child,
+    /// A session bus of the test's own, for the window's actions; None: the window has none.
+    bus: Option<Child>,
     app: Child,
     lines: Receiver<(Instant, String)>,
 }
@@ -50,6 +52,10 @@ impl Drop for Session {
         let _ = self.app.wait();
         let _ = self.weston.kill();
         let _ = self.weston.wait();
+        if let Some(bus) = &mut self.bus {
+            let _ = bus.kill();
+            let _ = bus.wait();
+        }
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -63,9 +69,9 @@ fn on_path(program: &str) -> Option<PathBuf> {
 }
 
 impl Session {
-    fn start(weston: &Path) -> Session {
+    fn start(name: &str, weston: &Path, dbus_daemon: Option<&Path>) -> Session {
         // short, because a socket path has to fit into 107 bytes
-        let dir = PathBuf::from(format!("/tmp/gc-smoke-{}", std::process::id()));
+        let dir = PathBuf::from(format!("/tmp/gc-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         for sub in ["bin", "run", "xdg"] {
             fs::create_dir_all(dir.join(sub)).unwrap();
@@ -108,8 +114,32 @@ impl Session {
             dir.join("bin").display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let mut app = Command::new(env!("CARGO_BIN_EXE_gamecore-ui"))
-            .arg("--socket")
+        let bus = dbus_daemon.map(|program| {
+            // no folder of services: nothing of the desktop is started on it
+            let conf = dir.join("bus.conf");
+            fs::write(
+                &conf,
+                format!(
+                    "<busconfig><type>session</type><listen>unix:path={}</listen>\
+                     <policy context=\"default\"><allow send_destination=\"*\"/>\
+                     <allow receive_sender=\"*\"/>\
+                     <allow own=\"*\"/></policy></busconfig>",
+                    dir.join("bus").display()
+                ),
+            )
+            .unwrap();
+            let bus = Command::new(program)
+                .arg("--nofork")
+                .arg("--config-file")
+                .arg(&conf)
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("cannot start dbus-daemon");
+            wait_until("the session bus", || dir.join("bus").exists());
+            bus
+        });
+        let mut app = Command::new(env!("CARGO_BIN_EXE_gamecore-ui"));
+        app.arg("--socket")
             .arg(dir.join("run/gamecore.sock"))
             .arg("--config")
             .arg(dir.join("config.toml"))
@@ -129,9 +159,11 @@ impl Session {
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env_remove("DISPLAY")
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("cannot start gamecore-ui");
+            .stderr(Stdio::null());
+        if bus.is_some() {
+            app.env("DBUS_SESSION_BUS_ADDRESS", bus_address(&dir));
+        }
+        let mut app = app.spawn().expect("cannot start gamecore-ui");
         let (sender, lines) = mpsc::channel();
         let output = app.stdout.take().unwrap();
         thread::spawn(move || {
@@ -144,6 +176,7 @@ impl Session {
         Session {
             dir,
             weston,
+            bus,
             app,
             lines,
         }
@@ -175,9 +208,121 @@ impl Session {
         }
     }
 
+    /// What a click does, through the window's actions.
+    fn act(&self, action: &str, parameter: Option<&str>) {
+        let done = Command::new("gdbus")
+            .args(["call", "--session", "--dest", "io.github.dmopp.GameCore"])
+            .args(["--object-path", "/io/github/dmopp/GameCore/window/1"])
+            .args(["--method", "org.gtk.Actions.Activate", action])
+            .arg(parameter.map_or("[]".to_string(), |text| format!("[<'{text}'>]")))
+            .arg("{}")
+            .env("DBUS_SESSION_BUS_ADDRESS", bus_address(&self.dir))
+            .output()
+            .expect("cannot start gdbus");
+        assert!(
+            done.status.success(),
+            "{action}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    }
+
     fn file(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
+}
+
+fn bus_address(dir: &Path) -> String {
+    format!("unix:path={}", dir.join("bus").display())
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "never happened: {what}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// What the window sent the daemon to check last: the key of the profile and its scheduler.
+fn last_checked(daemon: &Mock) -> (String, String) {
+    let sent = daemon.calls("profiles.check").pop().unwrap_or_default();
+    let text = |name: &str| sent["profile"][name].as_str().unwrap_or("-").to_string();
+    (text("key"), text("scx_scheduler"))
+}
+
+#[test]
+fn what_is_not_saved_in_the_editor_beside_the_profiles_is_never_lost_unasked() {
+    let (Some(weston), Some(dbus_daemon), Some(_)) =
+        (on_path("weston"), on_path("dbus-daemon"), on_path("gdbus"))
+    else {
+        eprintln!("skipped: this test needs `weston`, `dbus-daemon` and `gdbus` on PATH.");
+        return;
+    };
+    let mut session = Session::start("editor", &weston, Some(&dbus_daemon));
+    let daemon = Mock::start(&session.file("run/gamecore.sock"));
+    let own = |key: &str| Profile {
+        kind: Kind::Game,
+        key: Some(key.to_string()),
+        source: Source::State,
+        ..Profile::default()
+    };
+    daemon.with(|state| {
+        state.scx = true;
+        state.custom = vec![own("10"), own("20")];
+        state.status = serde_json::from_str(IDLE).unwrap();
+        state.hardware = serde_json::from_str(HARDWARE).unwrap();
+    });
+    session.expect("both profiles", &["profiles=2", "editing=allowed"]);
+    let checked = |key: &str, scheduler: &str| {
+        wait_until(&format!("{key} checked with {scheduler}"), || {
+            last_checked(&daemon) == (key.to_string(), scheduler.to_string())
+        });
+    };
+
+    session.act("edit", Some("game:10"));
+    checked("10", "-");
+    session.act("editor-choose", Some("scheduler=none"));
+    checked("10", "none");
+
+    // the page is made anew: somebody else added a profile
+    daemon.with(|state| {
+        state.custom.push(own("30"));
+        state.revision += 1;
+        state.emit("config_changed", serde_json::json!({}));
+    });
+    session.expect("the third profile", &["profiles=3", "chosen=2"]);
+    thread::sleep(Duration::from_millis(600));
+
+    // another profile is chosen: the window asks first, and keeps the changes
+    session.act("edit", Some("game:20"));
+    session.act("editor-answer", Some("keep"));
+    session.act("editor-choose", Some("scheduler=keep"));
+    checked("10", "keep");
+
+    // saved: with the revision of before the other change it is refused once, then taken
+    session.act("editor-save", None);
+    wait_until("the first try", || daemon.calls("profiles.set").len() == 1);
+    wait_until("the second try", || {
+        session.act("editor-save", None);
+        daemon.with(|state| state.custom[0].scx_scheduler.as_deref() == Some("keep"))
+    });
+
+    // nothing is unsaved any more: another one opens unasked
+    session.expect("the page with the saved profile", &["profiles=3"]);
+    thread::sleep(Duration::from_millis(600));
+    session.act("edit", Some("game:20"));
+    checked("20", "-");
+
+    // and changes go when the user says so
+    session.act("editor-choose", Some("scheduler=none"));
+    checked("20", "none");
+    session.act("edit", Some("game:30"));
+    session.act("editor-answer", Some("discard"));
+    checked("30", "-");
+    assert!(daemon.with(|state| state.custom[1].scx_scheduler.is_none()));
 }
 
 #[test]
@@ -189,7 +334,7 @@ fn the_window_follows_the_daemon_through_every_state_and_never_hangs() {
         );
         return;
     };
-    let mut session = Session::start(&weston);
+    let mut session = Session::start("smoke", &weston, None);
 
     // --- a daemon without socket, asked through its command line ---------------------------
     session.expect(

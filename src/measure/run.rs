@@ -284,11 +284,15 @@ pub fn measure(args: &[String], default_socket: PathBuf) -> Result<ExitCode, Str
     }
     let game = pick_game(&status, plan.game.as_deref())?;
 
-    undo_left_behind(&out);
     // time to go back to the game before anything happens; Ctrl+C here changes nothing
-    if countdown(&out, plan.delay, &stop).is_err() {
-        out.say("\nInterrupted before it began: nothing was changed.");
-        return Ok(ExitCode::from(130));
+    let mut alive = Alive::default();
+    match countdown(&out, plan.delay, &stop, &mut || alive.keep(&mut session)) {
+        Ok(()) => {}
+        Err(Stop::Interrupted) => {
+            out.say("\nInterrupted before it began: nothing was changed.");
+            return Ok(ExitCode::from(130));
+        }
+        Err(Stop::Failed(why)) => return Err(why),
     }
     let mut logging = Logging::default();
     let result = run(&plan, &out, &mut session, &game, &stop, &mut logging);
@@ -403,7 +407,7 @@ impl Logging {
                     }
                 }
                 if let Some(record) = &self.record {
-                    super::reload::forget(record);
+                    super::reload::forget(record, &self.appended);
                 }
             }
             (None, Some(_)) if !self.reload.is_empty() => {
@@ -453,16 +457,50 @@ fn undo_left_behind(out: &Out) {
     let Some(record) = records_path().map(|path| path.with_file_name(AUTOSTART_RECORD)) else {
         return;
     };
-    for appended in super::reload::left_behind(&record) {
-        if appended.undo().unwrap_or(false) {
-            out.say(format!(
-                "Took out the line autostart_log=1 an earlier measurement that was stopped left \
-                 in {}.",
-                appended.file.display()
+    for said in take_out(&record) {
+        out.say(said);
+    }
+}
+
+/// Take out what `record` lists and forget it, except for a file that is there and cannot be
+/// changed now: the next measurement tries again. What there is to say about each file.
+fn take_out(record: &Path) -> Vec<String> {
+    let mut said = Vec::new();
+    let mut done = super::reload::left_behind(record);
+    for appended in done.clone() {
+        let file = appended.file.display();
+        let left = match appended.undo() {
+            Ok(true) => {
+                said.push(format!(
+                    "Took out the line autostart_log=1 an earlier measurement that was stopped \
+                     left in {file}."
+                ));
+                continue;
+            }
+            Ok(false) => "the file was changed since".to_string(),
+            Err(error) if appended.file.exists() => {
+                said.push(format!(
+                    "An earlier measurement that was stopped left the line autostart_log=1 in \
+                     {file}, and it could not be taken out ({error}): take it out, or MangoHud \
+                     logs every game. The next measurement tries again."
+                ));
+                done.retain(|other| *other != appended);
+                continue;
+            }
+            Err(error) => error,
+        };
+        // nothing to say when whoever changed the file took the line out, or the file is gone
+        let still_there = std::fs::read_to_string(&appended.file)
+            .is_ok_and(|text| text.lines().any(|line| line.trim() == appended.line.trim()));
+        if still_there {
+            said.push(format!(
+                "An earlier measurement that was stopped left the line autostart_log=1 in {file}, \
+                 and it could not be taken out ({left}): take it out, or MangoHud logs every game."
             ));
         }
     }
-    super::reload::forget(&record);
+    super::reload::forget(record, &done);
+    said
 }
 
 /// The record of the lines appended to MangoHud's settings, next to the results.
@@ -473,10 +511,43 @@ pub fn countdown_line(left: u64) -> String {
     format!("Starting in {left} s – switch to the game.")
 }
 
-/// Count `delay` seconds down, a line a second; Err when stopped meanwhile.
-fn countdown(out: &Out, delay: u64, stop: &AtomicBool) -> Result<(), Stop> {
+/// The daemon closes a connection nothing was asked on for five minutes, and drops its
+/// override: something is asked this often while there is nothing else to ask.
+const ALIVE: Duration = Duration::from_secs(60);
+
+struct Alive {
+    asked: Instant,
+}
+
+impl Default for Alive {
+    fn default() -> Alive {
+        Alive {
+            asked: Instant::now(),
+        }
+    }
+}
+
+impl Alive {
+    fn keep(&mut self, session: &mut Session) -> Result<(), Stop> {
+        if self.asked.elapsed() >= ALIVE {
+            session.call("hello", json!({}))?;
+            self.asked = Instant::now();
+        }
+        Ok(())
+    }
+}
+
+/// Count `delay` seconds down, a line a second, with a call of `alive` each; Err when stopped
+/// meanwhile.
+fn countdown(
+    out: &Out,
+    delay: u64,
+    stop: &AtomicBool,
+    alive: &mut dyn FnMut() -> Result<(), Stop>,
+) -> Result<(), Stop> {
     for left in (1..=delay).rev() {
         out.say(countdown_line(left));
+        alive()?;
         let second = Instant::now() + Duration::from_secs(1);
         while Instant::now() < second {
             if stop.load(Ordering::Relaxed) {
@@ -692,7 +763,10 @@ fn start_by_reload(out: &Out, logging: &mut Logging) {
         .map(|file| super::reload::Appended::plan(file))
         .collect();
     let started = planned.and_then(|planned| {
-        super::reload::keep(&record, &planned)?;
+        // beside what an earlier measurement left and could not be taken out yet
+        let mut all = super::reload::left_behind(&record);
+        all.extend(planned.iter().cloned());
+        super::reload::keep(&record, &all)?;
         for appended in &planned {
             appended.apply()?;
             logging.appended.push(appended.clone());
@@ -728,6 +802,7 @@ fn start_by_reload(out: &Out, logging: &mut Logging) {
 fn find_log(
     plan: &Plan,
     out: &Out,
+    session: &mut Session,
     game: &Game,
     stop: &AtomicBool,
     logging: &mut Logging,
@@ -832,7 +907,9 @@ fn find_log(
     }
     let deadline = Instant::now() + Duration::from_secs(plan.wait);
     let mut told = false;
+    let mut alive = Alive::default();
     loop {
+        alive.keep(session)?;
         if let Some(path) = current_log(&folders, SystemTime::now(), 5) {
             logging.log = Some(path.clone());
             return Ok(path);
@@ -950,7 +1027,10 @@ fn run(
     // A first, before anything else: whether the daemon takes it is the first thing to know.
     // It is to hold while the command waits for the log, too.
     switch(session, game, &plan.a, (ttl + plan.wait).min(3600), stop)?;
-    let path = find_log(plan, out, game, stop, logging)?;
+    // not before: a measurement the daemon refuses because another one runs would take out the
+    // line that one appended
+    undo_left_behind(out);
+    let path = find_log(plan, out, session, game, stop, logging)?;
     let mut log = Log {
         reader: LogReader::new(&path),
         frames: Vec::new(),
@@ -1235,18 +1315,89 @@ mod tests {
         assert_eq!(countdown_line(5), "Starting in 5 s – switch to the game.");
         let out = Out { json: true };
         let started = Instant::now();
-        assert!(countdown(&out, 0, &AtomicBool::new(false)).is_ok());
+        assert!(countdown(&out, 0, &AtomicBool::new(false), &mut || Ok(())).is_ok());
         assert!(started.elapsed() < Duration::from_millis(100));
         // stopped during it: at once, nothing more
         let started = Instant::now();
         assert!(matches!(
-            countdown(&out, 5, &AtomicBool::new(true)),
+            countdown(&out, 5, &AtomicBool::new(true), &mut || Ok(())),
             Err(Stop::Interrupted)
         ));
         assert!(started.elapsed() < Duration::from_millis(200));
         let started = Instant::now();
-        assert!(countdown(&out, 1, &AtomicBool::new(false)).is_ok());
+        let mut asked = 0;
+        let mut alive = || {
+            asked += 1;
+            Ok(())
+        };
+        assert!(countdown(&out, 1, &AtomicBool::new(false), &mut alive).is_ok());
         assert!(started.elapsed() >= Duration::from_secs(1));
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn a_connection_with_nothing_to_ask_is_kept_alive() {
+        use std::io::{BufRead, BufReader, Write};
+        assert!(ALIVE * 3 < crate::socket::IDLE_TIMEOUT);
+        let dir = crate::testutil::TempDir::new("alive");
+        let path = dir.path().join("sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let daemon = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut asked = Vec::new();
+            for line in BufReader::new(stream.try_clone().unwrap()).lines() {
+                let request: Json = serde_json::from_str(&line.unwrap()).unwrap();
+                asked.push(request["method"].as_str().unwrap().to_string());
+                let answer = json!({"jsonrpc": "2.0", "id": request["id"], "result": {}});
+                stream.write_all(format!("{answer}\n").as_bytes()).unwrap();
+            }
+            asked
+        });
+        let mut session = Session::connect(&path).unwrap();
+        let mut alive = Alive::default();
+        assert!(alive.keep(&mut session).is_ok());
+        alive.asked = Instant::now().checked_sub(ALIVE).unwrap();
+        assert!(alive.keep(&mut session).is_ok());
+        assert!(alive.keep(&mut session).is_ok());
+        drop(session);
+        assert_eq!(daemon.join().unwrap(), ["hello"]);
+    }
+
+    #[test]
+    fn a_line_left_in_a_file_that_was_changed_since_is_named() {
+        use super::super::reload::{keep, Appended};
+        let dir = crate::testutil::TempDir::new("left-behind");
+        let (conf, record) = (dir.path().join("MangoHud.conf"), dir.path().join("r.json"));
+        let leave = |after: &str| {
+            std::fs::write(&conf, "fps\n").unwrap();
+            let appended = Appended::plan(&conf).unwrap();
+            keep(&record, std::slice::from_ref(&appended)).unwrap();
+            appended.apply().unwrap();
+            let text = std::fs::read_to_string(&conf).unwrap();
+            std::fs::write(&conf, text + after).unwrap();
+        };
+        leave("");
+        assert!(take_out(&record)[0].starts_with("Took out"));
+        assert_eq!(std::fs::read_to_string(&conf).unwrap(), "fps\n");
+        leave("gpu_temp\n");
+        let said = take_out(&record);
+        assert!(said[0].contains("could not be taken out"), "{said:?}");
+        assert!(said[0].contains("MangoHud.conf"), "{said:?}");
+        assert!(!record.exists());
+        // a file that cannot be read (here: a folder in its place): named, and tried again
+        leave("");
+        let aside = dir.path().join("aside");
+        std::fs::rename(&conf, &aside).unwrap();
+        std::fs::create_dir(&conf).unwrap();
+        assert!(take_out(&record)[0].contains("tries again"));
+        std::fs::remove_dir(&conf).unwrap();
+        std::fs::rename(&aside, &conf).unwrap();
+        assert!(take_out(&record)[0].starts_with("Took out"));
+        assert!(!record.exists());
+        // somebody took it out themselves: nothing to say
+        leave("");
+        std::fs::write(&conf, "fps\ngpu_temp\n").unwrap();
+        assert!(take_out(&record).is_empty());
     }
 
     #[test]

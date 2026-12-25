@@ -10,6 +10,56 @@ change behaviour, the configuration format (`version` in the file) and the socke
 
 Pull requests add their entry here.
 
+## [0.2.4] - 2026-12-25
+
+### Fixed
+
+- **A paused unit is no longer forgotten when systemd does not play along.** A unit that could
+  not be thawed or started after the game was dropped from the list and stayed paused, even over
+  a restart of GameCore. It now stays remembered and is tried again, less and less often, and
+  when the daemon ends or starts. The same goes for a freeze that came about although the call
+  failed, and for a unit one game wants stopped and a later one frozen.
+- **A free setting the kernel shows in other words** (`Y` for a `1`) is written once instead of
+  at every scan, and goes back after the game.
+- **`cpu_weight`** is tried again as well when it cannot be put back.
+- **The stop command of a regex profile** also runs when the game ended while the service was
+  stopped, or when the configuration is reloaded during the grace period.
+- **No scan after scan while a game that is gone waits out its grace period.** When a process
+  ended before it could be watched, the daemon scanned without a pause and answered nobody.
+- **A second `gamecore run`** beside the service ends with a message. It used to put the
+  service's settings back and take over its socket. `--dry-run` works beside it as before.
+- **An import through the socket** takes at most 500 regex profiles, and no longer than half a
+  second to compile their patterns; any local user could hold up the daemon with a dry run.
+  `regex.test` looks at the first 32 KiB of a command line.
+- **A free setting the declarative file does not offer for a while** stays in the daemon's file
+  and is in use again once it is offered. Saving any profile used to delete it.
+- **`gamecore measure`** keeps its connection while it waits: with `--wait` or `--delay` of
+  five minutes and more the daemon had closed it, and the measurement failed. A second
+  measurement no longer stops the log of the one that runs, and a line `autostart_log=1` that
+  cannot be taken out of MangoHud's settings is named instead of forgotten.
+- **The tip about measured settings** lists each game and setting once, so that what it copies
+  is a valid configuration, and is content with a free setting measured best when kept.
+- **Unsaved changes in the profile editor** beside the profiles are kept when the page is made
+  anew - another program changed a profile, the daemon answered again -, and choosing another
+  profile asks before it discards them. The filter of the profiles stays as well, and a change
+  of the profiles no longer switches from another page to the Profiles page.
+- **The window after a restart of the daemon** no longer shows the merged profiles of before.
+- **Undoing the set-up of MangoHud** also warns of changes made by hand between two set-ups.
+- **The commands for Arch-based systems** download the packages before they install them: pacman
+  refuses an unsigned package from an address.
+- **`make install-daemon PREFIX=/usr/local`** works, and leaves a configuration that is there
+  already alone.
+- **No busy loop** while a connection waits to be closed or a client that hung up waits for its
+  turn.
+
+### Changed
+
+- **The window does not ask the daemon every two seconds while it cannot be seen** (minimised,
+  or on another workspace), where the desktop tells it so. It asks again as soon as it shows.
+- **The window is tested against the real daemon** on every push: `packaging/ci/test.sh` sets
+  `GAMECORE_BIN`, without which that test passed without looking.
+- libc 0.2.192.
+
 ## [0.2.3] - 2026-12-15
 
 A maintenance release; GameCore behaves as in 0.2.2. The configuration format (version 1) and
@@ -636,7 +686,8 @@ Ryzen 9 9950X3D; the README says what was tested where.
 - **NixOS module and flake** (`services.gamecore`), a plain unit file for other distributions
   (`data/gamecore.service`), and packages for Arch-, Fedora- and Debian-based systems.
 
-[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/dMopp/gamecore/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/dMopp/gamecore/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/dMopp/gamecore/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/dMopp/gamecore/compare/v0.2.0...v0.2.1

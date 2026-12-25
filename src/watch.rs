@@ -492,7 +492,11 @@ impl Exits {
                 Ok(fd) => {
                     self.fds.insert(pid, fd);
                 }
-                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => self.missed = true,
+                // asked for once: it stays among the wanted until the grace period is over
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+                    self.missed = true;
+                    self.ended.insert(pid);
+                }
                 // no pidfd here (a kernel before 5.3, or refused): the scans notice the end
                 Err(error) if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
                     crate::log::debug(|| {
@@ -870,6 +874,9 @@ mod tests {
         }
         assert!(exits.fds().is_empty());
         assert!(exits.take_missed());
+        assert!(!exits.take_missed());
+        // still one of the game's processes while the grace period runs: no scan after scan
+        exits.watch([pid]);
         assert!(!exits.take_missed());
     }
 

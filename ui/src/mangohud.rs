@@ -331,6 +331,9 @@ pub struct Record {
     /// is there).
     #[serde(default)]
     pub created_dir: bool,
+    /// Somebody else changed the file between two set-ups: `written` holds that change too.
+    #[serde(default)]
+    pub changed_between: bool,
 }
 
 /// MangoHud's configuration of this user as it is now.
@@ -465,6 +468,10 @@ pub fn set_up(places: &Places, expected: Option<&str>, changes: &[Change]) -> Re
     let say = |path: &Path, error: io::Error| format!("{}: {error}", path.display());
     let text = found.text();
     let new = apply(text, changes);
+    let changed = found
+        .record
+        .as_ref()
+        .is_some_and(|record| record.written != text);
     let created_dir = !places.dir.is_dir();
     fs::create_dir_all(&places.dir).map_err(|e| say(&places.dir, e))?;
     let file = places.file();
@@ -480,6 +487,7 @@ pub fn set_up(places: &Places, expected: Option<&str>, changes: &[Change]) -> Re
     };
     let record = match found.record {
         Some(mut record) if record.file == file => {
+            record.changed_between |= changed;
             record.written = new.clone();
             record
         }
@@ -502,6 +510,7 @@ pub fn set_up(places: &Places, expected: Option<&str>, changes: &[Change]) -> Re
                 written: new.clone(),
                 since: now(),
                 created_dir,
+                changed_between: false,
             }
         }
     };
@@ -542,7 +551,8 @@ pub fn undo_plan(places: &Places) -> Option<UndoPlan> {
     let found = find(places);
     let record = found.record?;
     Some(UndoPlan {
-        changed_since: found.text.as_deref() != Some(record.written.as_str()),
+        changed_since: record.changed_between
+            || found.text.as_deref() != Some(record.written.as_str()),
         file: record.file,
         restore: record.backup,
     })
@@ -775,6 +785,22 @@ control=mangohud-%p
         assert!(undo(&places).is_err(), "nothing left to undo");
         // the logs stay
         assert!(places.home.join(LOG_FOLDER).is_dir());
+    }
+
+    #[test]
+    fn a_change_by_hand_between_two_set_ups_is_named_before_undo() {
+        let (_dir, places) = dir("between");
+        set_up(&places, None, &changes("", &places.logs, false)).unwrap();
+        assert!(!undo_plan(&places).unwrap().changed_since);
+        let mine = format!("{}fps\n", find(&places).text());
+        fs::write(places.file(), &mine).unwrap();
+        let more = changes(&mine, &places.logs, true);
+        set_up(&places, Some(&mine), &more).unwrap();
+        assert!(undo_plan(&places).unwrap().changed_since);
+        // a third one, with nothing changed before it, does not forget that
+        let text = find(&places).text.unwrap();
+        set_up(&places, Some(&text), &[]).unwrap();
+        assert!(undo_plan(&places).unwrap().changed_since);
     }
 
     #[test]

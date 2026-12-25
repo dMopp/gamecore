@@ -27,6 +27,9 @@ struct ActiveGame {
     profile: Profile,
     /// Which profiles the game's profile was put together from.
     why: Why,
+    /// The regex profile that won for the game's process, by name: once the process is gone
+    /// nothing else tells.
+    regex: Option<String>,
     label: String,
     pids: Vec<u32>,
     /// When each of `pids` started (`scanner::start_time`), as far as it could be read.
@@ -55,6 +58,9 @@ struct SavedGame {
     /// one that was given the same pid meanwhile.
     #[serde(default)]
     starts: BTreeMap<u32, u64>,
+    /// `ActiveGame::regex`; missing in the file of an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    regex: Option<String>,
     since: u64,
     env: BTreeMap<String, String>,
 }
@@ -907,10 +913,13 @@ impl Daemon {
         self.steam_ids = config.steam_ids();
         self.tuner.set_free(config.free_names());
         self.config = config;
-        let resolved: Vec<Resolved> = self
+        let resolved: Vec<(Resolved, Option<String>)> = self
             .active
             .iter()
-            .map(|(key, game)| self.config.resolve(key, self.regex_for(key, &game.pids)))
+            .map(|(key, game)| {
+                let regex = self.regex_for(key, &game.pids, game.regex.as_deref());
+                (self.config.resolve(key, regex), self.regex_name(regex))
+            })
             .collect();
         let mut changed = Vec::new();
         // the scheduler of the games as it was; the next scan brings it to the new profiles
@@ -925,9 +934,11 @@ impl Daemon {
                 .map(|changed| changed.set.clone()),
             ananicy: self.ananicy.as_ref(),
         };
-        for ((key, game), Resolved { profile, why }) in self.active.iter_mut().zip(resolved) {
+        for ((key, game), (resolved, regex)) in self.active.iter_mut().zip(resolved) {
+            let Resolved { profile, why } = resolved;
             let held = held_back(&profile, &sched);
             game.why = why;
+            game.regex = regex;
             if profile != game.profile {
                 game.label = label(&profile, game.uid);
                 if !profile.ignore {
@@ -971,9 +982,8 @@ impl Daemon {
             match serde_json::from_str::<Vec<SavedGame>>(&text) {
                 Ok(saved) => {
                     for game in saved {
-                        let Resolved { profile, why } = self
-                            .config
-                            .resolve(&game.key, self.regex_for(&game.key, &game.pids));
+                        let regex = self.regex_for(&game.key, &game.pids, game.regex.as_deref());
+                        let Resolved { profile, why } = self.config.resolve(&game.key, regex);
                         let label = label(&profile, game.uid);
                         log::info(format!(
                             "taking over from the previous run, no start command: {label}"
@@ -981,6 +991,7 @@ impl Daemon {
                         let taken = ActiveGame {
                             profile,
                             why,
+                            regex: self.regex_name(regex),
                             label,
                             pids: game.pids,
                             starts: game.starts,
@@ -1008,10 +1019,18 @@ impl Daemon {
 
     /// The regex profile that applies to a running game under the current configuration: the
     /// one that wins for the first of its processes that still counts as this game. That is
-    /// what a scan decides for a game it sees for the first time.
-    fn regex_for(&self, key: &str, pids: &[u32]) -> Option<usize> {
-        pids.iter()
+    /// what a scan decides for a game it sees for the first time. With none of its processes
+    /// left it is the one that applied before (`known`), if there still is one of that name.
+    fn regex_for(&self, key: &str, pids: &[u32], known: Option<&str>) -> Option<usize> {
+        let procs: Vec<_> = pids
+            .iter()
             .filter_map(|pid| scanner::read_proc(&self.proc_root, *pid, self.config.min_uid))
+            .collect();
+        if procs.is_empty() {
+            return self.config.regex.index_of(known?);
+        }
+        procs
+            .into_iter()
             .filter_map(|proc| {
                 scanner::classify(
                     &proc,
@@ -1023,6 +1042,10 @@ impl Daemon {
             })
             .find(|hit| hit.key == key && !hit.ignored)
             .and_then(|hit| hit.regex)
+    }
+
+    fn regex_name(&self, index: Option<usize>) -> Option<String> {
+        Some(self.config.regex.get(index?)?.name.clone())
     }
 
     /// One scan of /proc and everything that follows from it; then the processes of the
@@ -1144,14 +1167,12 @@ impl Daemon {
                 } else {
                     seen::By::Regex
                 },
-                regex: detected
-                    .regex
-                    .and_then(|index| self.config.regex.get(index))
-                    .map(|rule| rule.name.clone()),
+                regex: self.regex_name(detected.regex),
                 uid: detected.uid,
                 at: 0,
             };
             let game = ActiveGame {
+                regex: self.regex_name(detected.regex),
                 label: label_with(&profile, title.as_deref()),
                 pids: detected.pids.clone(),
                 starts: detected
@@ -1277,7 +1298,7 @@ impl Daemon {
         if self.watch_gamemode(gamemoded, wants_any, now) {
             self.tuner.step_aside();
             self.tasks.restore_all();
-            self.weights.restore_all();
+            self.weights.step_aside();
         } else {
             if self.tuner.has_handed_over() {
                 let settling = self
@@ -1451,6 +1472,7 @@ impl Daemon {
                     uid: game.uid,
                     pids: game.pids.clone(),
                     starts: game.starts.clone(),
+                    regex: game.regex.clone(),
                     since: game.since,
                     env: game.env.clone(),
                 })
@@ -4644,6 +4666,35 @@ mod tests {
         end_proc(&f.proc(), 502);
         f.tick_at(6);
         wait_for_text(&out, "start\nstop\n");
+    }
+
+    #[test]
+    fn the_stop_command_of_a_regex_profile_runs_for_a_game_that_is_gone_already() {
+        for reload in [false, true] {
+            let dir = TempDir::new("regex-stop");
+            let out = dir.path().join("stopped");
+            let config = format!(
+                "poll_interval = 1\ngrace = 5\nmin_uid = 0\n[[regex]]\nname = \"wine\"\n\
+                 pattern = '\\.exe$'\nstop = \"echo stop > {}\"\n",
+                out.display()
+            );
+            let mut f = Fixture::new(&config);
+            fake_proc(&f.proc(), 502, &[r"C:\Hots\HeroesOfTheStorm_x64.exe"]);
+            f.tick_at(0);
+            if reload {
+                end_proc(&f.proc(), 502);
+                f.tick_at(1);
+                f.daemon.set_config(Config::parse(&config).unwrap());
+            } else {
+                f.daemon.shutdown();
+                end_proc(&f.proc(), 502);
+                f.daemon = start_daemon(f.dir.path(), &config, f.start + Duration::from_secs(1));
+            }
+            f.tick_at(2);
+            f.tick_at(8);
+            assert!(f.daemon.active_keys().is_empty());
+            wait_for_text(&out, "stop\n");
+        }
     }
 
     #[test]

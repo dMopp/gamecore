@@ -812,3 +812,39 @@ fn the_priorities_and_cores_of_a_running_game_are_kept_only_where_the_daemon_kno
         assert!(saved.created || !saved.overrides);
     }
 }
+
+#[test]
+fn a_daemon_started_anew_is_asked_again_for_what_a_game_gets() {
+    use gamecore_ui::backend::{Session, Source as Backend};
+    use gamecore_ui::config::X3dMode;
+    let dir = std::env::temp_dir().join(format!("gc-anew-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = Backend {
+        socket: dir.join("sock"),
+        program: "/nonexistent/gamecore".into(),
+        config_path: dir.join("config.toml"),
+        runtime_dir: dir.clone(),
+        timeout: Duration::from_secs(5),
+    };
+    // both count their revisions from 1
+    let start = |mode| {
+        let daemon = Mock::start(&source.socket);
+        daemon.with(|state| {
+            state.custom = vec![Profile {
+                x3d_mode: Some(mode),
+                ..game("10")
+            }];
+        });
+        daemon
+    };
+    let mut session = Session::default();
+    let mode = |session: &mut Session| source.fetch(session).effective["10"].profile.x3d_mode;
+    let first = start(X3dMode::Cache);
+    let before = mode(&mut session);
+    drop(first);
+    let _ = source.fetch(&mut session);
+    let _second = start(X3dMode::Frequency);
+    let after = mode(&mut session);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_ne!(before, after);
+}

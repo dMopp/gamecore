@@ -123,6 +123,8 @@ and `ui/Cargo.toml` (and both `Cargo.lock`) and in the three package definitions
    anything.
 4. **NixOS:** `scripts/check-tarball-input.sh` checks that the tag's tarball will work as a
    flake input.
+5. **The VM tests pass** on what will be tagged: `nix flake check -L` runs them all
+   ([`nix/tests`](nix/tests/default.nix)). They need KVM; GitHub does not run them.
 
 The tag starts [the release workflow](.github/workflows/release.yml), which builds, installs
 and attaches the packages and puts the release text into a draft release. Read the draft, then

@@ -244,7 +244,7 @@ fn the_line_that_starts_the_log_is_taken_out_again_whatever_happens() {
         (before.ino(), before.mode(), before.modified().unwrap()),
         "the file as it was, its time too"
     );
-    forget(&record);
+    forget(&record, &left_behind(&record));
     assert!(left_behind(&record).is_empty());
 
     // changed by somebody meanwhile: left alone

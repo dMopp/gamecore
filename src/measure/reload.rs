@@ -315,9 +315,13 @@ pub fn left_behind(record: &Path) -> Vec<Appended> {
         .unwrap_or_default()
 }
 
-/// Forget the record.
-pub fn forget(record: &Path) {
-    let _ = fs::remove_file(record);
+/// Take `done` out of the record; what else is in it stays for the next measurement.
+pub fn forget(record: &Path, done: &[Appended]) {
+    let mut left = left_behind(record);
+    left.retain(|appended| !done.contains(appended));
+    if left.is_empty() || keep(record, &left).is_err() {
+        let _ = fs::remove_file(record);
+    }
 }
 
 /// The processes of a game that have MangoHud loaded (its library is mapped); all of them when

@@ -3,7 +3,7 @@
 # GTK4 and libadwaita, and a Rust of at least 1.92 - on Debian 13 from trixie-backports,
 # where the release itself has 1.85.
 #
-#   setup-debian.sh [test]     test: also clippy, rustfmt and weston for the UI smoke test
+#   setup-debian.sh [test]     test: also clippy, rustfmt, weston and a session bus for the UI smoke test
 set -eu
 export DEBIAN_FRONTEND=noninteractive
 . /etc/os-release
@@ -23,7 +23,7 @@ apt-get install -y --no-install-recommends $from cargo rustc
 if [ "${1:-}" = test ]; then
     # shellcheck disable=SC2086
     apt-get install -y --no-install-recommends $from rust-clippy rustfmt
-    apt-get install -y --no-install-recommends weston
+    apt-get install -y --no-install-recommends weston dbus-daemon libglib2.0-bin
 fi
 rustc --version
 cargo --version
