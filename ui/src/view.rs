@@ -173,6 +173,12 @@ pub struct Overview {
     pub advice: Option<usize>,
     /// The settings right now as the lines of a table: one line each, the rest in its details.
     pub table: Vec<SettingLine>,
+    /// How many logical CPUs the machine has, and its groups of them, as on the Hardware page.
+    pub cpus: usize,
+    pub cores: Vec<CoreGroup>,
+    pub favoured: Option<Favoured>,
+    /// Every game known, as (key, name): the stage shows some of them while none runs.
+    pub library: Vec<(String, String)>,
 }
 
 /// One setting as a line of the table "Settings right now".
@@ -195,6 +201,8 @@ pub struct SettingLine {
     pub changed: bool,
     /// No game runs, and the general profile has a value for the next one.
     pub upcoming: bool,
+    /// The value the next game gets from the general profile, where it differs from now.
+    pub next: Option<String>,
     /// The setting does nothing here: its line is shown dimmed.
     pub dimmed: bool,
     /// How each running game came to its value, one line each:
@@ -386,9 +394,14 @@ impl SettingLine {
         } else {
             by
         };
+        let next = planned
+            .filter(|planned| upcoming && !dimmed && *planned != now && *planned != "Leave alone")
+            .filter(|_| !unit || setting.current.as_deref() != Some("stopped"))
+            .map(str::to_string);
         SettingLine {
             group: Some(setting_group(name)),
             title: row.title.clone(),
+            next,
             now,
             normal,
             by,
@@ -423,6 +436,7 @@ fn game_line(game: &Game, name: &str, setting: &GameSetting) -> SettingLine {
         by_gamecore: setting.set.is_some(),
         changed: setting.set.is_some(),
         upcoming: false,
+        next: None,
         dimmed: row.dimmed,
         chain: Vec::new(),
         pill: row.pill.clone(),
@@ -505,6 +519,78 @@ pub struct HardwarePage {
     /// The CPUs by what sets them apart: the L3 cache they share, or the kind of core of a
     /// hybrid processor. Empty where there is nothing to tell apart.
     pub cores: Vec<CoreGroup>,
+    /// The CPUs games are steered to right now.
+    pub favoured: Option<Favoured>,
+}
+
+/// The CPUs games are steered to right now, and by what.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Favoured {
+    pub cpus: Vec<u32>,
+    /// One word for a group of them: "preferred", "pinned".
+    pub word: &'static str,
+    /// The end of "In the accent colour: the CPUs …".
+    pub why: String,
+}
+
+/// Which CPUs games are steered to: those a running game is pinned to or else, on a processor
+/// with a larger cache on part of its cores, those the X3D mode prefers. None where nothing
+/// is known to steer them.
+fn favoured(status: &Status, support: &Machine, cpus: usize) -> Option<Favoured> {
+    let mut pinned: Vec<u32> = Vec::new();
+    let mut names = Vec::new();
+    for game in &status.games {
+        if let Some(set) = game.settings.get("pin_cores").and_then(|s| s.set.as_ref()) {
+            pinned.extend(cpu_list(set));
+            names.push(game_name(game));
+        }
+    }
+    if !pinned.is_empty() {
+        pinned.sort_unstable();
+        pinned.dedup();
+        return Some(Favoured {
+            cpus: pinned,
+            word: "pinned",
+            why: format!("{} is pinned to", names.join(", ")),
+        });
+    }
+    let cache = cpu_list(support.cores.as_ref()?.get("cache")?);
+    let mode = status.settings.get("x3d_mode")?.current.as_deref()?;
+    let (cpus, why) = match mode {
+        "cache" => (cache, "the X3D mode prefers, those with the large cache"),
+        "frequency" => (
+            (0..cpus as u32)
+                .filter(|cpu| !cache.contains(cpu))
+                .collect(),
+            "the X3D mode prefers, those with the higher clock",
+        ),
+        _ => return None,
+    };
+    (!cpus.is_empty()).then(|| Favoured {
+        cpus,
+        word: "preferred",
+        why: why.to_string(),
+    })
+}
+
+/// A processor's name without what every name has: "AMD Ryzen 9 9950X3D".
+pub fn short_cpu_name(name: &str) -> String {
+    let name = name.replace("(R)", "").replace("(TM)", "");
+    let name = name.split(" @ ").next().unwrap_or_default();
+    let words: Vec<&str> = name
+        .split_whitespace()
+        .filter(|word| {
+            !matches!(*word, "Processor" | "CPU")
+                && !word.ends_with("-Core")
+                && !word.ends_with("-Cores")
+        })
+        .collect();
+    // "13th Gen Intel Core i7-13700K": the number says it already
+    let words = match words.as_slice() {
+        [_, "Gen", rest @ ..] => rest,
+        all => all,
+    };
+    words.join(" ")
 }
 
 /// CPUs that belong together: those of one L3 cache, or of one kind of core.
@@ -1271,7 +1357,7 @@ pub fn duration_text(seconds: u64) -> String {
     }
 }
 
-fn capitalized(text: &str) -> String {
+pub(crate) fn capitalized(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
@@ -1761,6 +1847,23 @@ pub fn pages(snapshot: &Snapshot, now: u64) -> Pages {
         .take(3)
         .map(|result| (result.title.clone(), result.summary.clone()))
         .collect();
+    // every game known, with a profile or without
+    let known = pages.profiles.table.iter();
+    let seen = pages.profiles.detected.iter();
+    let mut library: Vec<(String, String)> = known
+        .filter(|line| !line.ignored)
+        .map(|line| (line.matches.clone(), line.name.clone()))
+        .chain(seen.map(|line| (line.key.clone(), line.name.clone())))
+        .collect();
+    library.sort();
+    pages.overview.library = library;
+    // and the CPUs are drawn there as well
+    pages.overview.cpus = pages.hardware.cpus;
+    pages.overview.cores = pages.hardware.cores.clone();
+    if let Daemon::Running(status) = &snapshot.daemon {
+        pages.hardware.favoured = favoured(status, &machine(snapshot), pages.hardware.cpus);
+        pages.overview.favoured = pages.hardware.favoured.clone();
+    }
     pages
 }
 
@@ -1976,6 +2079,10 @@ fn overview(
 ) -> Overview {
     Overview {
         measurements: Vec::new(),
+        cpus: 0,
+        cores: Vec::new(),
+        favoured: None,
+        library: Vec::new(),
         problem: None,
         advice: None,
         template: list
@@ -2649,7 +2756,11 @@ fn hardware_page(hardware: &Result<Hardware, String>) -> HardwarePage {
     ));
     for (index, cache) in cpu.l3_caches.iter().enumerate() {
         processor.push(Row::new(
-            &format!("L3 cache {}", index + 1),
+            &if cpu.l3_caches.len() == 1 {
+                "L3 cache".to_string()
+            } else {
+                format!("L3 cache {}", index + 1)
+            },
             size_text(cache.size_kb),
             format!("CPUs {}", cache.cpus),
         ));
@@ -2784,6 +2895,7 @@ fn hardware_page(hardware: &Result<Hardware, String>) -> HardwarePage {
         None => Vec::new(),
     };
     HardwarePage {
+        favoured: None,
         error: None,
         processor,
         settings,
@@ -6424,6 +6536,99 @@ mod tests {
             line.chain,
             ["Oaken Tower \u{2192} its own profile: Stopped"]
         );
+    }
+
+    #[test]
+    fn the_map_of_the_cpus_shows_where_games_are_steered_to() {
+        let support = Machine {
+            cores: Some([("cache".to_string(), "0-1,4-5".to_string())].into()),
+            ..Machine::default()
+        };
+        let status = |mode: &str| Status {
+            settings: [(
+                "x3d_mode".to_string(),
+                SettingStatus {
+                    current: Some(mode.to_string()),
+                    ..SettingStatus::default()
+                },
+            )]
+            .into(),
+            ..Status::default()
+        };
+        let cache = favoured(&status("cache"), &support, 8).unwrap();
+        assert_eq!((cache.cpus, cache.word), (vec![0, 1, 4, 5], "preferred"));
+        let clock = favoured(&status("frequency"), &support, 8).unwrap();
+        assert_eq!(clock.cpus, [2, 3, 6, 7]);
+        // nothing known to steer games: no CPU is said to be better than another
+        assert_eq!(favoured(&status("cache"), &Machine::default(), 8), None);
+        assert_eq!(favoured(&Status::default(), &support, 8), None);
+
+        // a game pinned to some CPUs has the last word
+        let mut pinned = status("cache");
+        pinned.games = vec![Game {
+            settings: [(
+                "pin_cores".to_string(),
+                GameSetting {
+                    set: Some("2-3".to_string()),
+                    ..GameSetting::default()
+                },
+            )]
+            .into(),
+            ..Game::default()
+        }];
+        let pinned = favoured(&pinned, &support, 8).unwrap();
+        assert_eq!((pinned.cpus, pinned.word), (vec![2, 3], "pinned"));
+    }
+
+    #[test]
+    fn a_processor_is_called_by_its_short_name() {
+        for (long, short) in [
+            (
+                "13th Gen Intel(R) Core(TM) i7-13700K",
+                "Intel Core i7-13700K",
+            ),
+            (
+                "AMD Ryzen Threadripper 7980X 64-Cores",
+                "AMD Ryzen Threadripper 7980X",
+            ),
+            (
+                "AMD Ryzen 9 9950X3D 16-Core Processor",
+                "AMD Ryzen 9 9950X3D",
+            ),
+            (
+                "Intel(R) Core(TM) i5-8350U CPU @ 1.70GHz",
+                "Intel Core i5-8350U",
+            ),
+        ] {
+            assert_eq!(short_cpu_name(long), short);
+        }
+    }
+
+    #[test]
+    fn the_overview_says_what_the_next_game_gets() {
+        let line = |current: &str, planned: &str| {
+            SettingLine::from_row(
+                "x3d_mode",
+                &SettingStatus {
+                    current: Some(current.to_string()),
+                    ..SettingStatus::default()
+                },
+                &Row {
+                    title: "X3D mode".to_string(),
+                    value: capitalized(current),
+                    ..Row::default()
+                },
+                &[],
+                Some(planned),
+            )
+        };
+        assert_eq!(line("frequency", "Cache").next.as_deref(), Some("Cache"));
+        assert_eq!(
+            line("cache", "Cache").next,
+            None,
+            "it has that value already"
+        );
+        assert_eq!(line("frequency", "Leave alone").next, None);
     }
 
     #[test]

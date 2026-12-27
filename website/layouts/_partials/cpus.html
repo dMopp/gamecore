@@ -1,0 +1,18 @@
+{{- /* The CPUs of the window's overview as a picture: two groups of slanted bars, one of them
+       preferred. Decoration, so it is hidden from screen readers. Attributes only, no style:
+       the Content-Security-Policy allows none. */ -}}
+{{- $groups := slice
+  (slice 62 88 71 94 80 57 90 66)
+  (slice 14 22 9 30 17 12 24 10) }}
+<svg class="cpus" viewBox="0 0 900 400" preserveAspectRatio="xMinYMax slice" aria-hidden="true" focusable="false">
+  <g transform="translate(100 0) skewX(-14)">
+    {{- range $g, $loads := $groups }}
+    {{- range $i, $load := $loads }}
+    {{- $x := add (mul $g 420) (mul $i 49) }}
+    {{- $h := mul $load 4 }}
+    <rect class="cpu-track" x="{{ $x }}" y="0" width="37" height="400"/>
+    <rect class="cpu-load{{ if eq $g 0 }} preferred{{ end }}" x="{{ $x }}" y="{{ sub 400 $h }}" width="37" height="{{ $h }}"/>
+    {{- end }}
+    {{- end }}
+  </g>
+</svg>

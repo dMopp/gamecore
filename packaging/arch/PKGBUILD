@@ -10,7 +10,7 @@ pkgbase=gamecore
 pkgname=(gamecore gamecore-ui)
 # A pkgver must not contain a hyphen, and vercmp sorts 0.1.0alpha.1 before 0.1.0
 # (0.1.0_alpha.1 and 0.1.0.alpha.1 would sort after it).
-_pkgver=0.2.4
+_pkgver=0.3.0
 pkgver=${_pkgver//-/}
 pkgrel=1
 pkgdesc='Per-game system tuning for Linux'
@@ -18,7 +18,7 @@ arch=(x86_64)
 url='https://dmopp.github.io/gamecore/'
 # the source: the tag's tarball from the repository (url is the homepage)
 _repo='https://github.com/dMopp/gamecore'
-license=(MIT)
+license=(MIT CC-BY-SA-4.0)  # CC-BY-SA-4.0: pictures of the documentation
 # make and pkgconf come with base-devel
 makedepends=(cargo gtk4 libadwaita)
 source=("$pkgbase-$_pkgver.tar.gz::$_repo/archive/refs/tags/v$_pkgver.tar.gz")

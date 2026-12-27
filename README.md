@@ -12,6 +12,8 @@ A small Linux daemon that notices when a game is running and tunes the system fo
 game – and puts everything back when the game ends. No launch options in Steam, no wrapper
 scripts: GameCore watches the running processes and applies a profile per game.
 
+[![The window: Veloren running, its name large on a slanted field beside a picture of the game, a tile for each setting GameCore changed – X3D mode Cache, power profile Performance, nice -5, the screen kept on, two units paused – with the value it replaced, and every CPU as a bar with its load](docs/images/overview.png)](docs/window.md)
+
 What a profile can do while its game runs:
 
 | Setting | Effect | Restored to |
@@ -98,7 +100,7 @@ binary cache for NixOS and what each package sets up are in
 
 ```nix
 inputs.gamecore = {
-  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.2.4.tar.gz";
+  url = "https://github.com/dMopp/gamecore/archive/refs/tags/v0.3.0.tar.gz";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 
@@ -113,25 +115,25 @@ services.gamecore = {
 **Arch-based** (CachyOS, Garuda, EndeavourOS):
 
 ```bash
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.2.4/gamecore-0.2.4-1-x86_64.pkg.tar.zst
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.2.4/gamecore-ui-0.2.4-1-x86_64.pkg.tar.zst
-sudo pacman -U ./gamecore-0.2.4-1-x86_64.pkg.tar.zst ./gamecore-ui-0.2.4-1-x86_64.pkg.tar.zst
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.3.0/gamecore-0.3.0-1-x86_64.pkg.tar.zst
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.3.0/gamecore-ui-0.3.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./gamecore-0.3.0-1-x86_64.pkg.tar.zst ./gamecore-ui-0.3.0-1-x86_64.pkg.tar.zst
 sudo systemctl enable --now gamecore
 ```
 
 **Fedora-based** (Fedora, Nobara; Bazzite: [layered](docs/installation.md#fedora-based-fedora-nobara-bazzite)):
 
 ```bash
-sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.2.4/gamecore-0.2.4-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.2.4/gamecore-ui-0.2.4-1.fc45.x86_64.rpm
+sudo dnf install https://github.com/dMopp/gamecore/releases/download/v0.3.0/gamecore-0.3.0-1.fc45.x86_64.rpm https://github.com/dMopp/gamecore/releases/download/v0.3.0/gamecore-ui-0.3.0-1.fc45.x86_64.rpm
 sudo systemctl enable --now gamecore
 ```
 
 **Debian-based** (Debian 13, Ubuntu 24.04 or newer, PikaOS); the package starts the service:
 
 ```bash
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.2.4/gamecore_0.2.4-1_amd64.deb
-curl -LO https://github.com/dMopp/gamecore/releases/download/v0.2.4/gamecore-ui_0.2.4-1_amd64.deb
-sudo apt install ./gamecore_0.2.4-1_amd64.deb ./gamecore-ui_0.2.4-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.3.0/gamecore_0.3.0-1_amd64.deb
+curl -LO https://github.com/dMopp/gamecore/releases/download/v0.3.0/gamecore-ui_0.3.0-1_amd64.deb
+sudo apt install ./gamecore_0.3.0-1_amd64.deb ./gamecore-ui_0.3.0-1_amd64.deb
 ```
 
 **From source**, on any distribution with systemd: `cargo build --release` here and in
@@ -181,7 +183,7 @@ power_profile = "balanced"
 
 ## The window
 
-[![The window: Brotato running, and what GameCore set for it – X3D mode Cache, power profile Performance, the screen kept on, nice -5, two units paused – next to the values without a game](docs/images/overview.png)](docs/window.md)
+[![The profiles page: the covers of some games beside the title, the general and regex profiles in a table, and a card for each game](docs/images/profiles.png)](docs/window.md)
 
 `gamecore-ui` shows the games that are running and what every setting is at that moment, edits
 the profiles – the games as cards with their pictures, a new one with an assistant – lists the
@@ -250,4 +252,5 @@ fulfil. Changes are listed in [CHANGELOG.md](CHANGELOG.md). Security problems:
 
 ## Licence
 
-[MIT](LICENSE) © 2026 Daniel Quolke. Written with the help of Claude.
+[MIT](LICENSE) © 2026 Daniel Quolke. The pictures of the window show artwork of
+free games under [CC BY-SA](docs/images/README.md). Written with the help of Claude.

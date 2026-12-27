@@ -184,101 +184,122 @@ impl Ui {
             Some(running) => running.group.clone(),
             None => self.measure_group(page),
         };
-        // the figures first, as on the other pages: the results large, the state beside
-        let figures = adw::PreferencesGroup::new();
-        let installed = &page.mangohud.installed;
-        let state = look::pairs(&[
-            (
-                "MangoHud".to_string(),
-                installed
-                    .pill
-                    .as_ref()
-                    .map(|pill| pill.text.clone())
-                    .unwrap_or_else(|| installed.value.clone()),
-                "Logs the frame times".to_string(),
-            ),
-            (
-                "Game".to_string(),
-                match page.games.as_slice() {
-                    [] => "None running".to_string(),
-                    [(_, name)] => name.clone(),
-                    games => format!("{} running", games.len()),
-                },
-                "The one that is measured".to_string(),
-            ),
-            (
-                "Measuring".to_string(),
-                if page.blocked.is_some() {
-                    "Not now".to_string()
-                } else {
-                    "Ready".to_string()
-                },
-                page.blocked.clone().unwrap_or_default(),
-            ),
-        ]);
-        state.set_valign(gtk::Align::Center);
-        state.set_hexpand(true);
-        let panel = look::panel("", None);
-        panel.append(&look::beside(
-            &look::figure(
-                "Results",
-                &page.results.len().to_string(),
-                "kept for you",
-                look::Tint::Accent,
-            ),
-            &state,
-            4,
-        ));
-        figures.add(&panel);
-        // the newest result at a glance: its verdict and the frame times of A and B
-        if let Some(card) = page.results.first().filter(|card| !card.bars.is_empty()) {
-            let pill = card
-                .pill
-                .as_ref()
-                .map(|pill| crate::window::pill_widget(pill).upcast());
-            let latest = look::panel("Latest result", pill.as_ref());
-            latest.append(
-                &gtk::Label::builder()
-                    .label(format!("{} \u{00b7} {}", card.title, card.subtitle))
-                    .xalign(0.0)
-                    .wrap(true)
-                    .css_classes(["heading"])
-                    .build(),
-            );
-            let bars = gtk::FlowBox::builder()
-                .homogeneous(true)
-                .max_children_per_line(3)
-                .selection_mode(gtk::SelectionMode::None)
-                .column_spacing(32)
-                .row_spacing(16)
-                .build();
-            for pair in &card.bars {
-                bars.append(&look::compare(
-                    &pair.title,
-                    (&pair.a.0, pair.a.1),
-                    (&pair.b.0, pair.b.1),
-                    pair.better.map(|side| usize::from(side == Side::B)),
-                ));
-            }
-            latest.append(&bars);
-            if !card.summary.is_empty() {
-                latest.append(
-                    &gtk::Label::builder()
-                        .label(&card.summary)
-                        .xalign(0.0)
-                        .wrap(true)
-                        .css_classes(["gc-note"])
-                        .build(),
-                );
-            }
-            figures.add(&latest);
-            latest.set_margin_top(16);
-        }
+        // the newest result first, as frame rates; without one, whether a measurement can start
+        let figures = match page.results.first().filter(|card| !card.bars.is_empty()) {
+            Some(card) => self.result_top(card),
+            None => self.start_top(page),
+        };
         let mut groups = vec![figures];
         groups.extend(self.mangohud_groups(&page.mangohud));
         groups.push(measure);
         groups.push(self.results_group(page, editing));
         groups
+    }
+
+    /// The newest result on a stage: what came out, and under it the frame rates of the better
+    /// value against the other's. In the accent only where one measured better.
+    fn result_top(self: &Rc<Self>, card: &bench::ResultCard) -> adw::PreferencesGroup {
+        let words = super::livery::words(
+            &card.headline,
+            &format!("{} \u{00b7} {}", card.title, card.subtitle),
+        );
+        let lanes: Vec<super::livery::Lane> = card
+            .bars
+            .iter()
+            .map(|pair| {
+                let (title, a, b) = pair.rates();
+                // the winner's figures, or without one those of B, the value tried
+                let first = card.winner.as_ref() == Some(&pair.a.0);
+                let ((rate, side), (against, other)) = if first {
+                    ((a, &pair.a), (b, &pair.b))
+                } else {
+                    ((b, &pair.b), (a, &pair.a))
+                };
+                super::livery::Lane {
+                    title: format!("{title}, {}", side.0),
+                    value: format!("{rate:.0} FPS"),
+                    note: format!("{against:.0} FPS with {}", other.0),
+                    more: format!("{:.2} ms against {:.2} ms", side.1, other.1),
+                    tuned: card.winner.is_some(),
+                }
+            })
+            .collect();
+        // by how much, and how sure that is
+        if !card.summary.is_empty() {
+            words.append(
+                &gtk::Label::builder()
+                    .label(&card.summary)
+                    .xalign(0.0)
+                    .wrap(true)
+                    .max_width_chars(80)
+                    .build(),
+            );
+        }
+        let stage = super::livery::stage(
+            &words,
+            super::livery::Beside::games_or(super::stage_art(&card.id.game, &card.game), || {
+                super::livery::Beside::Stripes
+            }),
+        );
+        super::top_group(&stage, &[super::livery::strip(&lanes, None).upcast()])
+    }
+
+    /// The top of the page before the first result: what is needed, and whether it is there.
+    fn start_top(self: &Rc<Self>, page: &BenchPage) -> adw::PreferencesGroup {
+        let measuring = self.bench_state.running.borrow().is_some();
+        let words = if measuring {
+            super::livery::words("Measuring", "The result shows here when it is done.")
+        } else {
+            super::livery::words(
+                "No measurement yet",
+                "Try two values of a setting in the running game and see which one gives more \
+                 frames.",
+            )
+        };
+        let installed = &page.mangohud.installed;
+        let lane = |title: &str, value: String, note: &str| super::livery::Lane {
+            title: title.to_string(),
+            value,
+            note: note.to_string(),
+            ..super::livery::Lane::default()
+        };
+        let lanes = [
+            lane(
+                "MangoHud",
+                installed
+                    .pill
+                    .as_ref()
+                    .map(|pill| pill.text.clone())
+                    .unwrap_or_else(|| installed.value.clone()),
+                "logs the frame times",
+            ),
+            lane(
+                "Game",
+                match page.games.as_slice() {
+                    [] => "None running".to_string(),
+                    [(_, name)] => name.clone(),
+                    games => format!("{} running", games.len()),
+                },
+                "the one that is measured",
+            ),
+            lane(
+                "Measuring",
+                if measuring {
+                    "Running".to_string()
+                } else if page.blocked.is_some() {
+                    "Not now".to_string()
+                } else {
+                    "Ready".to_string()
+                },
+                match page.blocked.as_deref() {
+                    _ if measuring => "follow it below",
+                    Some(why) => why,
+                    None => "start it below",
+                },
+            ),
+        ];
+        let stage = super::livery::stage(&words, super::livery::Beside::Stripes);
+        super::top_group(&stage, &[super::livery::strip(&lanes, None).upcast()])
     }
 
     /// Build the page again from what was shown last: a measurement began or ended.

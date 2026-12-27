@@ -2084,27 +2084,13 @@ impl Editor {
                 .or_else(|| seen.map(|game| game.name.clone()))
                 .unwrap_or_else(|| key.clone());
             let card = gtk::Box::new(gtk::Orientation::Horizontal, 16);
-            let picture: gtk::Widget =
-                crate::window::game_picture(&key, &name, gamecore_ui::art::Art::Poster, 120, 180)
-                    .map(|picture| picture.upcast())
-                    .unwrap_or_else(|| {
-                        crate::window::initials_picture(
-                            if name.is_empty() { "?" } else { &name },
-                            120,
-                            180,
-                        )
-                    });
-            // a poster's size, however large the picture is
-            card.append(
-                &adw::Clamp::builder()
-                    .maximum_size(120)
-                    .tightening_threshold(120)
-                    // at the left edge of the column, as the heading above and the list below
-                    .halign(gtk::Align::Start)
-                    .valign(gtk::Align::Start)
-                    .child(&picture)
-                    .build(),
-            );
+            let shown = if name.is_empty() { "?" } else { &name };
+            let picture = crate::window::game_picture(&key, shown, 114, 190);
+            picture.set_halign(gtk::Align::Start);
+            picture.set_valign(gtk::Align::Start);
+            // its top leans towards the words
+            picture.set_margin_end(crate::window::lean(190));
+            card.append(&picture);
             let words = gtk::Box::builder()
                 .orientation(gtk::Orientation::Vertical)
                 .spacing(6)

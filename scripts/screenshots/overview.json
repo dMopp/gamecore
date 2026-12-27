@@ -1,8 +1,8 @@
 {
   "games": [
     {
-      "key": "1942280",
-      "name": "Brotato (Steam 1942280)",
+      "key": "veloren-voxygen",
+      "name": "Veloren",
       "pids": [
         4242
       ],
@@ -15,7 +15,7 @@
           },
           {
             "kind": "game",
-            "key": "1942280"
+            "key": "veloren-voxygen"
           }
         ],
         "fields": {
@@ -36,11 +36,11 @@
           },
           "inhibit_idle": {
             "kind": "game",
-            "key": "1942280"
+            "key": "veloren-voxygen"
           },
           "nice": {
             "kind": "game",
-            "key": "1942280"
+            "key": "veloren-voxygen"
           },
           "io_priority": {
             "kind": "builtin"

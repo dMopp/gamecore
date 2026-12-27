@@ -3,7 +3,7 @@
 {{- /* Only the site's own files: no inline styles or scripts, nothing from elsewhere. */}}
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="color-scheme" content="dark">
-<meta name="theme-color" content="#1d1d20">
+<meta name="theme-color" content="#131315">
 {{- $meta := partial "metainfo.html" . }}
 {{- $title := cond .IsHome (printf "%s – %s" site.Title $meta.summary) (printf "%s – %s" (partial "title.html" .) site.Title) }}
 {{- $description := .Description | default (index $meta.paragraphs 0) }}

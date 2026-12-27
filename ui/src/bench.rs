@@ -747,6 +747,10 @@ pub struct MangoCard {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResultCard {
     pub id: RecordId,
+    /// The game's name.
+    pub game: String,
+    /// What came out, in a few words: "Cache is faster".
+    pub headline: String,
     pub title: String,
     pub subtitle: String,
     pub pill: Option<Pill>,
@@ -763,11 +767,27 @@ pub struct ResultCard {
 /// One measure of a result, A and B: what it is, and each value's label and frame time in ms.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bars {
+    /// `mean`, `p99` or `p999`.
+    pub measure: String,
     pub title: String,
     pub a: (String, f64),
     pub b: (String, f64),
     /// The side the measure found better beyond the noise; None: no difference worth a word.
     pub better: Option<Side>,
+}
+
+impl Bars {
+    /// The measure as a frame rate, as players know it, with the rates of A and B: 1000 / mean
+    /// is the average frame rate, 1000 / the 99th percentile the "1 % low".
+    pub fn rates(&self) -> (&'static str, f64, f64) {
+        let name = match self.measure.as_str() {
+            "p99" => "1 % low",
+            "p999" => "0.1 % low",
+            _ => "Average",
+        };
+        let rate = |time: f64| if time > 0.0 { 1000.0 / time } else { 0.0 };
+        (name, rate(self.a.1), rate(self.b.1))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1163,14 +1183,20 @@ pub fn result_card(record: &Record, snapshot: &Snapshot) -> ResultCard {
         });
     }
     let winner = record.winner();
+    let pill = verdict_pill(record);
     ResultCard {
         id: record.id(),
+        game: game.to_string(),
+        headline: match winner {
+            Some(winner) => crate::view::capitalized(&format!("{} is faster", winner.label)),
+            None => pill.as_ref().map(|p| p.text.clone()).unwrap_or_default(),
+        },
         title: format!(
             "{game}: {} \u{2013} {} against {}",
             record.setting, record.a.label, record.b.label
         ),
         subtitle: date_text(record.when),
-        pill: verdict_pill(record),
+        pill,
         summary: record.summary.clone(),
         rows,
         winner: winner.map(|w| w.label.clone()),
@@ -1179,6 +1205,7 @@ pub fn result_card(record: &Record, snapshot: &Snapshot) -> ResultCard {
             .comparisons
             .iter()
             .map(|comparison| Bars {
+                measure: comparison.measure.clone(),
                 title: measure_title(&comparison.measure).to_string(),
                 a: (record.a.label.clone(), comparison.a_mean),
                 b: (record.b.label.clone(), comparison.b_mean),

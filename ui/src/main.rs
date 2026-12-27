@@ -76,7 +76,18 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     Ok(Parsed::Run(options))
 }
 
+/// Draw with the processor unless the user says otherwise: the window stands still nearly all
+/// the time, and the graphics driver alone takes about 270 MB beside the game. Measured, its
+/// pages change as smoothly and for less computing time (docs/performance.md).
+fn choose_renderer() {
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        std::env::set_var("GSK_RENDERER", "cairo");
+    }
+}
+
 fn main() -> glib::ExitCode {
+    // first of all: no other thread runs yet that could read the environment
+    choose_renderer();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let options = match parse(&args) {
         Ok(Parsed::Run(options)) => options,

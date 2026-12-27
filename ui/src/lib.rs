@@ -8,6 +8,7 @@ pub mod config;
 pub mod edit;
 pub mod flatpak;
 pub mod free;
+pub mod load;
 pub mod mangohud;
 pub mod model;
 pub mod protocol;

@@ -72,7 +72,7 @@
     <control>keyboard</control>
   </supports>
   <requires>
-    <display_length compare="ge">360</display_length>
+    <display_length compare="ge">640</display_length>
   </requires>
 
   <content_rating type="oars-1.1"/>
@@ -92,7 +92,7 @@
     </screenshot>
     <screenshot>
       <caption>What the hardware offers, and which settings work here</caption>
-      <image type="source" width="1920" height="750">https://raw.githubusercontent.com/dMopp/gamecore/main/docs/images/hardware.png</image>
+      <image type="source" width="1920" height="1010">https://raw.githubusercontent.com/dMopp/gamecore/main/docs/images/hardware.png</image>
     </screenshot>
     <screenshot>
       <caption>Games seen starting that have no profile yet</caption>
@@ -101,6 +101,16 @@
   </screenshots>
 
   <releases>
+    <release version="0.3.0" date="2026-12-27">
+      <url type="details">https://github.com/dMopp/gamecore/releases/tag/v0.3.0</url>
+      <description>
+        <p>
+          A new look for the window: the game and every setting changed for it at a glance, and
+          each CPU with its load. The window takes much less memory and asks the daemon less
+          often.
+        </p>
+      </description>
+    </release>
     <release version="0.2.4" date="2026-12-25">
       <url type="details">https://github.com/dMopp/gamecore/releases/tag/v0.2.4</url>
       <description>

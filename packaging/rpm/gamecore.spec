@@ -5,24 +5,25 @@
 # describe for projects whose dependencies are not packaged ("Using vendor tarballs"):
 # Source1 is made with
 #   cargo vendor --locked --versioned-dirs --sync ui/Cargo.toml vendor
-#   tar -cJf gamecore-0.2.4-vendor.tar.xz vendor
+#   tar -cJf gamecore-0.3.0-vendor.tar.xz vendor
 # so the build needs no network (mock, COPR). packaging/ci/build-rpm.sh does both steps.
 
 %bcond check 1
 
 # The upstream version; a pre-release such as 0.1.0-beta.3 is 0.1.0~beta.3 here, as the tilde
 # makes it sort before 0.1.0
-%global upstream_version 0.2.4
+%global upstream_version 0.3.0
 
 Name:           gamecore
-Version:        0.2.4
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Per-game system tuning for Linux
 
 # GameCore itself is MIT. LICENSE.dependencies (made by %%cargo_license during the build) lists
 # the licences of the crates linked into each program, THIRD-PARTY-LICENSES has their texts;
 # this tag is their sum, as %%cargo_license_summary prints it, for both packages.
-License:        MIT AND (Apache-2.0 OR MIT) AND (Unlicense OR MIT)
+# CC-BY-SA-4.0: pictures of the documentation (docs/images/README.md).
+License:        MIT AND (Apache-2.0 OR MIT) AND (Unlicense OR MIT) AND CC-BY-SA-4.0
 URL:            https://dmopp.github.io/gamecore/
 Source0:        https://github.com/dMopp/gamecore/archive/v%{upstream_version}/gamecore-%{upstream_version}.tar.gz
 Source1:        gamecore-%{upstream_version}-vendor.tar.xz
@@ -149,6 +150,10 @@ popd
 
 
 %changelog
+* Sun Dec 27 2026 Daniel Quolke <5166587+dMopp@users.noreply.github.com> - 0.3.0-1
+- A new look for the window, with the load of every CPU
+- The window takes much less memory and asks the daemon less often
+
 * Fri Dec 25 2026 Daniel Quolke <5166587+dMopp@users.noreply.github.com> - 0.2.4-1
 - Settings and paused units always go back after a game
 - Unsaved changes in the profile editor are kept

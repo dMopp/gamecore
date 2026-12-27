@@ -31,6 +31,13 @@ pub const DEFAULT_RUNTIME_DIR: &str = "/run/gamecore";
 pub const DEFAULT_CONFIG: &str = "/etc/gamecore/config.toml";
 pub const PROGRAM: &str = "gamecore";
 
+/// How often everything is asked while nothing is announced; in between only the status is,
+/// which has the values that change by themselves.
+const ALL_EVERY: Duration = Duration::from_secs(10);
+
+/// How old the advice may be: it is a program of its own to start, and hardly ever changes.
+const ADVICE_EVERY: Duration = Duration::from_secs(60);
+
 /// What a snapshot says about the advice before it was asked.
 const NOT_ASKED: &str = "not asked yet";
 
@@ -233,17 +240,71 @@ pub struct Session {
     client: Option<Client>,
     /// The merged profiles of the games, and the revision they were asked at.
     effective: Option<(u64, BTreeMap<String, Effective>)>,
+    /// The last snapshot, and when everything in it was asked.
+    last: Option<(Instant, Snapshot)>,
+    /// When the advice of the last snapshot was asked.
+    advised: Option<Instant>,
 }
 
 impl Source {
     /// Ask everything. Takes at most a little more than two time limits.
     pub fn fetch(&self, session: &mut Session) -> Snapshot {
+        session.advised = None;
+        self.fetch_all(session)
+    }
+
+    /// Ask what may have changed by itself: the status, and everything else once it is
+    /// `ALL_EVERY` old or the status says that something happened.
+    pub fn look(&self, session: &mut Session) -> Snapshot {
+        if let Some(snapshot) = self.fetch_status(session) {
+            return snapshot;
+        }
+        self.fetch_all(session)
+    }
+
+    /// The last snapshot with the status of now; None where that is not enough.
+    fn fetch_status(&self, session: &mut Session) -> Option<Snapshot> {
+        let (asked, last) = session.last.as_mut()?;
+        let Daemon::Running(before) = &last.daemon else {
+            return None;
+        };
+        if asked.elapsed() >= ALL_EVERY {
+            return None;
+        }
+        let client = session.client.as_mut()?;
+        // the same daemon with the same configuration, and the same games
+        let hello: Hello = client.ask("hello", Value::Null).ok()?;
+        if last.hello.as_ref() != Some(&hello) {
+            return None;
+        }
+        let status: Status = client.ask("status", Value::Null).ok()?;
+        let keys = |status: &Status| -> Vec<String> {
+            status.games.iter().map(|game| game.key.clone()).collect()
+        };
+        if keys(&status) != keys(before) {
+            return None;
+        }
+        last.daemon = Daemon::Running(status);
+        Some(last.clone())
+    }
+
+    fn fetch_all(&self, session: &mut Session) -> Snapshot {
         let mut snapshot = self.fetch_daemon(session);
-        snapshot.advice = self.advice();
+        let advised = session
+            .advised
+            .filter(|asked| asked.elapsed() < ADVICE_EVERY);
+        snapshot.advice = match (advised, &session.last) {
+            (Some(_), Some((_, last))) => last.advice.clone(),
+            _ => {
+                session.advised = Some(Instant::now());
+                self.advice()
+            }
+        };
         #[cfg(feature = "measure")]
         {
             snapshot.bench = Local::read();
         }
+        session.last = Some((Instant::now(), snapshot.clone()));
         snapshot
     }
 
@@ -539,7 +600,7 @@ impl Measurement {
     pub fn start(
         program: &OsString,
         args: &[String],
-        wake: Option<mpsc::SyncSender<()>>,
+        wake: Option<Requests>,
     ) -> Result<Measurement, String> {
         let (sender, events) = async_channel::unbounded();
         let (started, pid) = mpsc::channel::<Result<u32, String>>();
@@ -614,7 +675,7 @@ impl Measurement {
                     .unwrap_or_default();
                 let _ = sender.send_blocking(Measuring::Ended { code, stdout });
                 if let Some(wake) = wake {
-                    let _ = wake.try_send(());
+                    wake.everything();
                 }
             })
             .map_err(|error| error.to_string())?;
@@ -663,12 +724,37 @@ type Call = (
     async_channel::Sender<Result<Value, CallError>>,
 );
 
+/// The way to ask for a snapshot, from any thread.
+#[derive(Clone)]
+pub struct Requests {
+    queue: mpsc::SyncSender<()>,
+    /// Something happened: the next answer has to hold everything. Beside the queue and not in
+    /// it, since a request is dropped while another one waits.
+    everything: Arc<AtomicBool>,
+}
+
+impl Requests {
+    /// Ask for everything. False: nobody answers any more.
+    fn everything(&self) -> bool {
+        self.everything.store(true, Ordering::Release);
+        self.look()
+    }
+
+    /// Ask for what may have changed by itself.
+    fn look(&self) -> bool {
+        !matches!(
+            self.queue.try_send(()),
+            Err(mpsc::TrySendError::Disconnected(()))
+        )
+    }
+}
+
 /// The threads that talk to the daemon, and the way their answers reach the UI.
 ///
 /// `ask` never blocks: while a question is still open, another request is dropped, so a daemon
 /// that does not answer cannot pile up questions.
 pub struct Worker {
-    requests: mpsc::SyncSender<()>,
+    requests: Requests,
     program: OsString,
     timeout: Duration,
     calls: mpsc::Sender<Call>,
@@ -678,7 +764,12 @@ pub struct Worker {
 impl Worker {
     pub fn start(source: Source) -> Worker {
         let (program, timeout) = (source.program.clone(), source.timeout);
-        let (requests, queue) = mpsc::sync_channel::<()>(1);
+        let (sending, queue) = mpsc::sync_channel::<()>(1);
+        let requests = Requests {
+            queue: sending,
+            everything: Arc::new(AtomicBool::new(true)),
+        };
+        let everything = requests.everything.clone();
         let (sender, answers) = async_channel::unbounded();
         let asked = source.clone();
         thread::Builder::new()
@@ -686,7 +777,12 @@ impl Worker {
             .spawn(move || {
                 let mut session = Session::default();
                 for () in queue {
-                    if sender.send_blocking(asked.fetch(&mut session)).is_err() {
+                    let snapshot = if everything.swap(false, Ordering::AcqRel) {
+                        asked.fetch(&mut session)
+                    } else {
+                        asked.look(&mut session)
+                    };
+                    if sender.send_blocking(snapshot).is_err() {
                         break;
                     }
                 }
@@ -703,10 +799,7 @@ impl Worker {
                         client.call("subscribe", Value::Null)?;
                         loop {
                             if client.next_event(Duration::from_secs(30))?.is_some()
-                                && matches!(
-                                    wake.try_send(()),
-                                    Err(mpsc::TrySendError::Disconnected(()))
-                                )
+                                && !wake.everything()
                             {
                                 return Ok(());
                             }
@@ -729,7 +822,7 @@ impl Worker {
                         .and_then(|mut client| client.call(&method, params));
                     let _ = reply.send_blocking(answer);
                     // whatever was changed should show at once
-                    let _ = wake.try_send(());
+                    wake.everything();
                 }
             })
             .expect("cannot start a thread");
@@ -742,8 +835,14 @@ impl Worker {
         }
     }
 
+    /// Ask everything: something happened, or somebody wants to see it as it is now.
     pub fn ask(&self) {
-        let _ = self.requests.try_send(());
+        self.requests.everything();
+    }
+
+    /// Ask again because time went by: the status, and the rest now and then.
+    pub fn look(&self) {
+        self.requests.look();
     }
 
     /// Run the `gamecore` program with these arguments, as this user, in a thread of its own.
@@ -757,7 +856,7 @@ impl Worker {
             .spawn(move || {
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
                 let _ = reply.send_blocking(command_output(&program, &args, timeout));
-                let _ = wake.try_send(());
+                wake.everything();
             });
         if spawned.is_err() {
             let (reply, answer) = async_channel::bounded(1);

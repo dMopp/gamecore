@@ -10,6 +10,44 @@ change behaviour, the configuration format (`version` in the file) and the socke
 
 Pull requests add their entry here.
 
+## [0.3.0] - 2026-12-27
+
+### Added
+
+- **The CPUs show what they do.** The window draws every CPU as a bar that fills as far as it is
+  busy, by the L3 cache they share (or by kind of core), with the load of the last two minutes as
+  a curve, and colours those a game is pinned to or the X3D mode prefers: you see whether a game
+  runs where it should. On the overview and the hardware page.
+- **What the next game gets:** while no game runs, the overview lists the values the general
+  profile will set, beside those of now.
+- **Benchmark results as frame rates:** average, 1 % low and 0.1 % low of the better value against
+  the other's, beside the frame times.
+
+### Changed
+
+- **A new look for the window.** Each page opens with its main point, large, on a slanted field in
+  your accent colour; beside it are your games or the CPUs, below it slanted tiles with every
+  setting GameCore changed and the value it replaced. The pages are named at the top instead of in
+  a sidebar. Colours, light and dark still come from your theme.
+- **Everything at one slant:** the pictures of the games, and the initials of those without one,
+  are cut to match, and a slanted edge wipes from one page to the next and when a game starts or
+  ends. With animations turned off in the system it changes at once.
+- Larger pictures on the profiles page, made as sharp as the screens are, not always for twice
+  that. Tables share their width among the columns.
+- The top of the profiles page and, while no game runs, of the overview shows some of your games,
+  others each time you open it.
+- The narrowest window is 640 pixels; the layout for the width of a phone is gone.
+- **Less memory and computing time beside the game.** The window draws with the processor instead
+  of the graphics card, which takes about 65 to 145 MB instead of 380 to 430 and is as smooth;
+  `GSK_RENDERER` still chooses another way. An open window costs the daemon about half of what
+  it did and itself a ninth: only the status is asked every 2 seconds, everything else every 10
+  seconds or when something happens, the advice once a minute. A value changed by another
+  program can therefore show a few seconds later.
+
+### Fixed
+
+- *Forget* on a detected game, and every other change to a page, no longer scrolls it up.
+
 ## [0.2.4] - 2026-12-25
 
 ### Fixed
@@ -686,7 +724,8 @@ Ryzen 9 9950X3D; the README says what was tested where.
 - **NixOS module and flake** (`services.gamecore`), a plain unit file for other distributions
   (`data/gamecore.service`), and packages for Arch-, Fedora- and Debian-based systems.
 
-[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/dMopp/gamecore/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/dMopp/gamecore/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/dMopp/gamecore/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/dMopp/gamecore/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/dMopp/gamecore/compare/v0.2.1...v0.2.2

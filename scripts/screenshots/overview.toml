@@ -1,5 +1,6 @@
-# The configuration behind docs/images/overview.png (scripts/screenshots.sh): a Steam game with
-# a profile of its own, and two units the general profile pauses while a game runs.
+# The configuration behind the pictures in docs/images (scripts/screenshots.sh): a game with a
+# profile of its own, and two units the general profile pauses while a game runs. The games are
+# free ones, whose artwork may be shown (docs/images/README.md).
 version = 1
 
 [default]
@@ -10,7 +11,33 @@ power_profile = "performance"
 "btrfs-scrub@-.service" = "frozen"
 "nix-gc.service" = "stopped"
 
-[games.1942280]
-name = "Brotato"
+[[regex]]
+name = "wine"
+pattern = '\.exe$'
+
+[[regex]]
+name = "launchers"
+pattern = '^(lutris|heroic)$'
+ignore = true
+
+[games.veloren-voxygen]
+name = "Veloren"
 inhibit_idle = true
 nice = -5
+
+[games.pyrogenesis]
+name = "0 A.D."
+nice = -5
+io_priority = "best-effort/0"
+
+[games.flare]
+name = "Flare"
+power_profile = "balanced"
+
+[games.404410]
+name = "Endless Sky"
+inhibit_idle = true
+
+[games.431960]
+name = "Wallpaper Engine"
+ignore = true

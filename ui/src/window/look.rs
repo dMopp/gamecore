@@ -1,6 +1,8 @@
-//! The look of the pages: panels, section labels, figures, and a map of the CPUs.
+//! The look of the pages: the style sheet, panels, section labels and figures; what is slanted
+//! is in `livery` and `cut`.
 //!
-//! Every colour comes from the theme: the user's accent, the window's own colours and
+//! One rule runs through all of it: what is stock is plain, what GameCore tuned is in the
+//! accent. Every colour comes from the theme: the user's accent, the window's own colours and
 //! libadwaita's colours for success and warning. Nothing here has a colour of its own.
 
 use adw::prelude::*;
@@ -18,138 +20,117 @@ pub const CSS: &str = "
 .gc-pill.warning { color: var(--warning-color); background: color-mix(in srgb, var(--warning-bg-color) 20%, transparent); }
 .gc-pill.neutral { background: color-mix(in srgb, currentColor 10%, transparent); }
 
-/* a game without a picture: its initials on a soft fall of the accent */
-.gc-cover {
-  border-radius: 14px;
-  color: var(--accent-color);
-  background-image: linear-gradient(150deg,
-    color-mix(in srgb, var(--accent-bg-color) 42%, var(--card-bg-color)),
-    color-mix(in srgb, var(--accent-bg-color) 6%, var(--card-bg-color)));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-bg-color) 26%, transparent);
-}
-.gc-cover .gc-initials { font-size: 2.2em; font-weight: 800; letter-spacing: 0.04em; }
-.gc-cover .gc-name { font-weight: 600; color: var(--window-fg-color); opacity: 0.7; }
-.gc-cover.gc-small { border-radius: 10px; }
-.gc-cover.gc-small .gc-initials { font-size: 1em; }
+/* the picture of a game, see cut.rs: its colour is that of its edge */
+.gc-cut { color: transparent; }
+.gc-games > flowboxchild, .gc-games > flowboxchild:hover, .gc-games > flowboxchild:active, .gc-games > flowboxchild:selected { padding: 0; background: none; outline: none; }
+.gc-games > flowboxchild:hover .gc-cut { color: color-mix(in srgb, var(--window-fg-color) 45%, transparent); }
+.gc-games > flowboxchild:selected .gc-cut { color: var(--accent-color); }
+.gc-games > flowboxchild:focus-visible .gc-cut { color: var(--window-fg-color); }
+
+/* the menu on it: to be seen on a light picture and on a dark one */
+.gc-games menubutton > button { background-color: rgb(0 0 0 / 55%); color: white; }
+.gc-games menubutton > button:hover { background-color: rgb(0 0 0 / 80%); }
 
 /* the ground of a page: a shade off the window, so that the panels stand on it */
-.gc-page {
-  background-color: color-mix(in srgb, var(--window-fg-color) 5%, var(--window-bg-color));
-}
+window { --gc-ground: color-mix(in srgb, var(--window-fg-color) 5%, var(--window-bg-color)); }
+.gc-page { background-color: var(--gc-ground); }
+/* the livery: see livery.rs, which draws it in these colours */
+.gc-slab { color: var(--accent-bg-color); }
+.gc-tile { color: color-mix(in srgb, var(--window-fg-color) 11%, var(--gc-ground)); }
 
-/* a panel: a soft card with a fine edge */
+/* the head of the window: the pages by name on the slab */
+.gc-head { background-color: var(--gc-ground); }
+.gc-head headerbar { background: none; box-shadow: none; }
+.gc-head viewswitcher { color: var(--accent-fg-color); }
+.gc-head viewswitcher button { padding: 0 2px; border-radius: 8px; font-weight: 600; }
+.gc-head viewswitcher button box { border-spacing: 0; }
+.gc-head.gc-full viewswitcher button { padding: 0; }
+.gc-head viewswitcher button image { -gtk-icon-size: 1px; opacity: 0; min-width: 0; margin: 0; }
+.gc-head viewswitcher button:not(:checked) label { opacity: 0.75; }
+.gc-head viewswitcher button:checked { background-color: color-mix(in srgb, currentColor 14%, transparent); font-weight: 800; }
+.gc-head.gc-full headerbar { color: var(--accent-fg-color); }
+
+/* the words on the slab */
+.gc-on-slab { color: var(--accent-fg-color); }
+.gc-on-slab .gc-pill { color: inherit; background-color: color-mix(in srgb, currentColor 14%, transparent); }
+.gc-on-slab button { color: inherit; }
+.gc-on-slab button.link { padding-left: 0; padding-right: 0; }
+.gc-stage-name { font-weight: 800; letter-spacing: -0.05em; line-height: 0.88; }
+.gc-stage-name.gc-huge { font-size: 6.6em; }
+.gc-stage-name.gc-large { font-size: 5.6em; }
+.gc-stage-name.gc-long { font-size: 4em; }
+.gc-stage-text { font-size: 1.2em; font-weight: 600; }
+
+/* the tiles under the stage */
+.gc-strip { padding: 0 4px; }
+.gc-strip > flowboxchild, .gc-strip > flowboxchild:hover, .gc-strip > flowboxchild:active { padding: 0; background: none; }
+button.gc-lane, box.gc-lane { padding: 14px 20px 14px 46px; border-radius: 0; font-weight: normal; }
+button.gc-lane, button.gc-lane:hover, button.gc-lane:active { background: none; box-shadow: none; }
+button.gc-lane:hover .gc-tuned { text-decoration: underline; }
+.gc-tuned { font-size: 2em; font-weight: 800; letter-spacing: -0.03em; font-feature-settings: \"tnum\"; }
+.gc-strip.gc-tight .gc-tuned { font-size: 1.45em; }
+.gc-strip.gc-tight .gc-lane { padding-left: 38px; padding-right: 10px; }
+.gc-live { color: var(--accent-color); }
+.gc-still { padding: 18px 28px; }
+
+/* the CPUs at work */
+.gc-telemetry { padding: 26px 28px 0 28px; }
+.gc-busy { font-size: 1.9em; font-weight: 800; letter-spacing: -0.03em; font-feature-settings: \"tnum\"; }
+
+/* a panel: a flat card with a fine edge */
 .gc-panel,
 columnview.gc-table {
   background-color: var(--card-bg-color);
   color: var(--card-fg-color);
-  border-radius: 14px;
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--window-fg-color) 10%, transparent),
-              0 1px 2px color-mix(in srgb, black 6%, transparent),
-              0 8px 18px -10px color-mix(in srgb, black 22%, transparent);
+  border-radius: 10px;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--window-fg-color) 10%, transparent);
 }
 .gc-panel { padding: 18px 20px; }
-@media (prefers-color-scheme: dark) {
-  .gc-page {
-    background-color: color-mix(in srgb, black 12%, var(--window-bg-color));
-  }
-  .gc-panel,
-  columnview.gc-table {
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--window-fg-color) 8%, transparent),
-                0 8px 18px -10px color-mix(in srgb, black 40%, transparent);
-  }
-}
-.gc-panel.gc-tight { padding: 0; }
+/* dark: the ground deeper than the window, so that pictures and tuned values stand out */
+window.gc-dark { --gc-ground: color-mix(in srgb, black 45%, var(--window-bg-color)); }
 /* jumps to the parts of a page: there when wanted, not loud */
 button.gc-jump { font-weight: normal; padding: 2px 8px; min-height: 24px; color: color-mix(in srgb, currentColor 72%, transparent); }
 
-/* a section label: small spaced capitals */
-.gc-label,
-preferencesgroup.gc-section > box > box.header > box.labels > label.heading,
-columnview.gc-table > header label {
-  font-size: 0.78em;
-  font-weight: 800;
-  letter-spacing: 0.08em;
-  color: color-mix(in srgb, currentColor 72%, transparent);
-}
-.gc-label.accent  { color: var(--accent-color); }
-.gc-label.good    { color: var(--success-color); }
-.gc-label.warning { color: var(--warning-color); }
+/* the heading of a part of a page, and the quieter label inside one */
+preferencesgroup.gc-section > box > box.header > box.labels > label.heading { font-size: 1.25em; font-weight: 700; }
+.gc-label { font-weight: 700; }
+columnview.gc-table > header, columnview.gc-table > header * { opacity: 1; }
+columnview.gc-table > header label { font-weight: 500; color: color-mix(in srgb, var(--window-fg-color) 72%, transparent); }
 
-.gc-figure { font-size: 2.3em; font-weight: 700; font-feature-settings: \"tnum\"; }
-.gc-figure-small { font-size: 1.35em; font-weight: 700; font-feature-settings: \"tnum\"; }
 .gc-key { color: color-mix(in srgb, currentColor 70%, transparent); }
 .gc-note { font-size: 0.9em; color: color-mix(in srgb, currentColor 70%, transparent); }
 .gc-value { font-feature-settings: \"tnum\"; }
 
 /* tables: a panel, roomier lines */
-columnview.gc-table > header label { font-size: 0.95em; }
 columnview.gc-table > listview { background-color: transparent; }
-columnview.gc-table > listview > row > cell { padding-top: 6px; padding-bottom: 6px; }
+columnview.gc-table > listview > row > cell { padding: 7px 14px; }
+columnview.gc-table > header > button { padding: 6px 14px; }
 columnview.gc-table label.gc-group { padding-top: 10px; }
 
 /* the shades of a drawing: the accent strong to faint, and what is not GameCore's */
 .gc-tone-1 { color: var(--accent-bg-color); }
 .gc-tone-2 { color: color-mix(in srgb, var(--accent-bg-color) 42%, var(--window-bg-color)); }
-.gc-tone-3 { color: color-mix(in srgb, var(--accent-bg-color) 22%, var(--window-bg-color)); }
 .gc-tone-0 { color: color-mix(in srgb, var(--window-fg-color) 22%, var(--window-bg-color)); }
-.gc-swatch { min-width: 10px; min-height: 10px; border-radius: 3px; background-color: currentColor; }
 .gc-cell { min-height: 18px; min-width: 8px; border-radius: 4px; background-color: currentColor; }
 ";
 
-/// A section label: small spaced capitals.
+/// The label of a panel or of a part of one.
 pub fn label(text: &str) -> gtk::Label {
     gtk::Label::builder()
-        .label(text.to_uppercase())
+        .label(text)
         .xalign(0.0)
         .css_classes(["gc-label"])
         .build()
 }
 
-/// A panel with its label at the top, `suffix` at the label's end; the content follows.
-pub fn panel(title: &str, suffix: Option<&gtk::Widget>) -> gtk::Box {
-    let panel = gtk::Box::builder()
+/// An empty panel; the content follows.
+pub fn panel() -> gtk::Box {
+    gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(14)
         .hexpand(true)
         .css_classes(["gc-panel"])
-        .build();
-    if !title.is_empty() || suffix.is_some() {
-        let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let text = label(title);
-        text.set_hexpand(true);
-        text.set_valign(gtk::Align::Center);
-        head.append(&text);
-        if let Some(suffix) = suffix {
-            suffix.set_valign(gtk::Align::Center);
-            head.append(suffix);
-        }
-        panel.append(&head);
-    }
-    panel
-}
-
-/// Panels side by side, each as wide as the others; once the details slide in rather
-/// than stand beside, one below the other, each as high as it needs.
-pub fn row(panels: &[gtk::Widget]) -> gtk::Box {
-    let row = gtk::Box::builder().spacing(16).build();
-    for panel in panels {
-        row.append(panel);
-    }
-    let weak = row.downgrade();
-    super::adapt(move |narrow| {
-        let Some(row) = weak.upgrade() else {
-            return false;
-        };
-        let beside = narrow < 2;
-        row.set_orientation(if beside {
-            gtk::Orientation::Horizontal
-        } else {
-            gtk::Orientation::Vertical
-        });
-        row.set_homogeneous(beside);
-        true
-    });
-    row
+        .build()
 }
 
 /// A small button with an "i" whose popover holds the longer words: what a page says on
@@ -177,11 +158,10 @@ pub fn about(text: &str) -> gtk::MenuButton {
     button
 }
 
-/// A group's title as a section label: small spaced capitals.
+/// A group's title as the heading of a part of a page.
 pub fn section(group: &adw::PreferencesGroup) {
     let title = group.title();
     if !title.is_empty() && !group.has_css_class("gc-section") {
-        group.set_title(&title.to_uppercase());
         group.add_css_class("gc-section");
     }
 }
@@ -205,59 +185,6 @@ pub fn quiet(group: &adw::PreferencesGroup) {
         suffix.append(&old);
     }
     group.set_header_suffix(Some(&suffix));
-}
-
-/// How a figure's label is coloured.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Tint {
-    Plain,
-    Accent,
-    Good,
-    Warning,
-}
-
-impl Tint {
-    fn class(self) -> Option<&'static str> {
-        match self {
-            Tint::Plain => None,
-            Tint::Accent => Some("accent"),
-            Tint::Good => Some("good"),
-            Tint::Warning => Some("warning"),
-        }
-    }
-}
-
-/// A figure: its label small and coloured above, the figure large, a dimmed line below.
-pub fn figure(caption: &str, value: &str, note: &str, tint: Tint) -> gtk::Box {
-    let figure = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(2)
-        .build();
-    let caption = label(caption);
-    if let Some(class) = tint.class() {
-        caption.add_css_class(class);
-    }
-    figure.append(&caption);
-    figure.append(
-        &gtk::Label::builder()
-            .label(value)
-            .xalign(0.0)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .tooltip_text(value)
-            .css_classes(["gc-figure"])
-            .build(),
-    );
-    if !note.is_empty() {
-        figure.append(
-            &gtk::Label::builder()
-                .label(note)
-                .xalign(0.0)
-                .wrap(true)
-                .css_classes(["gc-note"])
-                .build(),
-        );
-    }
-    figure
 }
 
 /// Keys and their values in two quiet columns; the third of each is the value's tooltip.
@@ -301,193 +228,6 @@ pub fn pairs(lines: &[(String, String, String)]) -> gtk::Grid {
         );
     }
     grid
-}
-
-/// Keys and their values as `pairs` does, in `columns` side by side while the window is wide
-/// and in one once the details slide in rather than stand beside.
-pub fn pairs_in_columns(lines: &[(String, String, String)], columns: usize) -> gtk::Grid {
-    let grid = pairs(lines);
-    let cells: Vec<(gtk::Widget, gtk::Widget)> = (0..lines.len() as i32)
-        .filter_map(|row| Some((grid.child_at(0, row)?, grid.child_at(1, row)?)))
-        .collect();
-    let per_column = lines.len().div_ceil(columns.max(1)).max(1);
-    let weak = grid.downgrade();
-    super::adapt(move |narrow| {
-        let Some(grid) = weak.upgrade() else {
-            return false;
-        };
-        let one = narrow >= 2;
-        for (key, value) in &cells {
-            grid.remove(key);
-            grid.remove(value);
-        }
-        for (index, (key, value)) in cells.iter().enumerate() {
-            let (column, row) = if one {
-                (0, index)
-            } else {
-                (index / per_column, index % per_column)
-            };
-            // room between the columns: the second starts well after the first's values
-            key.set_margin_start(if column > 0 { 40 } else { 0 });
-            grid.attach(key, column as i32 * 2, row as i32, 1, 1);
-            grid.attach(value, column as i32 * 2 + 1, row as i32, 1, 1);
-        }
-        true
-    });
-    grid
-}
-
-/// A small square in a shade of the drawings, as in a legend.
-fn swatch(tone: u8) -> gtk::Box {
-    gtk::Box::builder()
-        .valign(gtk::Align::Center)
-        .css_classes(["gc-swatch", tone_class(tone)])
-        .build()
-}
-
-fn tone_class(tone: u8) -> &'static str {
-    match tone {
-        1 => "gc-tone-1",
-        2 => "gc-tone-2",
-        3 => "gc-tone-3",
-        _ => "gc-tone-0",
-    }
-}
-
-/// A line of a legend: its shade, what it is, a dimmed remark, and its count.
-fn legend_line(tone: u8, title: &str, note: &str, count: &str) -> (gtk::Box, gtk::Box) {
-    let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    let shade = swatch(tone);
-    line.append(&shade);
-    let words = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    words.set_hexpand(true);
-    words.append(
-        &gtk::Label::builder()
-            .label(title)
-            .xalign(0.0)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .tooltip_text(title)
-            .build(),
-    );
-    if !note.is_empty() {
-        words.append(
-            &gtk::Label::builder()
-                .label(note)
-                .xalign(0.0)
-                .css_classes(["dim-label"])
-                .build(),
-        );
-    }
-    line.append(&words);
-    line.append(
-        &gtk::Label::builder()
-            .label(count)
-            .xalign(1.0)
-            .css_classes(["gc-value", "heading"])
-            .build(),
-    );
-    (line, shade)
-}
-
-/// A group of CPUs for the map: what sets them apart, a remark, and which they are.
-pub struct Cores<'a> {
-    pub title: &'a str,
-    pub detail: &'a str,
-    pub cpus: &'a [u32],
-}
-
-/// The CPUs of the machine as small squares in a row or two, each in the shade of its group,
-/// and the groups below.
-pub fn core_map(total: usize, groups: &[Cores]) -> gtk::Box {
-    let map = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(14)
-        .build();
-    let lines = total.div_ceil(16).max(1);
-    let across = total.div_ceil(lines).max(1);
-    let grid = gtk::Grid::builder()
-        .column_spacing(4)
-        .row_spacing(4)
-        .column_homogeneous(true)
-        .build();
-    let group_of = |cpu: u32| groups.iter().position(|group| group.cpus.contains(&cpu));
-    for cpu in 0..total {
-        let group = group_of(cpu as u32);
-        let tone = group.map_or(0, |index| (index as u8 + 1).min(3));
-        let cell = gtk::Box::builder()
-            .hexpand(true)
-            .css_classes(["gc-cell", tone_class(tone)])
-            .tooltip_text(match group {
-                Some(index) => format!("CPU {cpu} \u{00b7} {}", groups[index].title),
-                None => format!("CPU {cpu}"),
-            })
-            .build();
-        grid.attach(&cell, (cpu % across) as i32, (cpu / across) as i32, 1, 1);
-    }
-    map.append(&grid);
-    let legend = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(8)
-        .build();
-    for (index, group) in groups.iter().enumerate() {
-        let count = match group.cpus.len() {
-            1 => "1 CPU".to_string(),
-            n => format!("{n} CPUs"),
-        };
-        let (line, _) = legend_line((index as u8 + 1).min(3), group.title, group.detail, &count);
-        legend.append(&line);
-    }
-    map.append(&legend);
-    map
-}
-
-/// A figure and, beside it, what goes with it; from narrowness `below` on, under it.
-pub fn beside(figure: &gtk::Box, other: &impl IsA<gtk::Widget>, below: u8) -> gtk::Box {
-    let whole = gtk::Box::builder().spacing(48).build();
-    figure.set_valign(gtk::Align::Start);
-    whole.append(figure);
-    whole.append(other);
-    let weak = whole.downgrade();
-    super::adapt(move |narrow| {
-        let Some(whole) = weak.upgrade() else {
-            return false;
-        };
-        let under = narrow >= below;
-        whole.set_orientation(if under {
-            gtk::Orientation::Vertical
-        } else {
-            gtk::Orientation::Horizontal
-        });
-        whole.set_spacing(if under { 16 } else { 48 });
-        true
-    });
-    whole
-}
-
-/// A figure and, beside it, counts with their marks: "✓ 6 work here". A count of none is
-/// left out.
-pub fn summary(figure: gtk::Box, counts: &[(Tint, usize, &str)]) -> gtk::Box {
-    let marks = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(8)
-        .valign(gtk::Align::Center)
-        .build();
-    for (tint, count, text) in counts {
-        if *count == 0 {
-            continue;
-        }
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        line.append(&mark(*tint));
-        line.append(
-            &gtk::Label::builder()
-                .label(format!("{count} {text}"))
-                .xalign(0.0)
-                .wrap(true)
-                .build(),
-        );
-        marks.append(&line);
-    }
-    beside(&figure, &marks, 4)
 }
 
 /// Two frame times as bars: what a measure of a benchmark found, at a glance. The side the
@@ -555,15 +295,10 @@ pub fn compare(title: &str, a: (&str, f64), b: (&str, f64), better: Option<usize
     whole
 }
 
-/// Marks for a list of what works: a tick, a dash, a warning.
-pub fn mark(tint: Tint) -> gtk::Image {
-    let (icon, class) = match tint {
-        Tint::Good => ("object-select-symbolic", "success"),
-        Tint::Warning => ("dialog-warning-symbolic", "warning"),
-        _ => ("list-remove-symbolic", "dim-label"),
-    };
+/// The mark of what is in order.
+pub fn tick() -> gtk::Image {
     gtk::Image::builder()
-        .icon_name(icon)
-        .css_classes([class])
+        .icon_name("object-select-symbolic")
+        .css_classes(["success"])
         .build()
 }

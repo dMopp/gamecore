@@ -16,14 +16,20 @@
 # no settings of the user who runs the script, and writes nothing into that user's home.
 # GAMECORE_SHOT_WIDTH and GAMECORE_SHOT_HEIGHT set the size of the screen (default 1600x1000).
 #
-# The pictures in docs/window.md come from runs at 1920x1080 (GAMECORE_SHOT_WIDTH=1920
-# GAMECORE_SHOT_HEIGHT=1080): profiles from one with the dry run alone; hardware, editor,
-# assistant and detected from one with GAMECORE_SHOT_MOCK
-# and GAMECORE_SHOT_HARDWARE_JSON (the machine's `gamecore hardware --json`); the overview from
-# one with GAMECORE_SHOT_MOCK, GAMECORE_SHOT_HARDWARE_JSON,
-# GAMECORE_SHOT_CONFIG=scripts/screenshots/overview.toml and
-# GAMECORE_SHOT_STATUS=scripts/screenshots/overview.json. Overview cut to 980 pixels, hardware
-# to 750; then `oxipng -o 4 --strip safe`.
+# The pictures in docs/window.md come from one run at 1920x1080 (GAMECORE_SHOT_WIDTH=1920
+# GAMECORE_SHOT_HEIGHT=1080) with GAMECORE_SHOT_MOCK, GAMECORE_SHOT_HARDWARE_JSON (the machine's
+# `gamecore hardware --json`), GAMECORE_SHOT_CONFIG=scripts/screenshots/overview.toml,
+# GAMECORE_SHOT_STATUS=scripts/screenshots/overview.json, GAMECORE_SHOT_COVERS (the pictures
+# put together from the artwork docs/images/README.md names) and
+# GAMECORE_SHOT_EDIT=game:pyrogenesis#priorities; the overview from a second one, with the wide
+# banner as Veloren's picture. Some load on the CPUs meanwhile fills their bars. Overview cut to
+# 980 pixels, hardware to 1010; then `oxipng -o 4 --strip safe`.
+#
+# GAMECORE_SHOT_COVERS=DIR gives the window the pictures in DIR for the games, each named after
+# the key of the game's profile (veloren-voxygen.jpg); without it the cards show initials. Only
+# pictures whose licence allows it may get into docs/images: add them to docs/images/README.md.
+# GAMECORE_SHOT_EDIT=PROFILE is the profile the picture of the editor shows (default:
+# game:wow.exe#priorities, of the example configuration).
 #
 # GAMECORE_SHOT_CONFIG=FILE puts another configuration than config.example.toml in place, and
 # GAMECORE_SHOT_STATUS=FILE has the stand-in report that status (GAMECORE_MOCK_STATUS) instead
@@ -75,6 +81,11 @@ if [ "${1:-}" != --inside ]; then
     cp "${GAMECORE_SHOT_CONFIG:-$repository/config.example.toml}" "$work/etc/config.toml"
     [ -z "${GAMECORE_SHOT_STATUS:-}" ] || cp "$GAMECORE_SHOT_STATUS" "$work/status.json"
     [ -z "${GAMECORE_SHOT_HARDWARE_JSON:-}" ] || cp "$GAMECORE_SHOT_HARDWARE_JSON" "$work/hardware.json"
+
+    if [ -n "${GAMECORE_SHOT_COVERS:-}" ]; then
+        mkdir -p "$work/home/.local/share/gamecore/covers"
+        cp "$GAMECORE_SHOT_COVERS"/* "$work/home/.local/share/gamecore/covers/"
+    fi
 
     bwrap --dev-bind / / \
         --bind "$work/etc" /etc/gamecore \
@@ -174,7 +185,7 @@ act page profiles && shot profiles "${GAMECORE_SHOT_PROFILES:-$height}"
 act page hardware && shot hardware "${GAMECORE_SHOT_HARDWARE:-$height}"
 if [ -n "$mock" ]; then
     act page profiles && act profiles-view list && shot detected "$height"
-    act profiles-view cards && act edit 'game:wow.exe#priorities' && shot editor "$height"
+    act profiles-view cards && act edit "${GAMECORE_SHOT_EDIT:-game:wow.exe#priorities}" && shot editor "$height"
     act add-game '1942280=Brotato' && act editor-next && shot assistant "$height"
 fi
 # leaving ends the sandbox, and with it the daemon, the compositor and the window

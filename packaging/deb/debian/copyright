@@ -13,6 +13,24 @@ Files: *
 Copyright: 2026 Daniel Quolke
 License: Expat
 
+Files: docs/images/overview.png
+ docs/images/profiles.png
+ docs/images/editor.png
+ docs/images/detected.png
+Copyright: 2026 Daniel Quolke
+ LordGood, Wildfire Games (0 A.D.)
+ 1010todd, Becca Tommaso, Darcy Manoel, Michael Zahniser (Endless Sky)
+ Justin Jacobs, Clint Bellanger and the Flare team (Flare)
+ 2025 Hrom (Veloren)
+License: CC-BY-SA-4.0
+Comment:
+ Pictures of the window with artwork of free games; docs/images/README.md
+ names each work, its licence and what was changed.
+
+License: CC-BY-SA-4.0
+ Creative Commons Attribution-ShareAlike 4.0 International; the full text is at
+ https://creativecommons.org/licenses/by-sa/4.0/legalcode
+
 License: Expat
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal

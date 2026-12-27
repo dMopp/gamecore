@@ -848,3 +848,35 @@ fn a_daemon_started_anew_is_asked_again_for_what_a_game_gets() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_ne!(before, after);
 }
+
+#[test]
+fn while_nothing_happens_only_the_status_is_asked_again() {
+    use gamecore_ui::backend::{Daemon, Session, Source as Backend};
+    let dir = std::env::temp_dir().join(format!("gc-look-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = Backend {
+        socket: dir.join("sock"),
+        program: "/nonexistent/gamecore".into(),
+        config_path: dir.join("config.toml"),
+        runtime_dir: dir.clone(),
+        timeout: Duration::from_secs(5),
+    };
+    let daemon = Mock::start(&source.socket);
+    let asked = |method: &str| daemon.calls(method).len();
+    let mut session = Session::default();
+    let first = source.look(&mut session);
+    assert_eq!((asked("status"), asked("hardware")), (1, 1));
+    let second = source.look(&mut session);
+    assert_eq!((asked("status"), asked("hardware")), (2, 1));
+    assert_eq!(asked("processes.list"), 1);
+    assert!(matches!(second.daemon, Daemon::Running(_)));
+    assert_eq!(first.profiles, second.profiles);
+    // asked for everything: something was announced, or a page was opened
+    source.fetch(&mut session);
+    assert_eq!((asked("status"), asked("hardware")), (3, 2));
+    // the daemon is gone: the last answers are not shown as if it were there
+    drop(daemon);
+    let gone = source.look(&mut session);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!matches!(gone.daemon, Daemon::Running(_)));
+}

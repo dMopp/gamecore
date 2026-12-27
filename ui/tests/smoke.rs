@@ -208,6 +208,25 @@ impl Session {
         }
     }
 
+    /// The number after `at=` in the next line that begins with `start`.
+    fn place(&mut self, start: &str) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let (_, line) = self
+                .lines
+                .recv_timeout(remaining)
+                .unwrap_or_else(|_| panic!("the window never said {start:?}"));
+            let at = line.strip_prefix(start).and_then(|rest| {
+                rest.split_whitespace()
+                    .find_map(|part| part.strip_prefix("at="))
+            });
+            if let Some(at) = at {
+                return at.parse().unwrap();
+            }
+        }
+    }
+
     /// What a click does, through the window's actions.
     fn act(&self, action: &str, parameter: Option<&str>) {
         let done = Command::new("gdbus")
@@ -323,6 +342,52 @@ fn what_is_not_saved_in_the_editor_beside_the_profiles_is_never_lost_unasked() {
     session.act("editor-answer", Some("discard"));
     checked("30", "-");
     assert!(daemon.with(|state| state.custom[1].scx_scheduler.is_none()));
+}
+
+#[test]
+fn a_game_forgotten_leaves_the_page_where_it_was_scrolled_to() {
+    let (Some(weston), Some(dbus_daemon), Some(_)) =
+        (on_path("weston"), on_path("dbus-daemon"), on_path("gdbus"))
+    else {
+        eprintln!("skipped: this test needs `weston`, `dbus-daemon` and `gdbus` on PATH.");
+        return;
+    };
+    let mut session = Session::start("forget", &weston, Some(&dbus_daemon));
+    let daemon = Mock::start(&session.file("run/gamecore.sock"));
+    daemon.with(|state| {
+        state.status = serde_json::from_str(IDLE).unwrap();
+        state.hardware = serde_json::from_str(HARDWARE).unwrap();
+        state.seen = Some(
+            (0..20)
+                .map(|n| {
+                    serde_json::json!({
+                        "key": format!("{}", 900_000 + n), "name": format!("Game {n}"),
+                        "source": "steam", "first_seen": 1_700_000_000, "last_seen": 1_700_000_000,
+                        "starts": 1,
+                    })
+                })
+                .collect(),
+        );
+    });
+    session.expect("the window", &["view=content", "editing=allowed"]);
+    session.act("page", Some("profiles"));
+    thread::sleep(Duration::from_millis(800));
+    for left in [19, 18] {
+        session.act("choose-entry", Some("Forget"));
+        let before = session.place("chosen page=profiles");
+        assert!(before > 500, "the last game is far down the page: {before}");
+        wait_until("the game is forgotten", || {
+            daemon.with(|state| state.seen.as_ref().map(Vec::len)) == Some(left)
+        });
+        thread::sleep(Duration::from_millis(800));
+        session.act("check-widths", None);
+        let after = session.place("scroll page=profiles");
+        // the page is one line shorter, and its end was in sight
+        assert!(
+            (before - 120..=before).contains(&after),
+            "scrolled from {before} to {after}"
+        );
+    }
 }
 
 #[test]

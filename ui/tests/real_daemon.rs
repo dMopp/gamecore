@@ -404,6 +404,8 @@ fn the_real_daemon_answers_as_the_protocol_and_the_stand_in_say() {
             support.state == SupportState::Applicable
                 || (support.state == SupportState::NoEffect && support.forced)
         });
+        // a machine with only the CPU governor offers `performance` and no other profile
+        let works = works && (field != view::Field::PowerProfile || machine.offers(chosen));
         assert_eq!(origin == &own, works, "{field:?}: {origin:?}");
     }
     assert_eq!(now.why.fields.start, own);

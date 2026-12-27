@@ -84,7 +84,8 @@ verify_removed() {
 verify_docs() {
     echo "== documentation in $1"
     for file in README.md "${2:-CHANGELOG.md}" SECURITY.md config.example.toml docs/README.md \
-        docs/configuration.md docs/protocol.md docs/images/overview.png; do
+        docs/configuration.md docs/protocol.md docs/images/overview.png \
+        docs/images/README.md; do
         if [ ! -s "$1/$file" ]; then
             echo "missing: $1/$file" >&2
             return 1

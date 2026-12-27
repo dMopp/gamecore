@@ -78,7 +78,7 @@ install-ui:
 install-doc:
 	install -Dm644 README.md CHANGELOG.md SECURITY.md config.example.toml -t $(DESTDIR)$(DOCDIR)
 	install -Dm644 $(wildcard docs/*.md) -t $(DESTDIR)$(DOCDIR)/docs
-	install -Dm644 $(wildcard docs/images/*.png) -t $(DESTDIR)$(DOCDIR)/docs/images
+	install -Dm644 $(wildcard docs/images/*.png) docs/images/README.md -t $(DESTDIR)$(DOCDIR)/docs/images
 
 # LICENSE, and next to it the licence texts of the crates linked into the program
 install-licenses-daemon:

@@ -24,6 +24,12 @@ pub const PROTOCOL: u32 = 2;
 
 /// The settings and the processes are read for requests at most this often.
 const FRESH: Duration = Duration::from_secs(1);
+
+/// How old the values of the settings may be in an answer. Reading them starts `systemctl` and
+/// `busctl` several times, and a window asks every two seconds; what GameCore itself changes
+/// is read again at once ([`Service::after_scan`]).
+const VALUES_FRESH: Duration = Duration::from_secs(5);
+
 /// `regex.test`: longest pattern, and how long matching may take.
 const MAX_PATTERN: usize = 4096;
 const MATCH_TIME: Duration = Duration::from_millis(100);
@@ -536,6 +542,7 @@ impl Service {
         self.revision += 1;
         let data = json!({"revision": self.revision, "cause": cause});
         self.pending.push(("config_changed", data));
+        self.current = None;
     }
 
     /// Root, the daemon's own user, and members of the group the configuration names. The
@@ -624,17 +631,16 @@ impl Service {
         let stale = self
             .current
             .as_ref()
-            .is_none_or(|(read, _)| read.elapsed() >= FRESH);
+            .is_none_or(|(read, _)| read.elapsed() >= VALUES_FRESH);
         if stale {
-            self.current = Some((Instant::now(), knobs::read_all(&mut self.knobs)));
+            let mut values = knobs::read_all(&mut self.knobs);
+            // the free settings come and go with the configuration
+            values.extend(cx.daemon.read_free());
+            self.current = Some((Instant::now(), values));
         }
         let mut status = cx.daemon.status();
         for (name, value) in self.current.iter().flat_map(|(_, values)| values) {
             status.settings.entry(name.clone()).or_default().current = value.clone();
-        }
-        // free settings come and go with the configuration; each is one small file to read
-        for (name, value) in cx.daemon.read_free() {
-            status.settings.entry(name).or_default().current = value;
         }
         let mut value = crate::status_value(&status, fresh(cx.scx, cx.hardware));
         if value.get("forced").is_none() {
@@ -1688,6 +1694,9 @@ impl Service {
                 }
             }
         }
+        if self.settings.as_ref() != Some(&now) {
+            self.current = None;
+        }
         self.settings = Some(now);
         if status.gamemode != self.gamemode {
             server.publish("gamemode_changed", json!({"gamemode": status.gamemode}));
@@ -2364,6 +2373,26 @@ mod tests {
         ] {
             f.ok(&admin, "profiles.set", json!({ "profile": profile }));
         }
+    }
+
+    #[test]
+    fn the_values_of_the_settings_stand_for_a_few_seconds_unless_gamecore_changed_one() {
+        let mut f = Fixture::new(FREE);
+        let user = f.user.clone();
+        let file = f
+            .dir
+            .path()
+            .join("free/proc/sys/vm/compaction_proactiveness");
+        let now = |f: &mut Fixture| {
+            f.ok(&user, "status", json!({}))["settings"]["vm.compaction_proactiveness"]["current"]
+                .clone()
+        };
+        assert_eq!(now(&mut f), json!("20"));
+        fs::write(&file, "30\n").unwrap();
+        assert_eq!(now(&mut f), json!("20"), "read a moment ago");
+        // a reload, like every change GameCore makes itself, reads them again
+        f.service.config_changed("reload");
+        assert_eq!(now(&mut f), json!("30"));
     }
 
     #[test]

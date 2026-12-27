@@ -658,3 +658,27 @@ fn the_countdown_is_followed_second_by_second() {
     assert_eq!(run.countdown_left(0.0), None);
     assert_eq!(run.done, 0, "a countdown line is no stretch");
 }
+
+#[test]
+fn a_result_is_told_as_frame_rates() {
+    let records = records();
+    let card = result_card(&records[0], &snapshot(STATUS_IDLE, true));
+    assert_eq!(card.headline, "Frequency is faster");
+    assert_eq!(card.game, "World of Warcraft");
+    let rates: Vec<_> = card
+        .bars
+        .iter()
+        .map(|bars| {
+            let (name, a, b) = bars.rates();
+            (name, a.round(), b.round())
+        })
+        .collect();
+    assert_eq!(rates[0], ("Average", 147.0, 153.0));
+    assert_eq!((rates[1].0, rates[2].0), ("1 % low", "0.1 % low"));
+    // no difference: the headline claims none
+    let same = result_card(&records[1], &snapshot(STATUS_IDLE, true));
+    assert_eq!(
+        (same.headline.as_str(), same.winner),
+        ("No difference", None)
+    );
+}

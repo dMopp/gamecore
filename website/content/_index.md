@@ -5,6 +5,14 @@
 # "/docs/hardware#power-profile" and checked when the site is built.
 title: GameCore
 
+# The values in the picture of the overview (docs/images/overview.png), as the window shows them.
+changed_lede: What GameCore set while Veloren runs, and what comes back afterwards.
+changed:
+  - {name: X3D mode, now: Cache, before: Frequency}
+  - {name: Power profile, now: Performance, before: Balanced}
+  - {name: CPU priority (nice), now: "-5", before: "0"}
+  - {name: btrfs-scrub@-.service, now: Frozen, before: Active}
+
 steps:
   - title: Recognised by itself
     text: >-
@@ -91,18 +99,20 @@ tools:
 # metainfo. The same texts as in docs/window.md.
 alts:
   overview.png: >-
-    Overview: Brotato running; six settings changed by GameCore beside the figure; X3D mode
-    Cache instead of Frequency, power profile Performance instead of Balanced, the screen kept
-    on, nice -5, two units frozen and stopped by GameCore
+    Overview: Veloren running, its name large on a slanted field in the accent colour, beside
+    it the picture of the game; below it six slanted tiles with the settings GameCore changed,
+    each with the value it replaced; then every CPU as a slanted bar with its load and the
+    table of all settings
   profiles.png: >-
-    Profiles: the general and regex profiles in a table, the game profiles as cards with their
-    initials, and an ignored game under Ignored
+    Profiles: beside the title the covers of some games, cut at a slant; below it the general
+    and regex profiles in a table and the game profiles as slanted cards with their covers
   editor.png: >-
-    The editor beside the profiles: its sections in a sidebar, the priorities of a game profile
-    with where each inherited value comes from
+    The editor beside the profiles: its sections in a sidebar, the priorities of a game
+    profile with where each inherited value comes from
   hardware.png: >-
-    Hardware: the processor in a few lines, its CPUs as a map by L3 cache, 8 of 10 settings
-    working here, and the table of settings
+    Hardware: the processor by name on a slanted field in the accent colour, beside it its
+    CPUs as slanted bars with their load; below it the facts about it as tiles, and the table
+    of settings, 8 of 10 working here
   detected.png: >-
     Detected games: games seen starting that have no profile, each a compact line with Add
     profile and a menu, and below them the ignored games
@@ -122,8 +132,8 @@ closing: >-
 
 ## The window
 
-`gamecore-ui` shows the games that are running and what every setting is at that moment,
-and why. It edits the profiles – the games as cards with their pictures, a new one with an
+`gamecore-ui` shows the running game with every setting changed for it, and each CPU with its
+load, so you see whether the game runs where it should. It edits the profiles – the games as cards with their pictures, a new one with an
 assistant – lists the games GameCore has seen start, and says what fits the processor and
 what else could be set up for games. Everyone can look; changing a profile is for root and
 the administrators' group. [The window](/docs/window)
